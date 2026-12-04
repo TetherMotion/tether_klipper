@@ -71,6 +71,7 @@ void KlipperDevice::reset() {
     steppers_.clear();
     peripherals_.clear();
     stepperBaseClocks_.clear();
+    posdrives_.clear();
     blockReader_.reset();
     // Re-register default command handlers (clears any application-registered
     // handlers that may have referenced now-stale state).
@@ -105,7 +106,7 @@ void KlipperDevice::processBlock(const protocol::MessageBlock& block) {
             uint32_t offset = static_cast<uint32_t>(*offsetOpt);
             uint8_t count = protocol::clampCast<uint8_t>(*countOpt);
             auto respContent = identifyServer_->buildResponseContent(offset, count);
-            auto blockBytes = protocol::buildBlockVec(block.sequence, respContent);
+            auto blockBytes = protocol::buildBlockVec((block.sequence + 1) & 0x0F, respContent);
             size_t written = transport_->write(blockBytes);
             if (written != blockBytes.size()) {
                 KLIPPER_LOG_ERROR("KlipperDevice: partial write");
@@ -130,7 +131,11 @@ void KlipperDevice::processBlock(const protocol::MessageBlock& block) {
 }
 
 void KlipperDevice::sendAck(uint8_t seq) {
-    auto ack = protocol::buildAckBlock(seq);
+    // Klipper ack semantics: outgoing blocks carry the NEXT host sequence
+    // the device expects (last received + 1), not the just-received one -
+    // the host's serialqueue only completes notifications when the sequence
+    // advances past what it sent.
+    auto ack = protocol::buildAckBlock((seq + 1) & 0x0F);
     size_t written = transport_->write(ack);
     if (written != ack.size()) {
         KLIPPER_LOG_ERROR("KlipperDevice: partial write");
@@ -153,20 +158,34 @@ uint8_t KlipperDevice::registerStepper(std::shared_ptr<objects::Stepper> stepper
 }
 
 void KlipperDevice::enableDefaultCommands() {
-    // allocate_oids oid=%c — allocate a block of OIDs.
-    onCommand("allocate_oids oid=%c",
+    // allocate_oids count=%c — allocate a block of OIDs.
+    onCommand("allocate_oids count=%c",
         [this](const std::vector<protocol::ParamValue>& params) {
             if (params.size() < 1) return;
             uint8_t count = protocol::clampCast<uint8_t>(params[0].integer);
             oidAllocator_.allocateBlock(count);
         });
 
-    // get_config — respond with oid_count and config_crc.
+    // get_config — real klipper protocol: report configuration state,
+    // stored crc, shutdown state and move queue depth.  klippy uses this
+    // both before sending the config (is_config=0 -> full config follows)
+    // and after finalize_config (is_config must become 1).
     onCommand("get_config",
         [this](const std::vector<protocol::ParamValue>&) {
-            sendResponse("config_result oid_count=%c config_crc=%u",
-                {protocol::ParamValue{static_cast<int32_t>(oidAllocator_.nextOid())},
-                 protocol::ParamValue{static_cast<int32_t>(configCrc_)}});
+            sendResponse("config is_config=%c crc=%u is_shutdown=%c move_count=%hu",
+                {protocol::ParamValue{static_cast<int32_t>(configFinalized_ ? 1 : 0)},
+                 protocol::ParamValue{static_cast<int32_t>(configCrc_)},
+                 protocol::ParamValue{static_cast<int32_t>(shutdown_ ? 1 : 0)},
+                 protocol::ParamValue{static_cast<int32_t>(moveCount_)}});
+        });
+
+    // get_uptime — clocksync probes this constantly.
+    onCommand("get_uptime",
+        [this](const std::vector<protocol::ParamValue>&) {
+            uint64_t t = mcuClock_.ticks64();
+            sendResponse("uptime high=%u clock=%u",
+                {protocol::ParamValue{static_cast<int32_t>(t >> 32)},
+                 protocol::ParamValue{static_cast<int32_t>(t)}});
         });
 
     // get_status — respond with current clock and status byte.
@@ -184,16 +203,31 @@ void KlipperDevice::enableDefaultCommands() {
             shutdown_ = true;
         });
 
-    // finalize_config crc=%u — lock config and verify CRC.
+    // emergency_stop — same effect as shutdown for the emulation.
+    onCommand("emergency_stop",
+        [this](const std::vector<protocol::ParamValue>&) {
+            shutdown_ = true;
+        });
+
+    // reset / config_reset — klippy issues these for firmware restarts:
+    // return to the unconfigured state (a real MCU reboots).
+    onCommand("reset",
+        [this](const std::vector<protocol::ParamValue>&) {
+            reset();
+        });
+    onCommand("config_reset",
+        [this](const std::vector<protocol::ParamValue>&) {
+            reset();
+        });
+
+    // finalize_config crc=%u — lock config and store the CRC.  A
+    // subsequent get_config must report is_config=1 with this crc.
     onCommand("finalize_config crc=%u",
         [this](const std::vector<protocol::ParamValue>& params) {
             if (params.size() < 1) return;
             uint32_t crc = static_cast<uint32_t>(params[0].integer);
             configFinalized_ = true;
-            if (crc != 0) configCrc_ = crc;
-            sendResponse("config_result oid_count=%c config_crc=%u",
-                {protocol::ParamValue{static_cast<int32_t>(oidAllocator_.nextOid())},
-                 protocol::ParamValue{static_cast<int32_t>(configCrc_)}});
+            configCrc_ = crc;
         });
 }
 
@@ -269,6 +303,103 @@ void KlipperDevice::enableStepperMotion() {
         });
 }
 
+uint8_t KlipperDevice::registerPosdrive(std::shared_ptr<objects::Posdrive> posdrive) {
+    uint8_t oid = posdrive->oid();
+    peripherals_[oid] = posdrive;
+    posdrives_[oid] = std::move(posdrive);
+    return oid;
+}
+
+void KlipperDevice::enablePosdriveMotion() {
+    // config_posdrive oid=%c underrun_ticks=%u
+    onCommand("config_posdrive oid=%c underrun_ticks=%u",
+        [this](const std::vector<protocol::ParamValue>& params) {
+            if (params.size() < 2) return;
+            uint8_t oid = protocol::clampCast<uint8_t>(params[0].integer);
+            uint32_t underrunTicks = static_cast<uint32_t>(params[1].integer);
+            auto it = posdrives_.find(oid);
+            if (it == posdrives_.end()) {
+                // Auto-create the object when the application did not
+                // pre-register one with wired output callbacks.
+                registerPosdrive(std::make_shared<objects::Posdrive>(oid));
+                it = posdrives_.find(oid);
+            }
+            it->second->setUnderrunTicks(underrunTicks);
+        });
+
+    // queue_posdrive oid=%c clock=%u count=%c data=%*s
+    onCommand("queue_posdrive oid=%c clock=%u count=%c data=%*s",
+        [this](const std::vector<protocol::ParamValue>& params) {
+            if (params.size() < 4) return;
+            uint8_t oid = protocol::clampCast<uint8_t>(params[0].integer);
+            auto it = posdrives_.find(oid);
+            if (it == posdrives_.end()) return;
+            objects::PosdriveBatch batch;
+            batch.firstClock = static_cast<uint32_t>(params[1].integer);
+            batch.count = protocol::clampCast<uint8_t>(params[2].integer);
+            batch.data = params[3].bytes;
+            it->second->enqueueBatch(batch);
+        });
+
+    // reset_posdrive_clock oid=%c clock=%u pos=%i
+    onCommand("reset_posdrive_clock oid=%c clock=%u pos=%i",
+        [this](const std::vector<protocol::ParamValue>& params) {
+            if (params.size() < 3) return;
+            uint8_t oid = protocol::clampCast<uint8_t>(params[0].integer);
+            auto it = posdrives_.find(oid);
+            if (it == posdrives_.end()) return;
+            uint32_t clock = static_cast<uint32_t>(params[1].integer);
+            if (!clock) {
+                // clock=0 means "now plus a small setup delay" (mirrors the
+                // klipper firmware reset_step_clock/reset_posdrive_clock).
+                clock = mcuClock_.ticks32() + mcuClock_.frequency() / 1000;
+            }
+            it->second->resetAnchor(clock, static_cast<int32_t>(params[2].integer));
+        });
+
+    // posdrive_get_position oid=%c -> posdrive_position oid=%c pos=%i
+    onCommand("posdrive_get_position oid=%c",
+        [this](const std::vector<protocol::ParamValue>& params) {
+            if (params.size() < 1) return;
+            uint8_t oid = protocol::clampCast<uint8_t>(params[0].integer);
+            auto it = posdrives_.find(oid);
+            if (it == posdrives_.end()) return;
+            int64_t pos = it->second->interpolatedPosition(mcuClock_.ticks32());
+            // Report the low 32 bits - the host extends them to its tracked
+            // 64 bit position (same scheme as clock32->clock64 conversion).
+            sendResponse("posdrive_position oid=%c pos=%i",
+                {protocol::ParamValue{static_cast<int32_t>(oid)},
+                 protocol::ParamValue{static_cast<int32_t>(pos)}});
+        });
+
+    // posdrive_get_queue oid=%c
+    //   -> posdrive_queue oid=%c last_clock=%u pos=%i count=%c
+    onCommand("posdrive_get_queue oid=%c",
+        [this](const std::vector<protocol::ParamValue>& params) {
+            if (params.size() < 1) return;
+            uint8_t oid = protocol::clampCast<uint8_t>(params[0].integer);
+            auto it = posdrives_.find(oid);
+            if (it == posdrives_.end()) return;
+            const auto& pd = it->second;
+            sendResponse("posdrive_queue oid=%c last_clock=%u pos=%i count=%c",
+                {protocol::ParamValue{static_cast<int32_t>(oid)},
+                 protocol::ParamValue{static_cast<int32_t>(pd->lastEndClock())},
+                 protocol::ParamValue{static_cast<int32_t>(pd->lastEndPos())},
+                 protocol::ParamValue{static_cast<int32_t>(pd->pendingBatches())}});
+        });
+}
+
+void KlipperDevice::tickPosdrives() {
+    uint32_t now = mcuClock_.ticks32();
+    for (auto& [oid, pd] : posdrives_) {
+        pd->tick(now);
+        if (pd->underrunError() && !shutdown_) {
+            shutdown_ = true;
+            KLIPPER_LOG_ERROR("KlipperDevice: posdrive queue underrun");
+        }
+    }
+}
+
 size_t KlipperDevice::tickStepScheduler() {
     if (!stepScheduler_) return 0;
     return stepScheduler_->tick();
@@ -286,7 +417,7 @@ bool KlipperDevice::sendResponse(const std::string& formatStr,
     if (!msgidOpt) return false;
     std::vector<uint8_t> content;
     if (!protocol::encodeMessage(dict_, *msgidOpt, params, content)) return false;
-    auto blockBytes = protocol::buildBlockVec(lastRecvSeq_, content);
+    auto blockBytes = protocol::buildBlockVec((lastRecvSeq_ + 1) & 0x0F, content);
     size_t written = transport_->write(blockBytes);
     if (written != blockBytes.size()) {
         KLIPPER_LOG_ERROR("KlipperDevice: partial write");

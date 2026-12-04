@@ -69,9 +69,12 @@ public:
     size_t read(uint8_t* out, size_t maxLen, bool canBlock = false) override;
 
 private:
+    void acceptClient(int timeoutMs);
+
     TcpTransportConfig config_;
 #if !defined(ESP_PLATFORM)
     std::unique_ptr<tether::io::TcpTransport> transport_;
+    int listenFd_ = -1;
 #endif
     std::atomic<bool> open_{false};
 };

@@ -12,6 +12,10 @@
 #if !defined(ESP_PLATFORM)
 
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <unistd.h>
 #include <poll.h>
 
 namespace tether::klipper::transport {
@@ -23,19 +27,49 @@ TcpStreamTransport::~TcpStreamTransport() {
 bool TcpStreamTransport::open() {
     if (open_) return true;
 
-    int fd = -1;
     if (config_.mode == "server") {
-        fd = tether::platform::posixTcpListenAccept(
-            config_.port, config_.backlog, config_.timeoutMs);
-    } else {
-        fd = tether::platform::posixTcpConnect(
-            config_.host, config_.port, config_.timeoutMs);
+        // Persistent server: keep the listen socket open for the lifetime of
+        // the transport and (re-)accept clients lazily.  A Klipper host
+        // reconnects on every restart/firmware_restart, so accepting exactly
+        // one connection is not viable for a device emulation.
+        listenFd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (listenFd_ < 0) return false;
+        int yes = 1;
+        ::setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_port = htons(config_.port);
+        if (::bind(listenFd_, reinterpret_cast<struct sockaddr*>(&addr),
+                   sizeof(addr)) < 0 ||
+            ::listen(listenFd_, config_.backlog) < 0) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+            return false;
+        }
+        open_ = true;
+        acceptClient(config_.timeoutMs);
+        return true;
     }
+
+    int fd = tether::platform::posixTcpConnect(
+        config_.host, config_.port, config_.timeoutMs);
     if (fd < 0) return false;
 
     transport_ = std::make_unique<tether::io::TcpTransport>(fd);
     open_ = true;
     return true;
+}
+
+void TcpStreamTransport::acceptClient(int timeoutMs) {
+    if (listenFd_ < 0 || transport_) return;
+    struct pollfd pfd{listenFd_, POLLIN, 0};
+    if (::poll(&pfd, 1, timeoutMs) <= 0) return;
+    int fd = ::accept(listenFd_, nullptr, nullptr);
+    if (fd < 0) return;
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    transport_ = std::make_unique<tether::io::TcpTransport>(fd);
 }
 
 bool TcpStreamTransport::isOpen() const { return open_; }
@@ -46,10 +80,22 @@ void TcpStreamTransport::close() {
         transport_->close();
         transport_.reset();
     }
+    if (listenFd_ >= 0) {
+        ::close(listenFd_);
+        listenFd_ = -1;
+    }
 }
 
 size_t TcpStreamTransport::write(std::span<const uint8_t> data) {
-    if (!open_ || !transport_ || data.empty()) return 0;
+    if (!open_ || data.empty()) return 0;
+    if (!transport_ && listenFd_ >= 0) acceptClient(0);
+    if (!transport_) return 0;
+    if (!transport_->isConnected()) {
+        // Client went away - drop it and wait for a reconnect.
+        transport_->close();
+        transport_.reset();
+        return 0;
+    }
     bool ok = transport_->send(data.data(), data.size());
     return ok ? data.size() : 0;
 }
@@ -63,16 +109,18 @@ size_t TcpStreamTransport::available() const {
 }
 
 size_t TcpStreamTransport::read(uint8_t* out, size_t maxLen, bool canBlock) {
-    if (!open_ || !transport_ || maxLen == 0) return 0;
-    uint32_t timeoutMs = canBlock ? 0 : 1;  // 0 = block forever in io::TcpTransport
-    if (!canBlock) {
-        // Non-blocking: use a 1ms timeout probe.
-        size_t n = transport_->receive(out, maxLen, 1);
-        return n;
+    if (!open_ || maxLen == 0) return 0;
+    if (!transport_ && listenFd_ >= 0) acceptClient(0);
+    if (!transport_) return 0;
+    size_t n = canBlock ? transport_->receive(out, maxLen, 60000)
+                        : transport_->receive(out, maxLen, 1);
+    if (n == 0 && !transport_->isConnected()) {
+        // Client disconnected (EOF or error): release the socket and wait
+        // for the host to reconnect - a real MCU survives host restarts.
+        transport_->close();
+        transport_.reset();
     }
-    // Blocking: io::TcpTransport::receive with timeoutMs=0 means no wait.
-    // Use a long timeout instead for blocking behaviour.
-    return transport_->receive(out, maxLen, 60000);
+    return n;
 }
 
 } // namespace tether::klipper::transport

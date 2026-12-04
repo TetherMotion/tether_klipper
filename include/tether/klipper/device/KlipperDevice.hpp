@@ -32,6 +32,7 @@
 #include "tether/klipper/clock/McuClock.hpp"
 #include "tether/klipper/objects/OidAllocator.hpp"
 #include "tether/klipper/objects/Stepper.hpp"
+#include "tether/klipper/objects/Posdrive.hpp"
 #include "tether/klipper/objects/Peripherals.hpp"
 #include "tether/klipper/motion/MotionBlockSink.hpp"
 #include "tether/klipper/motion/MotionReconstructor.hpp"
@@ -109,6 +110,39 @@ public:
      *        Stepper currently registered via registerPeripheral/registerStepper.
      */
     void enableStepperMotion() override;
+
+    /**
+     * @brief Register a Posdrive peripheral (servo drive accepting
+     *        position/velocity-feedforward setpoints).
+     *
+     * The object is keyed by its OID; the config_posdrive command applies
+     * the host-configured underrun tolerance to it. If no object is
+     * registered for an OID, config_posdrive auto-creates one.
+     *
+     * @param posdrive  Posdrive object; its OID comes from the object.
+     * @return The OID passed in, for chaining.
+     */
+    uint8_t registerPosdrive(std::shared_ptr<objects::Posdrive> posdrive);
+
+    /**
+     * @brief Register the posdrive command handlers:
+     *        config_posdrive, queue_posdrive, reset_posdrive_clock,
+     *        posdrive_get_position, posdrive_get_queue.
+     */
+    void enablePosdriveMotion();
+
+    /**
+     * @brief Tick all registered posdrives with the current MCU clock.
+     *
+     * Call this periodically (typically once per fieldbus cycle). Advances
+     * segment consumption, enters/leaves coasting, and latches the device
+     * shutdown state when a posdrive's underrun tolerance is exceeded.
+     */
+    void tickPosdrives();
+
+    /**@return The registered posdrives keyed by OID. */
+    const std::unordered_map<uint8_t, std::shared_ptr<objects::Posdrive>>&
+    posdrives() const { return posdrives_; }
 
     /**
      * @brief Register default handlers for the 5 core device commands:
@@ -208,6 +242,8 @@ private:
     std::unordered_map<uint8_t, std::shared_ptr<objects::Stepper>> steppers_;
     /**Per-OID base clock set by reset_step_clock (for queue_step scheduling). */
     std::unordered_map<uint8_t, uint32_t> stepperBaseClocks_;
+    /**Typed posdrive map for posdrive command dispatch. */
+    std::unordered_map<uint8_t, std::shared_ptr<objects::Posdrive>> posdrives_;
     /**Real-time step scheduler (optional, enabled by config.useStepScheduler). */
     std::unique_ptr<motion::StepScheduler> stepScheduler_;
     uint8_t lastRecvSeq_ = 0;
@@ -215,6 +251,7 @@ private:
     bool shutdown_ = false;
     bool configFinalized_ = false;
     uint32_t configCrc_ = 0;
+    uint16_t moveCount_ = 1024;
     bool receivedFirstBlock_ = false;
 };
 

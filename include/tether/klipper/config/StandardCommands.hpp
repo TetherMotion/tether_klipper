@@ -28,17 +28,24 @@ namespace tether::klipper::config {
 inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clockFreqHz) {
     // Core commands
     config.addCommand("get_clock")
-          .addCommand("allocate_oids oid=%c")
+          .addCommand("get_uptime")
+          .addCommand("allocate_oids count=%c")
           .addCommand("get_config")
           .addCommand("get_status")
           .addCommand("shutdown")
+          .addCommand("emergency_stop")
+          .addCommand("reset")
+          .addCommand("config_reset")
           .addCommand("finalize_config crc=%u");
 
-    // Responses
+    // Responses (formats must match real klipper exactly - klippy looks
+    // commands/responses up by exact format string)
     config.addResponse("clock clock=%u")
           .addResponse("identify_response offset=%u data=%.*s")
-          .addResponse("config_result oid_count=%c config_crc=%u")
-          .addResponse("status clock=%u status=%c");
+          .addResponse("config is_config=%c crc=%u is_shutdown=%c move_count=%hu")
+          .addResponse("status clock=%u status=%c")
+          .addResponse("uptime high=%u clock=%u")
+          .addResponse("stats count=%u sum=%u sumsq=%u");
 
     // Digital out
     config.addCommand("update_digital_out oid=%c value=%c")
@@ -53,19 +60,20 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
     // Stepper
     config.addCommand("queue_step oid=%c interval=%u count=%hu add=%hi")
           .addCommand("set_next_step_dir oid=%c dir=%c")
-          .addCommand("config_stepper oid=%c step_pin=%u dir_pin=%u invert_step=%c")
+          .addCommand("config_stepper oid=%c step_pin=%u dir_pin=%u invert_step=%c step_pulse_ticks=%u")
           .addCommand("reset_step_clock oid=%c clock=%u");
 
     // Endstop
     config.addCommand("endstop_query oid=%c")
-          .addCommand("endstop_home oid=%c clock=%u sample_ticks=%u")
-          .addResponse("endstop_state oid=%c homed=%c")
+          .addCommand("endstop_home oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u pin_value=%c")
+          .addResponse("endstop_state oid=%c homing=%c next_clock=%u pin_value=%c")
           .addCommand("config_endstop oid=%c pin=%u flags=%c");
 
     // Trsync
-    config.addCommand("trsync_start oid=%c clock=%u duration=%u")
+    config.addCommand("trsync_start oid=%c report_clock=%u report_ticks=%u expire_clock=%u")
           .addCommand("trsync_set_timeout oid=%c clock=%u")
-          .addResponse("trsync_state oid=%c can_trigger=%c trigger_clock=%u")
+          .addResponse("trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u")
+          .addCommand("trsync_trigger oid=%c reason=%c")
           .addCommand("config_trsync oid=%c");
 
     // SPI
@@ -81,16 +89,8 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
 
     // Analog in
     config.addCommand("config_analog_in oid=%c pin=%u")
-          .addCommand("query_analog_in oid=%c")
-          .addResponse("analog_in_result oid=%c value=%hu");
-
-    // Additional query commands (matching Klipper's command set)
-    config.addCommand("query_endstop oid=%c")
-          .addResponse("endstop_state oid=%c state=%c")
-          .addCommand("query_adc oid=%c")
-          .addResponse("adc_result oid=%c value=%hu")
-          .addCommand("query_status")
-          .addResponse("status_result state=%c uptime=%u");
+          .addCommand("query_analog_in oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u bytes_per_report=%c min_value=%hu max_value=%hu range_check_count=%c")
+          .addResponse("analog_in_state oid=%c next_clock=%u values=%*s");
 
     // LED / Neopixel
     config.addCommand("update_neopixel oid=%c data=%*s")
@@ -122,6 +122,8 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
 
     // Constants
     config.addConstant("CLOCK_FREQ", static_cast<int64_t>(clockFreqHz));
+    config.addConstant("STATS_SUMSQ_BASE", 0.000256);
+    config.addConstant("STEPPER_BOTH_EDGE", 1);
     config.addConstantString("MCU", "tether_klipper");
 
     // Standard enumerations
@@ -132,6 +134,29 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
     config.addEnumValue("spi_bus", "spi2", 1);
     config.addEnumValue("spi_bus", "spi3", 2);
 
+    return config;
+}
+
+/**
+ * @brief Register the posdrive command/response set (direct position +
+ *        velocity feedforward servo drives, MetexonKlipper posdrive
+ *        protocol - see docs/Posdrive_Protocol.md there).
+ *
+ * Mixed operation with step/dir steppers is inherent: both command sets
+ * can be registered on the same device, and the host selects per axis via
+ * its drive_mode configuration.
+ *
+ * @param config The config builder to populate.
+ * @return The config builder (for chaining).
+ */
+inline KlipperConfig& withPosdriveCommands(KlipperConfig& config) {
+    config.addCommand("config_posdrive oid=%c underrun_ticks=%u")
+          .addCommand("queue_posdrive oid=%c clock=%u count=%c data=%*s")
+          .addCommand("reset_posdrive_clock oid=%c clock=%u pos=%i")
+          .addCommand("posdrive_get_position oid=%c")
+          .addResponse("posdrive_position oid=%c pos=%i")
+          .addCommand("posdrive_get_queue oid=%c")
+          .addResponse("posdrive_queue oid=%c last_clock=%u pos=%i count=%c");
     return config;
 }
 

@@ -172,11 +172,11 @@ std::vector<uint8_t> DataDictionary::toWire() const {
     }
 #endif
     // Stored format: marker byte 0x00 followed by raw JSON bytes.
-    std::vector<uint8_t> out;
-    out.reserve(json.size() + 1);
-    out.push_back(0x00);
-    out.insert(out.end(), json.begin(), json.end());
-    return out;
+    std::vector<uint8_t> stored;
+    stored.reserve(json.size() + 1);
+    stored.push_back(0x00);
+    stored.insert(stored.end(), json.begin(), json.end());
+    return stored;
 }
 
 } // namespace tether::klipper::protocol

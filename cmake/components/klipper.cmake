@@ -80,6 +80,20 @@ foreach(_tgt IN LISTS _variants)
 
     target_compile_features(${_tgt} PRIVATE cxx_std_23)
 
+    # zlib for the data dictionary wire format: real klippy requires the
+    # identify data to be zlib compressed (klippy msgproto does an
+    # unconditional zlib.decompress).  Without this define the dictionary
+    # is served in a tether-internal stored format that real klippy cannot
+    # parse, so zlib is effectively mandatory for host interoperability.
+    find_package(ZLIB)
+    if(ZLIB_FOUND)
+        target_link_libraries(${_tgt} PRIVATE ZLIB::ZLIB)
+        target_compile_definitions(${_tgt} PRIVATE TETHER_KLIPPER_HAS_ZLIB=1)
+    else()
+        message(WARNING "zlib not found: tether_klipper dictionary will not"
+                " be compatible with real klippy hosts")
+    endif()
+
     if(TETHER_ENABLE_KLIPPER_JSON)
         target_include_directories(${_tgt} PRIVATE ${GLAZE_PATH}/include)
         target_compile_definitions(${_tgt} PRIVATE TETHER_ENABLE_KLIPPER_JSON=1)
