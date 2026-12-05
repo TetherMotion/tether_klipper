@@ -75,12 +75,14 @@ TEST(PosdriveObjectTest, SegmentChainingAccumulates64BitPositions) {
     // Two batches; positions must chain across batch boundaries.
     objects::PosdriveBatch b1;
     b1.count = 2;
+    b1.firstClock = 50000; // first endpoint at anchor(0) + dt
     encodeRecord(b1.data, 50000, 100, 100ll << 16);   // 1ms, +100 units
     encodeRecord(b1.data, 50000, 100, 100ll << 16);
     ASSERT_TRUE(pd.enqueueBatch(b1));
 
     objects::PosdriveBatch b2;
     b2.count = 1;
+    b2.firstClock = 150000; // continues where b1 ended (100000) + dt
     encodeRecord(b2.data, 50000, -50, -(50ll << 16));
     ASSERT_TRUE(pd.enqueueBatch(b2));
 
@@ -101,6 +103,7 @@ TEST(PosdriveObjectTest, LinearInterpolationWithinSegment) {
 
     objects::PosdriveBatch b;
     b.count = 1;
+    b.firstClock = 500000; // first endpoint at anchor(0) + dt
     // 10ms (500k ticks), +1000 units -> slope 100k units/s
     encodeRecord(b.data, 500000, 1000, 100000ll << 16);
     ASSERT_TRUE(pd.enqueueBatch(b));
@@ -123,6 +126,7 @@ TEST(PosdriveObjectTest, VelocityFeedforwardIsReported) {
 
     objects::PosdriveBatch b;
     b.count = 1;
+    b.firstClock = 500000;
     encodeRecord(b.data, 500000, 1000, 100000ll << 16);
     ASSERT_TRUE(pd.enqueueBatch(b));
     pd.tick(0);
@@ -136,6 +140,7 @@ TEST(PosdriveObjectTest, CoastingWithinToleranceAndResume) {
 
     objects::PosdriveBatch b;
     b.count = 1;
+    b.firstClock = 500000;
     encodeRecord(b.data, 500000, 1000, 100000ll << 16);
     ASSERT_TRUE(pd.enqueueBatch(b));
     pd.tick(0);
@@ -153,6 +158,7 @@ TEST(PosdriveObjectTest, CoastingWithinToleranceAndResume) {
     // New data arrives within the tolerance window: stream resumes.
     objects::PosdriveBatch b2;
     b2.count = 1;
+    b2.firstClock = 1000000; // continues at 500000 + dt
     encodeRecord(b2.data, 500000, 500, 50000ll << 16);
     ASSERT_TRUE(pd.enqueueBatch(b2));
     pd.tick(500000 + 2);
@@ -167,6 +173,7 @@ TEST(PosdriveObjectTest, UnderrunErrorBeyondTolerance) {
 
     objects::PosdriveBatch b;
     b.count = 1;
+    b.firstClock = 500000;
     encodeRecord(b.data, 500000, 1000, 100000ll << 16);
     ASSERT_TRUE(pd.enqueueBatch(b));
     pd.tick(0);
@@ -187,6 +194,7 @@ TEST(PosdriveObjectTest, QueueReportingTracksLastEndpoint) {
 
     objects::PosdriveBatch b;
     b.count = 2;
+    b.firstClock = 50000;
     encodeRecord(b.data, 50000, 100, 0);
     encodeRecord(b.data, 50000, 100, 0);
     ASSERT_TRUE(pd.enqueueBatch(b));

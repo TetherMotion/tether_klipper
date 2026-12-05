@@ -94,12 +94,24 @@ bool Posdrive::decodeNext() {
                 return false;
             }
             bs.pos = static_cast<size_t>(p - bs.data.data());
+            const bool firstOfBatch = bs.idx == 0;
             bs.idx++;
             const bool batchDone = bs.idx >= bs.count;
-            // Advance the stream segment.
-            segStartClock_ = segEndClock_;
+            // Advance the stream segment.  The batch clock is the absolute
+            // MCU clock of the FIRST endpoint in the batch (see poscompress.c
+            // on the host): anchoring it keeps the stream synchronised in
+            // absolute time even when the host rewinds/restarts the chain
+            // (stream start, homing resets).  Positions always chain
+            // cumulatively - they are continuous across batch boundaries by
+            // design.
+            if (firstOfBatch) {
+                segEndClock_ = bs.firstClock;
+                segStartClock_ = bs.firstClock - dt;
+            } else {
+                segStartClock_ = segEndClock_;
+                segEndClock_ += dt;
+            }
             segStartPos_ = segEndPos_;
-            segEndClock_ += dt;
             segEndPos_ += dpos;
             segVelQ16_ = velQ16;
             haveSeg_ = true;
