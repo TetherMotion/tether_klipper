@@ -75,14 +75,14 @@ TEST(PosdriveObjectTest, SegmentChainingAccumulates64BitPositions) {
     // Two batches; positions must chain across batch boundaries.
     objects::PosdriveBatch b1;
     b1.count = 2;
-    b1.firstClock = 50000; // first endpoint at anchor(0) + dt
+    b1.firstClock = 51000; // absolute: anchor clock 1000 + dt 50000
     encodeRecord(b1.data, 50000, 100, 100ll << 16);   // 1ms, +100 units
     encodeRecord(b1.data, 50000, 100, 100ll << 16);
     ASSERT_TRUE(pd.enqueueBatch(b1));
 
     objects::PosdriveBatch b2;
     b2.count = 1;
-    b2.firstClock = 150000; // continues where b1 ended (100000) + dt
+    b2.firstClock = 151000; // absolute: continues where b1 ended (101000) + dt
     encodeRecord(b2.data, 50000, -50, -(50ll << 16));
     ASSERT_TRUE(pd.enqueueBatch(b2));
 
@@ -297,7 +297,7 @@ TEST_F(PosdriveDeviceTest, ConfigQueueAndPositionFlow) {
     dataParam.bytes = data;
     dataParam.isInteger = false;
     ASSERT_TRUE(host_->sendCommand("queue_posdrive oid=%c clock=%u count=%c data=%*s",
-        {protocol::ParamValue{5}, protocol::ParamValue{500000},
+        {protocol::ParamValue{5}, protocol::ParamValue{550000}, // absolute: anchor 50000 + dt 500000
          protocol::ParamValue{1}, dataParam}));
     pumpBoth();
 
