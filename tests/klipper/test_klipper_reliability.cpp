@@ -60,7 +60,7 @@ TEST(KlipperSerialQueue, SendAndAck) {
     auto rd = dev.readAll();
     auto pb = parseBlock(rd);
     ASSERT_EQ(pb.status, BlockParseStatus::Ok);
-    auto ack = buildAckBlock(pb.block.sequence);
+    auto ack = buildAckBlock((pb.block.sequence + 1) & 0x0F); // next-expected
     dev.write(ack);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     auto ackRd = host.readAll();

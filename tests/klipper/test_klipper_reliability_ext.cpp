@@ -183,9 +183,9 @@ TEST(KlipperSerialQueueExt, AckClearsFrontBlock) {
     }
     EXPECT_EQ(sq.pendingCount(), 3u);
 
-    // Ack the front block (seq=0)
+    // Ack the front block: next-expected ack 1 covers seq 0
     MessageBlock ack;
-    ack.sequence = 0;
+    ack.sequence = 1;
     sq.processAck(ack);
     EXPECT_EQ(sq.pendingCount(), 2u); // 1 and 2 remain
 }
@@ -198,24 +198,10 @@ TEST(KlipperSerialQueueExt, AckAll) {
         sq.send(std::vector<uint8_t>{static_cast<uint8_t>(i)});
     }
 
-    // Ack the last block (seq=2) - this clears all up to and including it
+    // Next-expected acks are cumulative: acking up to the last block
+    // (next-expected 3) clears everything behind it in order.
     MessageBlock ack;
-    ack.sequence = 2;
-    sq.processAck(ack);
-    // The implementation only pops the front if it matches,
-    // so we need to ack sequentially
-    EXPECT_EQ(sq.pendingCount(), 3u); // Not cleared because front is 0, not 2
-
-    // Ack front block
-    ack.sequence = 0;
-    sq.processAck(ack);
-    EXPECT_EQ(sq.pendingCount(), 2u);
-
-    ack.sequence = 1;
-    sq.processAck(ack);
-    EXPECT_EQ(sq.pendingCount(), 1u);
-
-    ack.sequence = 2;
+    ack.sequence = 3;
     sq.processAck(ack);
     EXPECT_EQ(sq.pendingCount(), 0u);
     EXPECT_TRUE(sq.canSend());
@@ -240,9 +226,9 @@ TEST(KlipperSerialQueueExt, CanSendAfterAck) {
     sq.send(std::vector<uint8_t>{0x02});
     EXPECT_FALSE(sq.canSend());
 
-    // Ack first block
+    // Ack first block (next-expected 1 covers seq 0)
     MessageBlock ack;
-    ack.sequence = 0;
+    ack.sequence = 1;
     sq.processAck(ack);
 
     EXPECT_TRUE(sq.canSend());
@@ -271,7 +257,7 @@ TEST(KlipperSerialQueueExt, SequenceWraps) {
         EXPECT_EQ(*seq, static_cast<uint8_t>(i));
 
         MessageBlock ack;
-        ack.sequence = *seq;
+        ack.sequence = static_cast<uint8_t>((*seq + 1) & 0x0F);
         sq.processAck(ack);
     }
 
@@ -296,7 +282,7 @@ TEST(KlipperSerialQueueExt, AckCallback) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
     MessageBlock ack;
-    ack.sequence = 0;
+    ack.sequence = 1; // next-expected covering seq 0
     sq.processAck(ack);
 
     EXPECT_TRUE(callbackCalled);
@@ -361,10 +347,10 @@ TEST(KlipperSerialQueueExt, SendAndAckMultipleCycles) {
     for (int i = 0; i < 4; ++i) {
         EXPECT_TRUE(sq.send(std::vector<uint8_t>{static_cast<uint8_t>(i)}).has_value());
     }
-    // Ack sequentially from front
+    // Ack sequentially from front (next-expected: one past each block)
     for (int i = 0; i < 4; ++i) {
         MessageBlock ack;
-        ack.sequence = static_cast<uint8_t>(i);
+        ack.sequence = static_cast<uint8_t>(i + 1);
         sq.processAck(ack);
     }
     EXPECT_EQ(sq.pendingCount(), 0u);
@@ -378,7 +364,7 @@ TEST(KlipperSerialQueueExt, SendAndAckMultipleCycles) {
     // Ack sequentially
     for (int i = 0; i < 4; ++i) {
         MessageBlock ack;
-        ack.sequence = static_cast<uint8_t>(i + 4);
+        ack.sequence = static_cast<uint8_t>(i + 5);
         sq.processAck(ack);
     }
     EXPECT_EQ(sq.pendingCount(), 0u);

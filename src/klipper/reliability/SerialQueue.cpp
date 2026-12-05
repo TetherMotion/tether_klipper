@@ -41,11 +41,17 @@ void SerialQueue::processAck(const protocol::MessageBlock& block) {
     std::lock_guard<std::mutex> lk(mutex_);
     uint8_t ackedSeq = block.sequence;
 
-    // Measure RTT for the acked block
+    // Klipper ack semantics: incoming acks carry the NEXT sequence the peer
+    // expects (last received + 1), so a pending block with sequence N is
+    // acked once ackedSeq advances past N.  The newest acked sequence is
+    // therefore ackedSeq - 1 (mod 16).
+    const uint8_t newestAcked = (ackedSeq + 0x0F) & 0x0F;
+
+    // Measure RTT for the most recently acked block
     if (!pending_.empty() && ackCb_) {
         auto now = Clock::now();
         for (const auto& pb : pending_) {
-            if (pb.sequence == ackedSeq) {
+            if (pb.sequence == newestAcked) {
                 double rtt = std::chrono::duration<double>(now - pb.sendTime).count();
                 rto_.update(rtt);
                 ackCb_(rtt);
@@ -54,17 +60,16 @@ void SerialQueue::processAck(const protocol::MessageBlock& block) {
         }
     }
 
-    // Remove all pending blocks with sequence <= ackedSeq (mod 16).
-    // Use index-based approach to avoid modifying while iterating.
+    // Remove all pending blocks the ack covers: those strictly behind
+    // ackedSeq in the 16-sequence window.  frontSeq == ackedSeq means the
+    // peer has not received that block yet; a distance outside [1,8) means
+    // the block is ahead of the ack (still in flight).
     while (!pending_.empty()) {
         uint8_t frontSeq = pending_.front().sequence;
-        uint8_t distance = (ackedSeq - frontSeq) & 0x0F;
-        if (frontSeq != ackedSeq && distance > 0 && distance < 0x08) {
-            // frontSeq is ahead of ackedSeq — shouldn't happen for in-order acks.
-            break;
-        }
-        pending_.pop_front();
         if (frontSeq == ackedSeq) break;
+        uint8_t distance = (ackedSeq - frontSeq) & 0x0F;
+        if (distance == 0 || distance >= 0x08) break;
+        pending_.pop_front();
     }
     ackSeq_.set(ackedSeq);
 }
