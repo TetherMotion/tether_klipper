@@ -360,7 +360,7 @@ int main(int argc, char* argv[])
     std::vector<bool> assigned(slave_indices.size(), false);
     std::vector<uint8_t> boundOids;
 
-    while (!sig.stopRequested()) {
+    while (!sig.stop_requested()) {
         device.pump();
 
         // Advance the virtual MCU clock by the real elapsed time.
