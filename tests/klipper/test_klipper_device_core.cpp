@@ -55,7 +55,7 @@ TEST_F(KlipperDeviceCoreTest, InitialState) {
 }
 
 TEST_F(KlipperDeviceCoreTest, AllocateOids) {
-    bool ok = host_->sendCommand("allocate_oids oid=%c", {protocol::ParamValue{5}});
+    bool ok = host_->sendCommand("allocate_oids count=%c", {protocol::ParamValue{5}});
     EXPECT_TRUE(ok);
     for (int i = 0; i < 50; ++i) { dev_->pump(); host_->pump(); }
     EXPECT_EQ(dev_->allocatedOidCount(), 5u);

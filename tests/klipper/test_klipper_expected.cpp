@@ -245,7 +245,7 @@ TEST_F(KlippyExpectedTest, TrySendCommandSuccess) {
 TEST_F(KlippyExpectedTest, TrySendCommandWithParams) {
     klippy::tryConnect(*host_);
     ASSERT_TRUE(klippy::tryDownloadDictionary(*host_, [this](){ dev_->pump(); }).has_value());
-    auto result = klippy::trySendCommand(*host_, "allocate_oids oid=%c",
+    auto result = klippy::trySendCommand(*host_, "allocate_oids count=%c",
         {protocol::ParamValue{static_cast<int32_t>(3)}});
     EXPECT_TRUE(result.has_value());
     for (int i = 0; i < 50; ++i) { dev_->pump(); host_->pump(); }

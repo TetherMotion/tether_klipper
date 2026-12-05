@@ -35,7 +35,7 @@ using namespace tether::klipper::objects;
 /// Build a minimal dictionary with the core commands needed for testing.
 static DataDictionary makeTestDict() {
     DataDictionary dict;
-    dict.addCommand("allocate_oids oid=%c");
+    dict.addCommand("allocate_oids count=%c");
     dict.addCommand("get_config");
     dict.addCommand("get_status");
     dict.addCommand("shutdown");
@@ -117,7 +117,7 @@ TEST(KlipperDeviceReset, ClearsOidAllocator) {
     device->start();
 
     // Allocate some OIDs.
-    auto allocMsgid = dict.lookupCommand("allocate_oids oid=%c");
+    auto allocMsgid = dict.lookupCommand("allocate_oids count=%c");
     ASSERT_TRUE(allocMsgid);
     std::vector<uint8_t> content;
     ASSERT_TRUE(encodeMessage(dict, *allocMsgid,
