@@ -474,9 +474,11 @@ void PrinterHeaters::registerSensor(ConfigWrapper& config,
         return source->getTemp(eventtime);
     };
     if (auto* gcode = lookupGcode(printer_)) {
-        gcode->registerMuxCommand(
+        gcode->registerAsyncMuxCommand(
             "TEMPERATURE_WAIT", "SENSOR", sensorName,
-            [this](GcodeCommand& gcmd) { cmdTemperatureWait(gcmd); },
+            [this](GcodeCommand& gcmd) -> Task<void> {
+                return cmdTemperatureWait(gcmd);
+            },
             "Wait for a temperature on a sensor");
     }
     // Upstream: gcode_id defaults to config 'gcode_id' when not given.
@@ -569,23 +571,25 @@ StatusMap PrinterHeaters::getStatus(double eventtime)
     return res;
 }
 
-void PrinterHeaters::setTemperature(Heater* heater, double temp,
-                                    bool wait)
+void PrinterHeaters::setTemperature(Heater* heater, double temp)
 {
     if (ToolHead* toolhead = lookupToolHeadObj(printer_))
         toolhead->registerLookaheadCallback([](double) {});
     heater->setTemp(temp);
-    if (wait && temp)
-        tempWaitTask_ = waitForTemperature(heater, nullptr);
+}
+
+Task<void> PrinterHeaters::setTemperatureAndWait(
+    Heater* heater, double temp, GcodeCommand& gcmd)
+{
+    setTemperature(heater, temp);
+    if (temp)
+        co_await waitForTemperature(heater, gcmd);
+    co_return;
 }
 
 Task<void> PrinterHeaters::waitForTemperature(Heater* heater,
-                                              GcodeCommand* /*gcmd*/)
+                                              GcodeCommand& gcmd)
 {
-    // Upstream _wait_for_temperature also emits M105 reports through
-    // the gcode responder each second; Tether's synchronous handlers
-    // cannot capture the responder safely, so reports are deferred to
-    // KLIPPY-040 (TODO).  Fileoutput short-circuits upstream too.
     if (printer_->startArgs().debugoutput.has_value())
         co_return;
     double eventtime = reactor_.monotonic();
@@ -594,29 +598,15 @@ Task<void> PrinterHeaters::waitForTemperature(Heater* heater,
         // (kept for parity of side effects even though unused here).
         if (ToolHead* toolhead = lookupToolHeadObj(printer_))
             (void)toolhead->getLastMoveTime();
+        if (gcmd.responder())
+            gcmd.responder()->respondRaw(getTempReport(eventtime));
         co_await sleepUntil(reactor_, eventtime + 1.);
         eventtime = reactor_.monotonic();
     }
     co_return;
 }
 
-Task<void> PrinterHeaters::temperatureWaitTask(
-    const std::string& /*sensorName*/, double minTemp, double maxTemp,
-    std::function<std::pair<double, double>(double)> getTemp)
-{
-    double eventtime = reactor_.monotonic();
-    while (!printer_->isShutdown()) {
-        auto [temp, target] = getTemp(eventtime);
-        (void)target;
-        if (temp >= minTemp && temp <= maxTemp)
-            co_return;
-        co_await sleepUntil(reactor_, eventtime + 1.);
-        eventtime = reactor_.monotonic();
-    }
-    co_return;
-}
-
-void PrinterHeaters::cmdTemperatureWait(GcodeCommand& gcmd)
+Task<void> PrinterHeaters::cmdTemperatureWait(GcodeCommand& gcmd)
 {
     const std::string sensorName = gcmd.get("SENSOR");
     const double minTemp =
@@ -631,9 +621,7 @@ void PrinterHeaters::cmdTemperatureWait(GcodeCommand& gcmd)
         throw CommandError(
             "Error on 'TEMPERATURE_WAIT': missing MINIMUM or MAXIMUM.");
     if (printer_->startArgs().debugoutput.has_value())
-        return;
-    // Upstream: `sensor_name in self.heaters` (short names) else
-    // printer.lookup_object(sensor_name).get_temp(eventtime).
+        co_return;
     std::function<std::pair<double, double>(double)> getTemp;
     if (auto it = heaters_.find(sensorName); it != heaters_.end()) {
         Heater* h = it->second.get();
@@ -646,10 +634,21 @@ void PrinterHeaters::cmdTemperatureWait(GcodeCommand& gcmd)
                                sensorName + "'");
         getTemp = [src](double t) { return src->getTemp(t); };
     }
-    // The blocking wait loop is a reactor task upstream; here we spawn
-    // it fire-and-forget (reports deferred, see waitForTemperature).
-    tempWaitTask_ = temperatureWaitTask(sensorName, minTemp, maxTemp,
-                                        std::move(getTemp));
+
+    double eventtime = reactor_.monotonic();
+    while (!printer_->isShutdown()) {
+        auto [temp, target] = getTemp(eventtime);
+        (void)target;
+        if (temp >= minTemp && temp <= maxTemp)
+            co_return;
+        if (ToolHead* toolhead = lookupToolHeadObj(printer_))
+            (void)toolhead->getLastMoveTime();
+        if (gcmd.responder())
+            gcmd.responder()->respondRaw(getTempReport(eventtime));
+        co_await sleepUntil(reactor_, eventtime + 1.);
+        eventtime = reactor_.monotonic();
+    }
+    co_return;
 }
 
 void PrinterHeaters::cmdM105(GcodeCommand& gcmd)

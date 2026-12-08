@@ -29,6 +29,8 @@ namespace tether::klipper::host {
  */
 template<typename T>
 class Completion {
+    struct State;
+
 public:
     explicit Completion(Reactor& reactor)
         : m_reactor(&reactor), m_state(std::make_shared<State>()) {}
@@ -38,28 +40,13 @@ public:
         complete(std::move(value));
     }
 
-    // Copies share the result state but never the waiter slot: only the
-    // object that actually suspended owns it.
-    Completion(const Completion& other)
-        : m_reactor(other.m_reactor), m_state(other.m_state) {}
-    Completion& operator=(const Completion& other)
-    {
-        m_reactor = other.m_reactor;
-        m_state = other.m_state;
-        m_slot.reset();
-        return *this;
-    }
-    Completion(Completion&& other) noexcept
-        : m_reactor(other.m_reactor),
-          m_state(std::move(other.m_state)),
-          m_slot(std::move(other.m_slot)) {}
-    Completion& operator=(Completion&& other) noexcept
-    {
-        m_reactor = other.m_reactor;
-        m_state = std::move(other.m_state);
-        m_slot = std::move(other.m_slot);
-        return *this;
-    }
+    // Copies share the result state. Each co_await creates its own
+    // frame-owned waiter slot, so multiple coroutines can wait on one
+    // completion object as upstream permits.
+    Completion(const Completion&) = default;
+    Completion& operator=(const Completion&) = default;
+    Completion(Completion&&) noexcept = default;
+    Completion& operator=(Completion&&) noexcept = default;
 
     /// True once complete() has been called.
     bool test() const
@@ -85,23 +72,54 @@ public:
         resumeWaiters(std::move(waiters));
     }
 
-    // Awaitable interface; resumes with the stored value on the reactor thread.
-    bool await_ready() const { return test(); }
-    bool await_suspend(std::coroutine_handle<> handle)
-    {
-        std::lock_guard<std::mutex> lock(m_state->mutex);
-        if (m_state->ready)
-            return false;
-        if (m_reactor && m_reactor->pausePrevented())
-            throw ReactorError("Internal error - reactor pause disabled");
-        m_slot = std::make_shared<WaiterSlot>(WaiterSlot{handle});
-        m_state->waiters.push_back(m_slot);
-        return true;
-    }
+    class Awaiter {
+    public:
+        explicit Awaiter(const Completion& completion)
+            : m_reactor(completion.m_reactor), m_state(completion.m_state) {}
+
+        bool await_ready() const
+        {
+            std::lock_guard<std::mutex> lock(m_state->mutex);
+            return m_state->ready;
+        }
+        bool await_suspend(std::coroutine_handle<> handle)
+        {
+            std::lock_guard<std::mutex> lock(m_state->mutex);
+            if (m_state->ready)
+                return false;
+            if (m_reactor && m_reactor->pausePrevented())
+                throw ReactorError("Internal error - reactor pause disabled");
+            m_slot = std::make_shared<WaiterSlot>(WaiterSlot{handle});
+            m_state->waiters.push_back(m_slot);
+            return true;
+        }
+        T await_resume()
+        {
+            std::lock_guard<std::mutex> lock(m_state->mutex);
+            if constexpr (std::is_copy_constructible_v<T>)
+                return *m_state->value;
+            else
+                return std::move(*m_state->value);
+        }
+
+    private:
+        Reactor* m_reactor;
+        std::shared_ptr<State> m_state;
+        std::shared_ptr<WaiterSlot> m_slot;
+    };
+
+    Awaiter operator co_await() const { return Awaiter(*this); }
+
+    /// Direct result access for callers that already know the completion
+    /// is ready (test/query helpers). Uses the same copy/move policy as
+    /// the awaiter.
     T await_resume()
     {
         std::lock_guard<std::mutex> lock(m_state->mutex);
-        return std::move(*m_state->value);
+        if constexpr (std::is_copy_constructible_v<T>)
+            return *m_state->value;
+        else
+            return std::move(*m_state->value);
     }
 
 private:
@@ -125,37 +143,20 @@ private:
 
     Reactor* m_reactor = nullptr;
     std::shared_ptr<State> m_state;
-    /// Waiter slot owned while this object is the awaited expression;
-    /// freed with the coroutine frame so stale waiters are never resumed.
-    std::shared_ptr<WaiterSlot> m_slot;
 };
 
 template<>
 class Completion<void> {
+    struct State;
+
 public:
     explicit Completion(Reactor& reactor)
         : m_reactor(&reactor), m_state(std::make_shared<State>()) {}
 
-    Completion(const Completion& other)
-        : m_reactor(other.m_reactor), m_state(other.m_state) {}
-    Completion& operator=(const Completion& other)
-    {
-        m_reactor = other.m_reactor;
-        m_state = other.m_state;
-        m_slot.reset();
-        return *this;
-    }
-    Completion(Completion&& other) noexcept
-        : m_reactor(other.m_reactor),
-          m_state(std::move(other.m_state)),
-          m_slot(std::move(other.m_slot)) {}
-    Completion& operator=(Completion&& other) noexcept
-    {
-        m_reactor = other.m_reactor;
-        m_state = std::move(other.m_state);
-        m_slot = std::move(other.m_slot);
-        return *this;
-    }
+    Completion(const Completion&) = default;
+    Completion& operator=(const Completion&) = default;
+    Completion(Completion&&) noexcept = default;
+    Completion& operator=(Completion&&) noexcept = default;
 
     bool test() const
     {
@@ -177,18 +178,37 @@ public:
         resumeWaiters(std::move(waiters));
     }
 
-    bool await_ready() const { return test(); }
-    bool await_suspend(std::coroutine_handle<> handle)
-    {
-        std::lock_guard<std::mutex> lock(m_state->mutex);
-        if (m_state->ready)
-            return false;
-        if (m_reactor && m_reactor->pausePrevented())
-            throw ReactorError("Internal error - reactor pause disabled");
-        m_slot = std::make_shared<WaiterSlot>(WaiterSlot{handle});
-        m_state->waiters.push_back(m_slot);
-        return true;
-    }
+    class Awaiter {
+    public:
+        explicit Awaiter(const Completion& completion)
+            : m_reactor(completion.m_reactor), m_state(completion.m_state) {}
+
+        bool await_ready() const
+        {
+            std::lock_guard<std::mutex> lock(m_state->mutex);
+            return m_state->ready;
+        }
+        bool await_suspend(std::coroutine_handle<> handle)
+        {
+            std::lock_guard<std::mutex> lock(m_state->mutex);
+            if (m_state->ready)
+                return false;
+            if (m_reactor && m_reactor->pausePrevented())
+                throw ReactorError("Internal error - reactor pause disabled");
+            m_slot = std::make_shared<WaiterSlot>(WaiterSlot{handle});
+            m_state->waiters.push_back(m_slot);
+            return true;
+        }
+        void await_resume() const noexcept {}
+
+    private:
+        Reactor* m_reactor;
+        std::shared_ptr<State> m_state;
+        std::shared_ptr<WaiterSlot> m_slot;
+    };
+
+    Awaiter operator co_await() const { return Awaiter(*this); }
+
     void await_resume() const noexcept {}
 
 private:
@@ -211,9 +231,6 @@ private:
 
     Reactor* m_reactor = nullptr;
     std::shared_ptr<State> m_state;
-    /// Waiter slot owned while this object is the awaited expression;
-    /// freed with the coroutine frame so stale waiters are never resumed.
-    std::shared_ptr<WaiterSlot> m_slot;
 };
 
 /**

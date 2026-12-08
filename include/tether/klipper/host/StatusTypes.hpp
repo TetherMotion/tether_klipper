@@ -66,11 +66,23 @@ struct StatusValue {
 
 /**@brief Ordered list of status values. */
 struct StatusList {
+    StatusList() = default;
+    StatusList(const StatusList&) = delete;
+    StatusList& operator=(const StatusList&) = delete;
+    StatusList(StatusList&&) noexcept = default;
+    StatusList& operator=(StatusList&&) noexcept = default;
+
     std::vector<StatusValue> items;
 };
 
 /**@brief Object/dictionary of status values. */
 struct StatusMap {
+    StatusMap() = default;
+    StatusMap(const StatusMap&) = delete;
+    StatusMap& operator=(const StatusMap&) = delete;
+    StatusMap(StatusMap&&) noexcept = default;
+    StatusMap& operator=(StatusMap&&) noexcept = default;
+
     std::map<std::string, StatusValue> items;
 };
 

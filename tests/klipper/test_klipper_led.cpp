@@ -372,8 +372,15 @@ TEST(KlipperLedPwmSync, SyncWithoutToolheadReportsError)
     std::vector<std::string> output;
     f.gcode()->registerOutputHandler(
         [&output](const std::string& m) { output.push_back(m); });
-    // SYNC=1 requires a toolhead object (none loaded here).
-    f.gcode()->processCommands({"SET_LED LED=lamp1 RED=1 SYNC=1"}, false);
+    // SYNC=1 requires a toolhead object (none loaded here).  Upstream
+    // _process_commands rethrows command errors when need_ack=False.
+    try {
+        f.gcode()->processCommands({"SET_LED LED=lamp1 RED=1 SYNC=1"},
+                                   false);
+        FAIL() << "expected CommandError";
+    } catch (const CommandError& e) {
+        EXPECT_NE(std::string(e.what()).find("toolhead"), std::string::npos);
+    }
     bool sawError = false;
     for (const auto& m : output)
         if (m.find("toolhead") != std::string::npos)
@@ -637,15 +644,16 @@ TEST(KlipperLedHelper, SetLedTemplateRenders)
         [&] { return f.neopixelUpdates.size() > before; }, 4000));
 
     const auto& last = f.neopixelUpdates.back();
+    // Upstream send_data transmits only changed framebuffer bytes.  After
+    // the initial all-black frame, GRB red is framebuffer byte 1, so the
+    // update is a one-byte diff at pos=1.
+    EXPECT_EQ(last[1].integer, 1);
     const auto bytes = paramBytes(last[2]);
-    ASSERT_EQ(bytes.size(), 3u);
-    // GRB default order: red -> byte1.
-    EXPECT_EQ(bytes[1], 255);
-    EXPECT_EQ(bytes[0], 0);
-    EXPECT_EQ(bytes[2], 0);
+    ASSERT_EQ(bytes.size(), 1u);
+    EXPECT_EQ(bytes[0], 255);
 }
 
-TEST(KlipperLedHelper, SetLedMuxUnknownNameIgnored)
+TEST(KlipperLedHelper, SetLedMuxUnknownNameReportsError)
 {
     Fixture f("[neopixel strip1]\n"
               "pin = PA2\n"
@@ -657,10 +665,19 @@ TEST(KlipperLedHelper, SetLedMuxUnknownNameIgnored)
     std::vector<std::string> output;
     f.gcode()->registerOutputHandler(
         [&output](const std::string& m) { output.push_back(m); });
-    f.gcode()->processCommands({"SET_LED LED=nosuch RED=1 SYNC=0"}, false);
+    // Upstream _process_commands rethrows command errors when
+    // need_ack=False after emitting the !! response.
+    try {
+        f.gcode()->processCommands({"SET_LED LED=nosuch RED=1 SYNC=0"},
+                                   false);
+        FAIL() << "expected CommandError";
+    } catch (const CommandError& e) {
+        EXPECT_NE(std::string(e.what()).find("not valid for LED"),
+                  std::string::npos);
+    }
     bool sawError = false;
     for (const auto& m : output)
-        if (m.find("Error") != std::string::npos)
+        if (m.find("not valid for LED") != std::string::npos)
             sawError = true;
     EXPECT_TRUE(sawError);
 }

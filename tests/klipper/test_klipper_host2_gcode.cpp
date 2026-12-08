@@ -342,6 +342,39 @@ TEST(GcodeDispatch, ExtendedMalformedParams) {
     EXPECT_TRUE(sawBang);
 }
 
+Task<void> waitForGate(Completion<void>& gate, bool& done)
+{
+    co_await gate;
+    done = true;
+    co_return;
+}
+
+TEST(GcodeDispatch, AsyncCommandSuspendsRemainderOfBatch) {
+    Fixture f;
+    Completion<void> gate(f.reactor);
+    bool asyncDone = false;
+    f.gcode->registerAsyncCommand(
+        "ASYNC_WAIT",
+        [&](GcodeCommand&) -> Task<void> {
+            return waitForGate(gate, asyncDone);
+        });
+    f.ready();
+    f.out.clear();
+
+    f.gcode->processCommands({"ASYNC_WAIT", "ECHO done=yes"});
+    EXPECT_FALSE(asyncDone);
+    EXPECT_TRUE(f.out.empty());
+
+    gate.complete();
+    f.reactor.pause(f.reactor.monotonic() + 0.03);
+
+    EXPECT_TRUE(asyncDone);
+    ASSERT_EQ(f.out.size(), 3u);
+    EXPECT_EQ(f.out[0], "ok");
+    EXPECT_EQ(f.out[1], "// ECHO done=yes");
+    EXPECT_EQ(f.out[2], "ok");
+}
+
 TEST(GcodeDispatch, MuxCommand) {
     Fixture f;
     std::string hit;

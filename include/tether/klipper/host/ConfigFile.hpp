@@ -220,7 +220,7 @@ public:
     void disallowIncludeConflicts(const ConfigFile& regularFileconfig);
 
 private:
-    /// Returns {regularData, autosaveData}; both "" autosave = none/corrupt.
+    /// Returns {regularData, autosaveData}; corrupt data returns {data, ""}.
     static std::pair<std::string, std::string>
     findAutosaveData(const std::string& data);
     /// Comment out autosave lines duplicating options in `fileconfig`.
@@ -229,7 +229,6 @@ private:
 
     Printer* printer_ = nullptr;
     ConfigFile autosaveFileconfig_;
-    bool autosaveLoaded_ = false;
     std::map<std::string, std::optional<StatusMap>> pendingItems_;
     bool savePending_ = false;
 };

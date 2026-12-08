@@ -88,13 +88,25 @@ public:
 class FakeSensor : public TemperatureSensor {
 public:
     void setupMinMax(double, double) override {}
-    void setupCallback(std::function<void(double, double)>) override {}
+    void setupCallback(
+        std::function<void(double, double)> cb) override
+    {
+        callback_ = std::move(cb);
+    }
     double getReportTimeDelta() const override { return 0.1; }
     std::pair<double, double> getTemp(double) override
     {
         return {temp_, 0.};
     }
+    void report(double temp, double readTime)
+    {
+        temp_ = temp;
+        if (callback_)
+            callback_(readTime, temp);
+    }
     double temp_ = 0.;
+private:
+    std::function<void(double, double)> callback_;
 };
 
 std::string stepperSection(char axis, int pinBase)
@@ -152,11 +164,12 @@ std::string extruderSection(bool withStepper = true,
 }
 
 struct ExFixture {
-    explicit ExFixture(const std::string& config)
+    explicit ExFixture(const std::string& config, bool fileoutput = true)
     {
         // debugoutput marks the printer as fileoutput upstream, which
         // is what makes heater.can_extrude true without a real sensor.
-        args.debugoutput = "/tmp/klipper_extruder_dbg";
+        if (fileoutput)
+            args.debugoutput = "/tmp/klipper_extruder_dbg";
         printer = std::make_unique<Printer>(reactor, args);
         printer->addObject("pins", std::make_shared<PrinterPins>());
         printer->addObject("gcode",
@@ -184,8 +197,10 @@ struct ExFixture {
             printer->loadObject(rootCfg, "heaters"));
         pheaters->addSensorFactory(
             "test_sensor",
-            [](ConfigWrapper&) {
-                return std::make_shared<FakeSensor>();
+            [this](ConfigWrapper&) {
+                auto sensor = std::make_shared<FakeSensor>();
+                sensors_.push_back(sensor);
+                return sensor;
             });
 
         // Toolhead must exist before extruders register themselves.
@@ -233,6 +248,7 @@ struct ExFixture {
     std::shared_ptr<FakeSync> sync_;
     std::shared_ptr<Mcu> mcu_;
     std::shared_ptr<transport::LoopbackTransport> transport_;
+    std::vector<std::shared_ptr<FakeSensor>> sensors_;
 };
 
 MoveContext testMoveContext()
@@ -470,6 +486,47 @@ TEST(Extruder, M109WithZeroTempDoesNotWait)
     (void)temp;
 }
 
+TEST(Extruder, M109BlocksUntilSensorReachesTarget)
+{
+    ExFixture f(cartesianConfig() + extruderSection(), false);
+    auto extruders = f.addExtruders();
+    ASSERT_EQ(extruders.size(), 1u);
+    ASSERT_FALSE(f.sensors_.empty());
+    f.printer->sendEvent("klippy:ready");
+    auto* gcode = dynamic_cast<GcodeDispatch*>(
+        f.printer->lookupObject("gcode").get());
+    std::vector<std::string> out;
+    gcode->registerOutputHandler(
+        [&](const std::string& msg) { out.push_back(msg); });
+
+    gcode->processCommands({"M109 S150", "ECHO done=yes"});
+    bool sawOk = false;
+    bool sawEcho = false;
+    for (const auto& line : out)
+    {
+        sawOk |= line == "ok";
+        sawEcho |= line == "// ECHO done=yes";
+    }
+    EXPECT_FALSE(sawOk);
+    EXPECT_FALSE(sawEcho);
+
+    f.reactor.pause(f.reactor.monotonic() + 1.1);
+    f.sensors_[0]->report(155., f.reactor.monotonic());
+    f.reactor.pause(f.reactor.monotonic() + 1.1);
+
+    int okCount = 0;
+    sawEcho = false;
+    for (const auto& line : out)
+    {
+        if (line == "ok")
+            ++okCount;
+        if (line == "// ECHO done=yes")
+            sawEcho = true;
+    }
+    EXPECT_TRUE(sawEcho);
+    EXPECT_EQ(okCount, 2);
+}
+
 TEST(Extruder, M104SelectsExtruderByIndex)
 {
     ExFixture f(cartesianConfig() + extruderSection() +
@@ -598,4 +655,76 @@ TEST(Extruder, SetERotationDistance)
     EXPECT_NE(invAfter, invBefore);
     (void)origBefore;
     (void)origAfter;
+}
+
+class WaitTempSource : public PrinterObject, public ITempSource {
+public:
+    explicit WaitTempSource(Printer* printer) : PrinterObject(printer) {}
+    std::pair<double, double> getTemp(double) override
+    {
+        return {temp_, 0.};
+    }
+    double temp_ = 20.;
+};
+
+TEST(PrinterHeatersTemperatureWait,
+     CommandWaitsForThresholdBeforeCompleting)
+{
+    Reactor reactor;
+    StartArgs args;
+    Printer printer(reactor, args);
+    auto gcodeObj = std::make_shared<GcodeDispatch>(printer);
+    printer.addObject("gcode", gcodeObj);
+    printer.addObject("toolhead",
+                      std::make_shared<PrinterObject>(&printer));
+    auto heaters = std::make_shared<PrinterHeaters>(&printer);
+    printer.addObject("heaters", heaters);
+    auto source = std::make_shared<WaitTempSource>(&printer);
+    printer.addObject("test_sensor", source);
+
+    ConfigFile fc = ConfigFileReader::buildFileconfig(
+        "[test_sensor]\n", "test.cfg");
+    auto tracking = std::make_shared<ConfigAccessTracking>();
+    ConfigWrapper cfg(&printer, &fc, tracking, "test_sensor");
+    heaters->registerSensor(cfg, source.get());
+
+    std::vector<std::string> out;
+    gcodeObj->registerOutputHandler(
+        [&](const std::string& msg) { out.push_back(msg); });
+    printer.sendEvent("klippy:ready");
+    out.clear();
+
+    gcodeObj->processCommands(
+        {"TEMPERATURE_WAIT SENSOR=test_sensor MINIMUM=50",
+         "ECHO done=yes"});
+    // Upstream reports M105 ("T:0" here) while waiting, but the queued
+    // ECHO and command acks must not run before the threshold is reached.
+    for (const auto& line : out)
+    {
+        EXPECT_NE(line, "ok");
+        EXPECT_NE(line, "// ECHO done=yes");
+    }
+    EXPECT_FALSE(out.empty());
+
+    reactor.pause(reactor.monotonic() + 1.1);
+    for (const auto& line : out)
+    {
+        EXPECT_NE(line, "ok");
+        EXPECT_NE(line, "// ECHO done=yes");
+    }
+
+    source->temp_ = 55.;
+    reactor.pause(reactor.monotonic() + 1.1);
+
+    bool sawEcho = false;
+    int okCount = 0;
+    for (const auto& line : out)
+    {
+        if (line == "// ECHO done=yes")
+            sawEcho = true;
+        if (line == "ok")
+            ++okCount;
+    }
+    EXPECT_TRUE(sawEcho);
+    EXPECT_EQ(okCount, 2);
 }

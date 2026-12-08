@@ -615,7 +615,15 @@ bool CallbackHandle::test() const
     return m_state->fired;
 }
 
-bool CallbackHandle::await_suspend(std::coroutine_handle<> handle)
+bool CallbackHandle::Awaiter::await_ready() const
+{
+    if (!m_state)
+        return true;
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->fired;
+}
+
+bool CallbackHandle::Awaiter::await_suspend(std::coroutine_handle<> handle)
 {
     if (!m_state)
         return false;

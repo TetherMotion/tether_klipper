@@ -139,10 +139,10 @@ PrinterHeaterBed::PrinterHeaterBed(ConfigWrapper& config)
     if (auto* gcode = lookupGcodeObj(printer)) {
         gcode->registerCommand(
             "M140",
-            [this](GcodeCommand& gcmd) { cmdM140(gcmd, false); });
-        gcode->registerCommand(
+            [this](GcodeCommand& gcmd) { cmdM140(gcmd); });
+        gcode->registerAsyncCommand(
             "M190",
-            [this](GcodeCommand& gcmd) { cmdM190(gcmd); });
+            [this](GcodeCommand& gcmd) { return cmdM190(gcmd); });
     }
 }
 
@@ -156,17 +156,18 @@ std::pair<bool, std::string> PrinterHeaterBed::stats(double eventtime)
     return heater_->stats(eventtime);
 }
 
-void PrinterHeaterBed::cmdM140(GcodeCommand& gcmd, bool wait)
+void PrinterHeaterBed::cmdM140(GcodeCommand& gcmd)
 {
     // Set Bed Temperature
     const double temp = gcmd.getFloat("S", 0.);
-    pheaters_->setTemperature(heater_.get(), temp, wait);
+    pheaters_->setTemperature(heater_.get(), temp);
 }
 
-void PrinterHeaterBed::cmdM190(GcodeCommand& gcmd)
+Task<void> PrinterHeaterBed::cmdM190(GcodeCommand& gcmd)
 {
     // Set Bed Temperature and Wait
-    cmdM140(gcmd, true);
+    const double temp = gcmd.getFloat("S", 0.);
+    co_await pheaters_->setTemperatureAndWait(heater_.get(), temp, gcmd);
 }
 
 // ---------------------------------------------------------------------------

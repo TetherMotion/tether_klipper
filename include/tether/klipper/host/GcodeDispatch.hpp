@@ -28,6 +28,8 @@ class GcodeDispatch;
 
 /// Command handler signature (upstream func(gcmd)).
 using GcodeHandler = std::function<void(GcodeCommand& gcmd)>;
+/// Coroutine command handler used by commands that must cooperatively wait.
+using AsyncGcodeHandler = std::function<Task<void>(GcodeCommand& gcmd)>;
 /// Registered output callback (upstream output_callbacks).
 using GcodeOutputCallback = std::function<void(const std::string& msg)>;
 
@@ -60,11 +62,22 @@ public:
         bool whenNotReady = false,
         std::optional<std::string> desc = std::nullopt);
 
+    /// Coroutine variant of register_command for handlers that may suspend.
+    void registerAsyncCommand(
+        const std::string& cmd, AsyncGcodeHandler func,
+        bool whenNotReady = false,
+        std::optional<std::string> desc = std::nullopt);
+
     /// Upstream register_mux_command. `value` of std::nullopt registers
     /// the Python-None entry (used when the key parameter is optional).
     void registerMuxCommand(const std::string& cmd, const std::string& key,
                             std::optional<std::string> value, GcodeHandler func,
                             std::optional<std::string> desc = std::nullopt);
+    /// Coroutine variant of register_mux_command.
+    void registerAsyncMuxCommand(
+        const std::string& cmd, const std::string& key,
+        std::optional<std::string> value, AsyncGcodeHandler func,
+        std::optional<std::string> desc = std::nullopt);
 
     const std::map<std::string, std::string>& getCommandHelp() const
     {
@@ -75,9 +88,16 @@ public:
 
     // -- Dispatch ---------------------------------------------------------------
 
-    /// Upstream _process_commands (public for GCodeIO).
-    void processCommands(const std::vector<std::string>& commands,
-                         bool needAck = true);
+    /// Upstream _process_commands (public for GCodeIO). Synchronous
+    /// commands complete before returning; a suspending command leaves the
+    /// remainder of the batch in a dispatcher-owned coroutine. The returned
+    /// completion fires when the whole batch has been processed.
+    Completion<void> processCommands(const std::vector<std::string>& commands,
+                                     bool needAck = true);
+
+    /// Coroutine form of _process_commands used by run_script().
+    Task<void> processCommandsAsync(std::vector<std::string> commands,
+                                    bool needAck = true);
 
     /// Upstream run_script_from_command: no mutex, no acks.
     void runScriptFromCommand(const std::string& script);
@@ -98,8 +118,8 @@ public:
     bool isPrinterReady() const { return isPrinterReady_; }
 
     // -- Builtin command handlers (upstream cmd_*) ------------------------------
-    void cmdDefault(GcodeCommand& gcmd);
-    void cmdMux(const std::string& command, GcodeCommand& gcmd);
+    Task<void> cmdDefault(GcodeCommand& gcmd);
+    Task<void> cmdMux(const std::string& command, GcodeCommand& gcmd);
     void cmdM110(GcodeCommand& gcmd);
     void cmdM112(GcodeCommand& gcmd);
     void cmdM115(GcodeCommand& gcmd);
@@ -112,11 +132,12 @@ public:
 
 private:
     using HandlerMap = std::map<std::string, GcodeHandler>;
+    using AsyncHandlerMap = std::map<std::string, AsyncGcodeHandler>;
     /// Upstream mux_commands values dict; insertion-ordered, nullopt key
     /// models the Python None entry (optional-key mux commands).
     struct MuxEntry {
         std::string key;
-        std::vector<std::pair<std::optional<std::string>, GcodeHandler>>
+        std::vector<std::pair<std::optional<std::string>, AsyncGcodeHandler>>
             values;
     };
 
@@ -128,10 +149,16 @@ private:
     HandlerMap baseHandlers_;
     HandlerMap readyHandlers_;
     const HandlerMap* activeHandlers_ = nullptr;
+    AsyncHandlerMap baseAsyncHandlers_;
+    AsyncHandlerMap readyAsyncHandlers_;
+    const AsyncHandlerMap* activeAsyncHandlers_ = nullptr;
+    std::vector<Task<void>> activeCommandTasks_;
     std::map<std::string, MuxEntry> muxCommands_;
     std::map<std::string, std::string> gcodeHelp_;
     StatusMap statusCommands_;
 
+    Task<void> runCommandBatch(std::vector<std::string> commands,
+                               bool needAck, Completion<void> done);
     void handleReady();
     void handleShutdown();
     void handleDisconnect();
@@ -168,6 +195,7 @@ private:
     FdHandle fdHandle_;
     std::string partialInput_;
     std::vector<std::string> pendingCommands_;
+    Task<void> processPendingTask_;
     uint64_t bytesRead_ = 0;
     std::deque<std::pair<double, std::string>> inputLog_;
 
@@ -175,6 +203,7 @@ private:
     void handleShutdown();
     void handleAnalyzeShutdown(const EventArgs& args);
     void processData(double eventtime);
+    Task<void> processPendingCommands();
     void respondRaw(const std::string& msg);
     void doDebuginputExit();
 };

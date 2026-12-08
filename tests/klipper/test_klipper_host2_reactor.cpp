@@ -41,6 +41,22 @@ Task<void> awaitCompletionValue(Reactor& /*reactor*/, Completion<int>& comp,
     co_return;
 }
 
+/// Suspend on a Completion<void> and count each independent resumption.
+Task<void> awaitCompletionCount(Completion<void>& comp, int& count)
+{
+    co_await comp;
+    ++count;
+    co_return;
+}
+
+/// Suspend on a callback handle and count each independent resumption.
+Task<void> awaitCallbackCount(CallbackHandle& handle, int& count)
+{
+    co_await handle;
+    ++count;
+    co_return;
+}
+
 /// Hold the mutex across a Completion<void> gate, logging critical-section
 /// entry/exit.
 Task<void> mutexHolder(ReactorMutex& mutex, Completion<void>& gate,
@@ -314,6 +330,67 @@ TEST(ReactorHost2Test, CompletionValueReadyDoesNotSuspend)
     EXPECT_TRUE(task.done());
 }
 
+TEST(ReactorHost2Test, CompletionMultipleWaitersAllResume)
+{
+    Reactor reactor;
+    Completion<int> comp(reactor);
+    std::vector<int> out;
+    Task<void> first;
+    Task<void> second;
+
+    reactor.registerCallback([&](double) {
+        first = awaitCompletionValue(reactor, comp, out);
+        second = awaitCompletionValue(reactor, comp, out);
+    });
+    pump(reactor, 0.02);
+    ASSERT_FALSE(comp.test());
+
+    comp.complete(42);
+    pump(reactor, 0.05);
+
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[0], 42);
+    EXPECT_EQ(out[1], 42);
+    EXPECT_TRUE(first.done());
+    EXPECT_TRUE(second.done());
+}
+
+TEST(ReactorHost2Test, CompletionWaiterDestroyedBeforeResumeIsSkipped)
+{
+    Reactor reactor;
+    Completion<void> comp(reactor);
+    int count = 0;
+    Task<void> waiter;
+
+    reactor.registerCallback([&](double) {
+        waiter = awaitCompletionCount(comp, count);
+    });
+    pump(reactor, 0.02);
+    ASSERT_FALSE(comp.test());
+
+    comp.complete();
+    waiter = Task<void>{};
+    pump(reactor, 0.05);
+
+    EXPECT_EQ(count, 0);
+    EXPECT_TRUE(comp.test());
+}
+
+TEST(ReactorHost2Test, CallbackCompletionMultipleWaitersAllResume)
+{
+    Reactor reactor;
+    int count = 0;
+    auto callback = reactor.registerCallback([](double) {});
+    Task<void> first = awaitCallbackCount(callback, count);
+    Task<void> second = awaitCallbackCount(callback, count);
+
+    pump(reactor, 0.03);
+
+    EXPECT_EQ(count, 2);
+    EXPECT_TRUE(first.done());
+    EXPECT_TRUE(second.done());
+}
+
 // -- ReactorMutex -----------------------------------------------------------------
 
 TEST(ReactorHost2Test, MutexHandsOffInFifoOrder)
@@ -346,6 +423,29 @@ TEST(ReactorHost2Test, MutexHandsOffInFifoOrder)
     EXPECT_EQ(log[2], "waiter1");
     EXPECT_EQ(log[3], "waiter2");
     EXPECT_FALSE(mutex.test());
+}
+
+TEST(ReactorHost2Test, DestroyingSuspendedTaskReleasesHeldMutex)
+{
+    Reactor reactor;
+    auto mutex = reactor.mutex();
+    Completion<void> gate(reactor);
+    std::vector<std::string> log;
+    Task<void> holder;
+
+    reactor.registerCallback([&](double) {
+        holder = mutexHolder(mutex, gate, log);
+    });
+    pump(reactor, 0.02);
+    ASSERT_TRUE(mutex.test());
+    ASSERT_EQ(log.size(), 1u);
+
+    holder = Task<void>{};
+    EXPECT_FALSE(mutex.test());
+
+    gate.complete();
+    pump(reactor, 0.02);
+    EXPECT_EQ(log.size(), 1u);
 }
 
 // -- noPause ----------------------------------------------------------------------

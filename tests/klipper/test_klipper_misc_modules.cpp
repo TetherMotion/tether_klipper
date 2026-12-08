@@ -32,15 +32,29 @@ using namespace tether::klipper::host;
 
 namespace {
 
+class FakePinChip : public IPinChip {
+public:
+    std::shared_ptr<PrinterObject> setupPin(
+        const std::string& pinType, const PinParams& params) override
+    {
+        (void)pinType;
+        (void)params;
+        return nullptr;
+    }
+};
+
 struct Fixture {
     Fixture()
         : args{}, printer(reactor, args)
     {
         // Upstream pins.add_printer_objects runs before module objects.
-        printer.addObject("pins", std::make_shared<PrinterPins>());
+        auto pins = std::make_shared<PrinterPins>();
+        pins->registerChip("mcu", &chip);
+        printer.addObject("pins", pins);
     }
     Reactor reactor;
     StartArgs args;
+    FakePinChip chip;
     Printer printer;
 
     /// Build a ConfigFile + tracking + root ConfigWrapper.

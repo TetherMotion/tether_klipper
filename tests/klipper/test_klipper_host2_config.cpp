@@ -13,9 +13,12 @@
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/Errors.hpp"
+#include "tether/klipper/host/GcodeDispatch.hpp"
+#include "tether/klipper/host/Printer.hpp"
 
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <string>
 
 namespace tether::klipper::host {
@@ -482,6 +485,32 @@ TEST(ConfigValidator, StatusSettingsReflectsAccess) {
 
 // -- PrinterConfig / autosave ---------------------------------------------------------
 
+namespace {
+
+std::string withAutosave(const std::string& regular,
+                         const std::string& autosave)
+{
+    return regular + std::string(kAutosaveHeader) + autosave;
+}
+
+bool hasFileMatching(const TempDir& td, const std::regex& re,
+                     std::string* match = nullptr)
+{
+    for (const auto& de : std::filesystem::directory_iterator(td.str()))
+    {
+        std::string name = de.path().filename().string();
+        if (std::regex_match(name, re))
+        {
+            if (match)
+                *match = name;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 TEST(PrinterConfig, ReadMainConfigParsesFile) {
     TempDir td;
     auto f = td.write("p.cfg", "[mcu]\nserial = /tmp/tty\n");
@@ -491,56 +520,240 @@ TEST(PrinterConfig, ReadMainConfigParsesFile) {
     EXPECT_EQ(sec.get("serial"), "/tmp/tty");
 }
 
+TEST(PrinterConfig, AutosaveUpstreamFormatLoadsToEof) {
+    TempDir td;
+    auto f = td.write(
+        "p.cfg",
+        withAutosave("[mcu]\nserial = /tmp/tty\n",
+                     "#*# [mcu]\n#*# saved_opt = 1\n"));
+    PrinterConfig pc;
+    ConfigWrapper w = pc.readMainConfig(f.string());
+
+    auto sec = w.getSection("mcu");
+    EXPECT_EQ(sec.get("serial"), "/tmp/tty");
+    EXPECT_EQ(sec.get("saved_opt"), "1");
+    ASSERT_TRUE(pc.autosave().autosaveFileconfig().hasSection("mcu"));
+    EXPECT_EQ(pc.autosave().autosaveFileconfig().get("mcu", "saved_opt"),
+              "1");
+}
+
+TEST(PrinterConfig, AutosaveModificationAfterHeaderIsCorrupt) {
+    TempDir td;
+    auto f = td.write(
+        "p.cfg",
+        withAutosave("[mcu]\nserial = /tmp/tty\n",
+                     "#*# [mcu]\nnot_prefixed = 1\n"));
+    PrinterConfig pc;
+    pc.readMainConfig(f.string());
+    EXPECT_TRUE(pc.autosave().autosaveFileconfig().sections().empty());
+}
+
+TEST(PrinterConfig, AutosaveMarkerInRegularDataIsCorrupt) {
+    TempDir td;
+    auto f = td.write(
+        "p.cfg",
+        withAutosave("[mcu]\nserial = /tmp/tty\n#*# stray regular comment\n",
+                     "#*# [mcu]\n#*# saved_opt = 1\n"));
+    PrinterConfig pc;
+    pc.readMainConfig(f.string());
+    EXPECT_TRUE(pc.autosave().autosaveFileconfig().sections().empty());
+}
+
 TEST(PrinterConfig, AutosaveSetAndPendingStatus) {
     TempDir td;
     auto f = td.write(
         "p.cfg",
-        "[mcu]\nserial = /tmp/tty\n\n#*# <---------------------- SAVE_CONFIG "
-        "---------------------->\n#*# DO NOT EDIT THIS BLOCK OR BELOW. The "
-        "contents are auto-generated.\n#*#\n[mcu]\nsaved_opt = 1\n#*# </----"
-        "------------------ SAVE_CONFIG ---------------------->\n");
+        withAutosave("[mcu]\nserial = /tmp/tty\n",
+                     "#*# [mcu]\n#*# saved_opt = 1\n"));
     PrinterConfig pc;
-    ConfigWrapper w = pc.readMainConfig(f.string());
+    pc.readMainConfig(f.string());
     pc.autosave().set("mcu", "new_opt", "42");
     EXPECT_TRUE(pc.autosave().savePending());
     StatusMap st = pc.getStatus();
-    EXPECT_TRUE(std::holds_alternative<bool>(
+    ASSERT_TRUE(std::holds_alternative<bool>(
         st.items.at("save_config_pending").data));
     EXPECT_TRUE(std::get<bool>(
                     st.items.at("save_config_pending").data));
 }
 
-TEST(PrinterConfig, AutosaveSaveConfigRoundTrip) {
+TEST(PrinterConfig, SaveConfigCreatesInitialAutosaveBlock) {
     TempDir td;
-    auto f = td.write(
-        "p.cfg",
-        "[mcu]\nserial = /tmp/tty\n\n#*# <---------------------- SAVE_CONFIG "
-        "---------------------->\n#*# DO NOT EDIT THIS BLOCK OR BELOW. The "
-        "contents are auto-generated.\n#*#\n[mcu]\nsaved_opt = 1\n#*# </----"
-        "------------------ SAVE_CONFIG ---------------------->\n");
+    auto f = td.write("p.cfg", "[mcu]\nserial = /tmp/tty\n");
     PrinterConfig pc;
-    ConfigWrapper w = pc.readMainConfig(f.string());
+    pc.readMainConfig(f.string());
     pc.autosave().set("mcu", "new_opt", "42");
+
     bool restarted = false;
     std::string err;
     ASSERT_TRUE(pc.autosave().saveConfig(
-        f.string(), [&] { restarted = true; }, err));
+        f.string(), [&] { restarted = true; }, err))
+        << err;
     EXPECT_TRUE(restarted);
-    EXPECT_FALSE(pc.autosave().savePending());
-    // Reload: autosave block now contains new_opt.
+
+    std::string expected =
+        "[mcu]\nserial = /tmp/tty\n\n"
+        "#*# <---------------------- SAVE_CONFIG ---------------------->\n"
+        "#*# DO NOT EDIT THIS BLOCK OR BELOW. The contents are auto-generated.\n"
+        "#*#\n"
+        "#*# [mcu]\n"
+        "#*# new_opt = 42\n";
+    EXPECT_EQ(ConfigFileReader::readConfigFile(f.string()), expected);
+}
+
+TEST(PrinterConfig, SaveConfigWithoutAutosaveSectionsIsNoop) {
+    TempDir td;
+    std::string original = "[mcu]\nserial = /tmp/tty\n";
+    auto f = td.write("p.cfg", original);
+    PrinterConfig pc;
+    pc.readMainConfig(f.string());
+
+    bool restarted = false;
+    std::string err;
+    EXPECT_TRUE(pc.autosave().saveConfig(
+        f.string(), [&] { restarted = true; }, err));
+    EXPECT_FALSE(restarted);
+    EXPECT_EQ(ConfigFileReader::readConfigFile(f.string()), original);
+}
+
+TEST(PrinterConfig, SaveConfigRoundTripAndUpstreamBackupName) {
+    TempDir td;
+    std::string original = withAutosave(
+        "[mcu]\nserial = /tmp/tty\n",
+        "#*# [mcu]\n#*# saved_opt = 1\n");
+    auto f = td.write("p.cfg", original);
+    PrinterConfig pc;
+    pc.readMainConfig(f.string());
+    pc.autosave().set("mcu", "new_opt", "42");
+
+    bool restarted = false;
+    std::string err;
+    ASSERT_TRUE(pc.autosave().saveConfig(
+        f.string(), [&] { restarted = true; }, err))
+        << err;
+    EXPECT_TRUE(restarted);
+    // Upstream leaves status_save_pending set until the requested restart
+    // exits the process.
+    EXPECT_TRUE(pc.autosave().savePending());
+
+    std::string written = ConfigFileReader::readConfigFile(f.string());
+    EXPECT_NE(written.find("#*# [mcu]\n#*# saved_opt = 1\n"
+                           "#*# new_opt = 42\n"),
+              std::string::npos);
+    EXPECT_EQ(written.find("</---------------------- SAVE_CONFIG"),
+              std::string::npos);
+
     PrinterConfig pc2;
     ConfigWrapper w2 = pc2.readMainConfig(f.string());
     auto sec = w2.getSection("mcu");
     EXPECT_EQ(sec.get("new_opt"), "42");
     EXPECT_EQ(sec.get("saved_opt"), "1");
     EXPECT_EQ(sec.get("serial"), "/tmp/tty");
-    // A .bak-* backup was created.
-    bool foundBackup = false;
-    for (const auto& de : std::filesystem::directory_iterator(td.str()))
-        if (de.path().filename().string().find(".bak-") !=
-            std::string::npos)
-            foundBackup = true;
-    EXPECT_TRUE(foundBackup);
+
+    std::string backupName;
+    EXPECT_TRUE(hasFileMatching(
+        td, std::regex(R"(p-[0-9]{8}_[0-9]{6}\.cfg)"), &backupName));
+    EXPECT_FALSE(std::filesystem::exists(td.str() + "/p_autosave.cfg"));
+    if (!backupName.empty())
+    {
+        EXPECT_EQ(ConfigFileReader::readConfigFile(td.str() + "/" + backupName),
+                  original);
+    }
+}
+
+TEST(PrinterConfig, SaveConfigNonCfgBackupName) {
+    TempDir td;
+    auto f = td.write("printer", "[mcu]\nserial = /tmp/tty\n");
+    PrinterConfig pc;
+    pc.readMainConfig(f.string());
+    pc.autosave().set("mcu", "new_opt", "42");
+
+    std::string err;
+    ASSERT_TRUE(pc.autosave().saveConfig(f.string(), {}, err)) << err;
+    EXPECT_TRUE(hasFileMatching(
+        td, std::regex(R"(printer-[0-9]{8}_[0-9]{6})")));
+    EXPECT_FALSE(std::filesystem::exists(td.str() + "/printer_autosave"));
+}
+
+TEST(PrinterConfig, SaveConfigCommandWritesFileAndRequestsRestart) {
+    TempDir td;
+    auto f = td.write("p.cfg", "[mcu]\nserial = /tmp/tty\n");
+
+    Reactor reactor;
+    StartArgs args{.configFile = f.string()};
+    Printer printer(reactor, args);
+    addEarlyPrinterObjects(printer);
+    PrinterConfig pc(&printer);
+    pc.readMainConfig(f.string());
+    pc.autosave().set("mcu", "new_opt", "42");
+
+    printer.sendEvent("klippy:ready");
+    auto gobj = printer.lookupObject("gcode", nullptr);
+    auto* gcode = dynamic_cast<GcodeDispatch*>(gobj.get());
+    ASSERT_NE(gcode, nullptr);
+    gcode->processCommands({"SAVE_CONFIG"}, true);
+
+    ASSERT_TRUE(printer.runResult().has_value());
+    EXPECT_EQ(*printer.runResult(), exit_reason::kRestart);
+    EXPECT_NE(ConfigFileReader::readConfigFile(f.string())
+                  .find("#*# new_opt = 42\n"),
+              std::string::npos);
+}
+
+TEST(PrinterConfig, SaveConfigStripsDuplicateRegularOptionsAndContinuations) {
+    TempDir td;
+    auto f = td.write(
+        "p.cfg",
+        "[mcu]\n"
+        "serial = /tmp/tty\n"
+        "position = stale\n"
+        "    stale_continuation\n"
+        "multi = stale\n"
+        "    stale_line2\n"
+        "[other]\n"
+        "x = 1\n");
+    PrinterConfig pc;
+    pc.readMainConfig(f.string());
+    pc.autosave().set("mcu", "position", "9");
+    pc.autosave().set("mcu", "multi", "new\ncont");
+
+    std::string err;
+    ASSERT_TRUE(pc.autosave().saveConfig(f.string(), {}, err)) << err;
+    std::string written = ConfigFileReader::readConfigFile(f.string());
+    EXPECT_NE(written.find("#position = stale\n"
+                           "#    stale_continuation\n"
+                           "#multi = stale\n"
+                           "#    stale_line2\n"),
+              std::string::npos);
+    EXPECT_NE(written.find("#*# multi = new\n#*# \tcont\n"),
+              std::string::npos);
+
+    PrinterConfig pc2;
+    ConfigWrapper w = pc2.readMainConfig(f.string());
+    auto sec = w.getSection("mcu");
+    EXPECT_EQ(sec.get("position"), "9");
+    EXPECT_EQ(sec.get("multi"), "new\ncont");
+    EXPECT_EQ(sec.get("serial"), "/tmp/tty");
+}
+
+TEST(PrinterConfig, SaveConfigIncludeConflictFailsBeforeReplacingFile) {
+    TempDir td;
+    td.write("inc.cfg", "[mcu]\nnew_opt = included\n");
+    std::string original =
+        "[mcu]\nserial = /tmp/tty\n[include inc.cfg]\n";
+    auto f = td.write("p.cfg", original);
+    PrinterConfig pc;
+    pc.readMainConfig(f.string());
+    pc.autosave().set("mcu", "new_opt", "42");
+
+    bool restarted = false;
+    std::string err;
+    EXPECT_FALSE(pc.autosave().saveConfig(
+        f.string(), [&] { restarted = true; }, err));
+    EXPECT_EQ(err, "SAVE_CONFIG section 'mcu' option 'new_opt' conflicts "
+                   "with included value");
+    EXPECT_FALSE(restarted);
+    EXPECT_EQ(ConfigFileReader::readConfigFile(f.string()), original);
+    EXPECT_FALSE(std::filesystem::exists(td.str() + "/p_autosave.cfg"));
 }
 
 } // namespace

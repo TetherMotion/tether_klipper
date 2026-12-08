@@ -61,8 +61,8 @@ public:
     std::pair<bool, std::string> stats(double eventtime) override;
 
 private:
-    void cmdM140(GcodeCommand& gcmd, bool wait);
-    void cmdM190(GcodeCommand& gcmd);
+    void cmdM140(GcodeCommand& gcmd);
+    Task<void> cmdM190(GcodeCommand& gcmd);
 
     PrinterHeaters* pheaters_ = nullptr;
     std::shared_ptr<Heater> heater_;

@@ -343,10 +343,10 @@ PrinterExtruder::PrinterExtruder(ConfigWrapper& config, int extruderNum)
         toolhead->setExtruder(this, 0.);
         gcode->registerCommand(
             "M104",
-            [this](GcodeCommand& gcmd) { cmdM104(gcmd, false); });
-        gcode->registerCommand(
+            [this](GcodeCommand& gcmd) { cmdM104(gcmd); });
+        gcode->registerAsyncCommand(
             "M109",
-            [this](GcodeCommand& gcmd) { cmdM109(gcmd); });
+            [this](GcodeCommand& gcmd) { return cmdM109(gcmd); });
     }
     gcode->registerMuxCommand(
         "ACTIVATE_EXTRUDER", "EXTRUDER", name_,
@@ -445,10 +445,9 @@ double PrinterExtruder::findPastPosition(double printTime)
     return extruderStepper_->findPastPosition(printTime);
 }
 
-void PrinterExtruder::cmdM104(GcodeCommand& gcmd, bool wait)
+PrinterExtruder* PrinterExtruder::selectExtruder(GcodeCommand& gcmd,
+                                                double temp)
 {
-    // Set Extruder Temperature
-    double temp = gcmd.getFloat("S", 0.);
     std::optional<int64_t> index;
     if (gcmd.params().find("T") != nullptr)
         index = gcmd.getInt("T", 0, 0);
@@ -461,7 +460,7 @@ void PrinterExtruder::cmdM104(GcodeCommand& gcmd, bool wait)
         extruder = dynamic_cast<PrinterExtruder*>(obj.get());
         if (extruder == nullptr) {
             if (temp <= 0.)
-                return;
+                return nullptr;
             throw CommandError("Extruder not configured");
         }
     } else {
@@ -470,16 +469,34 @@ void PrinterExtruder::cmdM104(GcodeCommand& gcmd, bool wait)
     }
     if (extruder == nullptr)
         throw CommandError("Extruder not configured");
+    return extruder;
+}
+
+void PrinterExtruder::cmdM104(GcodeCommand& gcmd)
+{
+    // Set Extruder Temperature
+    const double temp = gcmd.getFloat("S", 0.);
+    PrinterExtruder* extruder = selectExtruder(gcmd, temp);
+    if (extruder == nullptr)
+        return;
     PrinterHeaters* pheaters =
         dynamic_cast<PrinterHeaters*>(
             printer_->lookupObject("heaters").get());
-    pheaters->setTemperature(extruder->getHeater(), temp, wait);
+    pheaters->setTemperature(extruder->getHeater(), temp);
 }
 
-void PrinterExtruder::cmdM109(GcodeCommand& gcmd)
+Task<void> PrinterExtruder::cmdM109(GcodeCommand& gcmd)
 {
     // Set Extruder Temperature and Wait
-    cmdM104(gcmd, true);
+    const double temp = gcmd.getFloat("S", 0.);
+    PrinterExtruder* extruder = selectExtruder(gcmd, temp);
+    if (extruder == nullptr)
+        co_return;
+    PrinterHeaters* pheaters =
+        dynamic_cast<PrinterHeaters*>(
+            printer_->lookupObject("heaters").get());
+    co_await pheaters->setTemperatureAndWait(extruder->getHeater(), temp,
+                                             gcmd);
 }
 
 void PrinterExtruder::cmdActivateExtruder(GcodeCommand& gcmd)

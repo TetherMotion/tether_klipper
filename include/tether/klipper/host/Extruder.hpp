@@ -139,8 +139,9 @@ public:
     ExtruderStepper* extruderStepper() const { return extruderStepper_.get(); }
 
 private:
-    void cmdM104(GcodeCommand& gcmd, bool wait);
-    void cmdM109(GcodeCommand& gcmd);
+    PrinterExtruder* selectExtruder(GcodeCommand& gcmd, double temp);
+    void cmdM104(GcodeCommand& gcmd);
+    Task<void> cmdM109(GcodeCommand& gcmd);
     void cmdActivateExtruder(GcodeCommand& gcmd);
 
     Printer* printer_;

@@ -60,41 +60,35 @@ using WaiterList = std::vector<std::weak_ptr<WaiterSlot>>;
  * current coroutine until it does (resumed on the reactor thread).
  */
 class CallbackHandle {
+    struct State;
+
 public:
     CallbackHandle() = default;
 
     bool test() const;
     explicit operator bool() const { return test(); }
 
-    // Awaitable interface (resumes with void once the callback fired).
-    bool await_ready() const { return test(); }
-    bool await_suspend(std::coroutine_handle<> handle);
-    void await_resume() const noexcept {}
+    class Awaiter {
+    public:
+        explicit Awaiter(const CallbackHandle& handle) : m_state(handle.m_state) {}
+        bool await_ready() const;
+        bool await_suspend(std::coroutine_handle<> handle);
+        void await_resume() const noexcept {}
 
-    CallbackHandle(const CallbackHandle& other) : m_state(other.m_state) {}
-    CallbackHandle& operator=(const CallbackHandle& other)
-    {
-        m_state = other.m_state;
-        m_slot.reset();
-        return *this;
-    }
-    CallbackHandle(CallbackHandle&& other) noexcept
-        : m_state(std::move(other.m_state)), m_slot(std::move(other.m_slot))
-    {
-    }
-    CallbackHandle& operator=(CallbackHandle&& other) noexcept
-    {
-        m_state = std::move(other.m_state);
-        m_slot = std::move(other.m_slot);
-        return *this;
-    }
+    private:
+        std::shared_ptr<State> m_state;
+        std::shared_ptr<WaiterSlot> m_slot;
+    };
+
+    Awaiter operator co_await() const { return Awaiter(*this); }
+
+    CallbackHandle(const CallbackHandle&) = default;
+    CallbackHandle& operator=(const CallbackHandle&) = default;
+    CallbackHandle(CallbackHandle&&) noexcept = default;
+    CallbackHandle& operator=(CallbackHandle&&) noexcept = default;
 
 private:
-    struct State;
     std::shared_ptr<State> m_state;
-    /// Waiter slot owned while this handle is the awaited object; freed
-    /// with the coroutine frame so stale waiters are never resumed.
-    std::shared_ptr<WaiterSlot> m_slot;
 
     explicit CallbackHandle(std::shared_ptr<State> state) : m_state(std::move(state)) {}
     /// Mark fired and schedule waiter resumes on the reactor thread.

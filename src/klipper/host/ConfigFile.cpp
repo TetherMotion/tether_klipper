@@ -3,18 +3,19 @@
 
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/ConfigWrapper.hpp"
+#include "tether/klipper/host/GcodeDispatch.hpp"
+#include "tether/klipper/host/Printer.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <charconv>
-#include <chrono>
+#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <sstream>
 #include <system_error>
-#include <unistd.h>
 
 namespace tether::klipper::host {
 namespace {
@@ -41,6 +42,36 @@ std::string pyRstrip(std::string_view s)
     size_t e = s.size();
     while (e > 0 && isSpace(s[e - 1])) --e;
     return std::string(s.substr(0, e));
+}
+
+std::vector<std::string> splitLinesPreserve(std::string_view data)
+{
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (true)
+    {
+        size_t nl = data.find('\n', start);
+        if (nl == std::string_view::npos)
+        {
+            out.emplace_back(data.substr(start));
+            break;
+        }
+        out.emplace_back(data.substr(start, nl - start));
+        start = nl + 1;
+    }
+    return out;
+}
+
+std::string joinLines(const std::vector<std::string>& lines)
+{
+    std::string out;
+    for (size_t i = 0; i < lines.size(); ++i)
+    {
+        if (i)
+            out += '\n';
+        out += lines[i];
+    }
+    return out;
 }
 
 std::string toLower(std::string_view s)
@@ -911,76 +942,106 @@ std::string ConfigFileReader::buildConfigString(const ConfigFile& fileconfig)
 
 // -- ConfigAutoSave ------------------------------------------------------------------
 
-ConfigAutoSave::ConfigAutoSave(Printer* printer) : printer_(printer) {}
-
-namespace {
-constexpr const char* kAutosaveBegin =
-    "\n#*# <---------------------- SAVE_CONFIG ---------------------->\n";
-constexpr const char* kAutosaveEnd =
-    "\n#*# </---------------------- SAVE_CONFIG ---------------------->\n";
+ConfigAutoSave::ConfigAutoSave(Printer* printer) : printer_(printer)
+{
+    // Upstream ConfigAutoSave.__init__ registers SAVE_CONFIG once the
+    // early gcode object exists (PrinterConfig is created after
+    // add_early_printer_objects in klippy.py).
+    if (printer_ == nullptr)
+        return;
+    auto gobj = printer_->lookupObject("gcode", nullptr);
+    auto* gcode = dynamic_cast<GcodeDispatch*>(gobj.get());
+    if (gcode == nullptr)
+        return;
+    gcode->registerCommand(
+        "SAVE_CONFIG",
+        [this, gcode](GcodeCommand& gcmd) {
+            (void)gcmd;
+            std::string error;
+            if (!saveConfig(printer_->startArgs().configFile,
+                            [gcode]() {
+                                gcode->requestRestart(exit_reason::kRestart);
+                            },
+                            error))
+                throw CommandError(error);
+        },
+        false, "Overwrite config file and restart");
 }
 
 std::pair<std::string, std::string>
 ConfigAutoSave::findAutosaveData(const std::string& data)
 {
     // Upstream _find_autosave_data.
-    size_t begin = data.find(kAutosaveBegin);
-    if (begin == std::string::npos)
+    const std::string_view header{kAutosaveHeader};
+    std::string regularData = data;
+    std::string autosaveData;
+    size_t pos = data.find(kAutosaveHeader);
+    if (pos != std::string::npos)
+    {
+        regularData = data.substr(0, pos);
+        autosaveData = pyStrip(std::string_view(data).substr(pos + header.size()));
+    }
+
+    if (regularData.find("\n#*# ") != std::string::npos ||
+        autosaveData.find(kAutosaveHeader) != std::string::npos)
         return {data, ""};
-    size_t end = data.find(kAutosaveEnd, begin);
-    if (end == std::string::npos)
-        return {data, ""}; // corrupt: no autosave (upstream logs warning)
-    std::string regular = data.substr(0, begin);
-    std::string autosave = data.substr(begin + std::string(kAutosaveBegin).size(),
-                                     end - begin -
-                                         std::string(kAutosaveBegin).size());
-    return {regular, autosave};
+
+    std::vector<std::string> out{""};
+    for (const std::string& line : splitLinesPreserve(autosaveData))
+    {
+        bool valid = line.rfind("#*#", 0) == 0 &&
+                     (line.size() < 4 || line.rfind("#*# ", 0) == 0);
+        if (!valid && !autosaveData.empty())
+            return {data, ""};
+        out.push_back(line.size() >= 4 ? line.substr(4) : "");
+    }
+    out.push_back("");
+    return {regularData, joinLines(out)};
 }
 
 std::string ConfigAutoSave::stripDuplicates(const std::string& data,
                                             const ConfigFile& fileconfig)
 {
-    // Upstream _strip_duplicates: comment out autosave lines whose
-    // (section, option) already exists in the regular config.
-    std::istringstream in(data);
-    std::string line;
-    std::string curSection;
-    std::string out;
-    auto parseOptName = [](const std::string& l) -> std::string {
-        // Mirror configparser option extraction for '#'-stripped text.
-        size_t pos = l.find_first_of("=:");
-        if (pos == std::string::npos)
-            return "";
-        return toLower(pyStrip(std::string_view(l).substr(0, pos)));
-    };
-    while (std::getline(in, line))
+    // Upstream _strip_duplicates.
+    std::vector<std::string> lines = splitLinesPreserve(data);
+    std::string section;
+    bool isDupField = false;
+    for (std::string& line : lines)
     {
-        std::string stripped{line.substr(0, line.find('#'))};
-        std::string t = pyStrip(stripped);
-        std::string header;
-        bool isSection = false;
-        if (!t.empty() && t[0] == '[')
+        size_t commentPos = line.find_first_of("#;");
+        std::string pruned = pyRstrip(
+            std::string_view(line).substr(0, commentPos));
+        if (pruned.empty())
+            continue;
+        if (std::isspace(static_cast<unsigned char>(pruned[0])))
         {
-            size_t last = t.rfind(']');
-            if (last >= 2)
-            {
-                curSection = t.substr(1, last - 1);
-                isSection = true;
-            }
+            if (isDupField)
+                line.insert(line.begin(), '#');
+            continue;
         }
-        if (!isSection)
+        isDupField = false;
+        if (pruned[0] == '[')
         {
-            std::string opt = parseOptName(t);
-            if (!opt.empty() && !curSection.empty() &&
-                fileconfig.hasOption(curSection, opt))
-            {
-                out += "#*# " + line + "\n";
-                continue;
-            }
+            size_t innerLen = pruned.size() >= 2 ? pruned.size() - 2 : 0;
+            section = pyStrip(std::string_view(pruned).substr(1, innerLen));
+            continue;
         }
-        out += line + "\n";
+        size_t fieldLen = 0;
+        while (fieldLen < pruned.size())
+        {
+            unsigned char c = static_cast<unsigned char>(pruned[fieldLen]);
+            if (!std::isalnum(c) && c != '_')
+                break;
+            ++fieldLen;
+        }
+        std::string field = pruned.substr(0, fieldLen);
+        if (fileconfig.hasOption(section, field))
+        {
+            isDupField = true;
+            line.insert(line.begin(), '#');
+        }
     }
-    return out;
+    return joinLines(lines);
 }
 
 std::pair<ConfigFile, ConfigFile>
@@ -992,18 +1053,10 @@ ConfigAutoSave::loadMainConfig(const std::string& configFile)
     ConfigFile regular = ConfigFileReader::buildFileconfigWithIncludes(
         regularData, configFile);
 
-    autosaveFileconfig_ = ConfigFile();
-    autosaveLoaded_ = false;
-    if (!autosaveData.empty())
-    {
-        std::string stripped = stripDuplicates(autosaveData, regular);
-        autosaveFileconfig_ =
-            ConfigFileReader::buildFileconfig(stripped, configFile);
-        // Append autosave contents into the regular parser (upstream does
-        // this so get_prefix_sections sees autosave options).
-        regular.appendData(stripped, configFile);
-        autosaveLoaded_ = true;
-    }
+    std::string stripped = stripDuplicates(autosaveData, regular);
+    autosaveFileconfig_ =
+        ConfigFileReader::buildFileconfig(stripped, configFile);
+    regular.appendData(stripped, "*AUTOSAVE*");
     return {regular, autosaveFileconfig_};
 }
 
@@ -1072,113 +1125,126 @@ void ConfigAutoSave::removeSection(const std::string& section)
 
 void ConfigAutoSave::disallowIncludeConflicts(const ConfigFile& regularFileconfig)
 {
-    // Upstream _disallow_include_conflicts: options set via SAVE_CONFIG
-    // must not also be defined in an included (non-autosave) file. We check
-    // each pending option against the autosave parser's recorded sections;
-    // a faithful port requires tracking which sections came from includes,
-    // which upstream does via 'fileconfig' origin metadata we do not keep.
-    // Conservative port: verify every pending section/option pair parses
-    // cleanly — actual conflict detection deferred to KLIPPY-006 tests.
-    (void)regularFileconfig;
+    for (const auto& section : autosaveFileconfig_.sections())
+    {
+        for (const auto& option : autosaveFileconfig_.options(section))
+        {
+            if (regularFileconfig.hasOption(section, option))
+                throw CommandError(
+                    "SAVE_CONFIG section '" + section + "' option '" +
+                    option + "' conflicts with included value");
+        }
+    }
 }
 
 bool ConfigAutoSave::saveConfig(const std::string& configFile,
                                 const std::function<void()>& requestRestart,
                                 std::string& error)
 {
-    // Upstream cmd_SAVE_CONFIG file manipulation (simplified rename dance):
-    // 1. Read current file, find autosave block.
-    // 2. Verify autosave data exists.
-    // 3. Write new autosave block to temp file.
-    // 4. Rename current -> .bak-<timestamp>, temp -> configFile.
     error.clear();
+    if (autosaveFileconfig_.sections().empty())
+        return true;
+
+    std::string autosaveData =
+        ConfigFileReader::buildConfigString(autosaveFileconfig_);
+    std::vector<std::string> lines;
+    for (const std::string& line : splitLinesPreserve(autosaveData))
+        lines.push_back(pyStrip("#*# " + line));
+    lines.insert(lines.begin(),
+                 "\n" + pyRstrip(std::string_view{kAutosaveHeader}));
+    lines.push_back("");
+    autosaveData = joinLines(lines);
+
     std::string data;
     try
     {
         data = ConfigFileReader::readConfigFile(configFile);
     }
-    catch (const ConfigError& e)
+    catch (const ConfigError&)
+    {
+        error = "Unable to read existing config on SAVE_CONFIG";
+        return false;
+    }
+
+    auto [regularData, oldAutosaveData] = findAutosaveData(data);
+    (void)oldAutosaveData;
+    regularData = stripDuplicates(regularData, autosaveFileconfig_);
+    data = pyRstrip(regularData) + autosaveData;
+
+    auto [newRegularData, newAutosaveData] = findAutosaveData(data);
+    if (newAutosaveData.empty())
+    {
+        error = "Existing config autosave is corrupted. Can't complete SAVE_CONFIG";
+        return false;
+    }
+
+    ConfigFile regularFileconfig;
+    try
+    {
+        regularFileconfig = ConfigFileReader::buildFileconfigWithIncludes(
+            newRegularData, configFile);
+    }
+    catch (const ConfigError&)
+    {
+        error = "Unable to parse existing config on SAVE_CONFIG";
+        return false;
+    }
+    try
+    {
+        disallowIncludeConflicts(regularFileconfig);
+    }
+    catch (const CommandError& e)
     {
         error = e.what();
         return false;
     }
-    auto [regularData, oldAutosave] = findAutosaveData(data);
-    if (oldAutosave.empty())
+
+    std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&now, &tm);
+    char dateBuf[32];
+    std::strftime(dateBuf, sizeof(dateBuf), "-%Y%m%d_%H%M%S", &tm);
+    std::string datestr{dateBuf};
+    std::string backupName = configFile + datestr;
+    std::string tempName = configFile + "_autosave";
+    if (configFile.size() >= 4 &&
+        configFile.compare(configFile.size() - 4, 4, ".cfg") == 0)
     {
-        error = "No SAVE_CONFIG block found";
-        return false;
+        std::string base = configFile.substr(0, configFile.size() - 4);
+        backupName = base + datestr + ".cfg";
+        tempName = base + "_autosave.cfg";
     }
 
-    // Build new autosave text from autosaveFileconfig_ (upstream writes
-    // the whole parser; pending removals are already reflected because
-    // upstream removes sections from the parser — our removeSection only
-    // records pending; see note in header).
-    std::string newAutosave =
-        ConfigFileReader::buildConfigString(autosaveFileconfig_);
-    if (!newAutosave.empty() && newAutosave.back() != '\n')
-        newAutosave += '\n';
-
-    // kAutosaveHeader ends with "#*#\n"; kAutosaveEnd begins with '\n' —
-    // strip the leading newline since newAutosave already ends with one.
-    std::string endMarker{kAutosaveEnd};
-    std::string newData =
-        regularData + std::string(kAutosaveHeader) + newAutosave +
-        endMarker.substr(1);
-
-    // Atomic-ish write: temp file -> backup rename -> rename into place.
-    std::filesystem::path cfg{configFile};
-    std::filesystem::path tmp =
-        cfg.parent_path() /
-        (cfg.filename().string() + ".tmp-" + std::to_string(::getpid()));
     {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        std::ofstream f(tempName, std::ios::binary | std::ios::trunc);
         if (!f)
         {
-            error = "Unable to write temp file " + tmp.string();
+            error = "Unable to write config file during SAVE_CONFIG";
             return false;
         }
-        f << newData;
+        f << data;
         f.flush();
         if (!f)
         {
-            error = "Write failed for " + tmp.string();
-            std::filesystem::remove(tmp);
+            error = "Unable to write config file during SAVE_CONFIG";
             return false;
         }
     }
 
-    // Backup current file with timestamp suffix.
-    auto now = std::chrono::system_clock::now();
-    auto secs = std::chrono::duration_cast<std::chrono::seconds>(
-                    now.time_since_epoch())
-                    .count();
-    std::filesystem::path bak =
-        cfg.parent_path() /
-        (cfg.filename().string() + ".bak-" + std::to_string(secs));
     std::error_code ec;
-    std::filesystem::rename(cfg, bak, ec);
+    std::filesystem::rename(configFile, backupName, ec);
     if (ec)
     {
-        // No existing file to back up — proceed if cfg simply absent.
-        if (std::filesystem::exists(cfg, ec))
-        {
-            error = "Unable to backup " + cfg.string() + ": " + ec.message();
-            std::filesystem::remove(tmp);
-            return false;
-        }
-    }
-    ec.clear();
-    std::filesystem::rename(tmp, cfg, ec);
-    if (ec)
-    {
-        error = "Unable to rename " + tmp.string() + " to " + cfg.string() +
-                ": " + ec.message();
+        error = "Unable to write config file during SAVE_CONFIG";
         return false;
     }
-
-    // Clear pending state (upstream resets save_config_pending_items).
-    pendingItems_.clear();
-    savePending_ = false;
+    ec.clear();
+    std::filesystem::rename(tempName, configFile, ec);
+    if (ec)
+    {
+        error = "Unable to write config file during SAVE_CONFIG";
+        return false;
+    }
 
     if (requestRestart)
         requestRestart();

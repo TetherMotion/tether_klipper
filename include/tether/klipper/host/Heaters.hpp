@@ -11,8 +11,7 @@
  * KLIPPY-040: MCU PWM pin creation, verify_heater/pid_calibrate module
  * loads, the temperature_sensors.cfg default sensor modules, and the
  * temperature sensor objects themselves are implemented.  Still
- * deferred: blocking temperature waits (Tether gcode handlers are
- * synchronous; waits run as detached reactor tasks) and MCU-side
+ * deferred: blocking heater waits in M109/M190 and MCU-side
  * diagnostics glue for query_adc/error_mcu beyond minimal ports.
  */
 
@@ -222,11 +221,11 @@ public:
     /// Upstream lookup_heater(heater_name) — throws ConfigError.
     Heater* lookupHeater(const std::string& heaterName);
 
-    /// Upstream set_temperature(heater, temp, wait).
-    /// NOTE: upstream blocks via reactor.pause inside the gcode
-    /// coroutine; Tether's synchronous handler spawns a reactor task
-    /// instead (TODO KLIPPY-040 for true blocking semantics).
-    void setTemperature(Heater* heater, double temp, bool wait = false);
+    /// Upstream set_temperature(heater, temp) target update.
+    void setTemperature(Heater* heater, double temp);
+    /// Upstream set_temperature(..., wait=true) as a coroutine.
+    Task<void> setTemperatureAndWait(Heater* heater, double temp,
+                                     GcodeCommand& gcmd);
 
     /// Upstream get_all_heaters.
     const std::vector<std::string>& getAllHeaters() const
@@ -262,14 +261,10 @@ private:
     void turnOffAllHeaters(double printTime = 0.);
     /// Upstream _get_temp(eventtime).
     std::string getTempReport(double eventtime);
-    /// Upstream _wait_for_temperature (as a detached task).
-    Task<void> waitForTemperature(Heater* heater, GcodeCommand* gcmd);
-    /// TEMPERATURE_WAIT blocking loop (as a task; reports deferred).
-    Task<void> temperatureWaitTask(
-        const std::string& sensorName, double minTemp, double maxTemp,
-        std::function<std::pair<double, double>(double)> getTemp);
-    /// Upstream cmd_TEMPERATURE_WAIT body (sync prefix; wait is a task).
-    void cmdTemperatureWait(GcodeCommand& gcmd);
+    /// Upstream _wait_for_temperature cooperative wait with M105 reports.
+    Task<void> waitForTemperature(Heater* heater, GcodeCommand& gcmd);
+    /// Upstream cmd_TEMPERATURE_WAIT cooperative blocking loop.
+    Task<void> cmdTemperatureWait(GcodeCommand& gcmd);
     void cmdM105(GcodeCommand& gcmd);
 
     Printer* printer_;
@@ -294,9 +289,6 @@ private:
     std::vector<std::string> availableMonitors_;
     bool hasStarted_ = false;
     bool haveLoadSensors_ = false;
-    /// Last spawned temperature-wait task (upstream coroutines stack;
-    /// a new wait replaces the slot — an in-flight wait is cancelled).
-    Task<void> tempWaitTask_;
     /// Stable storage for lazily parsed temperature_sensors.cfg
     /// fileconfigs (loadDefaultSensors).
     std::deque<ConfigFile> defaultSensorConfigs_;

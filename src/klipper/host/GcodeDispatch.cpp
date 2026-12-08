@@ -87,6 +87,14 @@ std::string pad10(const std::string& s)
     return s + std::string(10 - s.size(), ' ');
 }
 
+AsyncGcodeHandler wrapSyncHandler(GcodeHandler handler)
+{
+    return [handler = std::move(handler)](GcodeCommand& gcmd) mutable -> Task<void> {
+        handler(gcmd);
+        co_return;
+    };
+}
+
 /// Upstream m112_r regex: ^(?:[nN][0-9]+)?\s*[mM]112(?:\s|$)
 bool isM112Line(const std::string& line)
 {
@@ -125,7 +133,8 @@ GcodeDispatch::GcodeDispatch(Printer& printer)
     : PrinterObject(&printer),
       printer_(printer),
       mutex_(printer.reactor().mutex()),
-      activeHandlers_(&baseHandlers_)
+      activeHandlers_(&baseHandlers_),
+      activeAsyncHandlers_(&baseAsyncHandlers_)
 {
     printer_.registerEventHandler(
         "klippy:ready",
@@ -237,10 +246,12 @@ GcodeHandler GcodeDispatch::registerCommand(
             readyHandlers_.erase(it);
         }
         baseHandlers_.erase(cmd);
+        readyAsyncHandlers_.erase(cmd);
+        baseAsyncHandlers_.erase(cmd);
         buildStatusCommands();
         return old;
     }
-    if (readyHandlers_.count(cmd))
+    if (readyHandlers_.count(cmd) || readyAsyncHandlers_.count(cmd))
         throw ConfigError("gcode command " + cmd + " already registered");
     if (!isTraditionalGcode(cmd))
     {
@@ -274,18 +285,71 @@ GcodeHandler GcodeDispatch::registerCommand(
     return {};
 }
 
+void GcodeDispatch::registerAsyncCommand(
+    const std::string& cmd, AsyncGcodeHandler func, bool whenNotReady,
+    std::optional<std::string> desc)
+{
+    if (!func)
+    {
+        readyAsyncHandlers_.erase(cmd);
+        baseAsyncHandlers_.erase(cmd);
+        readyHandlers_.erase(cmd);
+        baseHandlers_.erase(cmd);
+        buildStatusCommands();
+        return;
+    }
+    if (readyHandlers_.count(cmd) || readyAsyncHandlers_.count(cmd))
+        throw ConfigError("gcode command " + cmd + " already registered");
+    if (!isTraditionalGcode(cmd))
+    {
+        bool valid = !cmd.empty() && cmd == upperAscii(cmd);
+        for (char ch : cmd)
+            if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_'))
+                valid = false;
+        if (!cmd.empty() && std::isdigit(static_cast<unsigned char>(cmd[0])))
+            valid = false;
+        if (cmd.size() > 1 &&
+            std::isdigit(static_cast<unsigned char>(cmd[1])))
+            valid = false;
+        if (!valid)
+            throw ConfigError("Can't register '" + cmd +
+                              "' as it is an invalid name");
+        AsyncGcodeHandler orig = std::move(func);
+        func = [this, orig](GcodeCommand& g) -> Task<void> {
+            getExtendedParams(g);
+            co_await orig(g);
+        };
+    }
+    readyAsyncHandlers_[cmd] = func;
+    if (whenNotReady)
+        baseAsyncHandlers_[cmd] = func;
+    if (desc)
+        gcodeHelp_[cmd] = *desc;
+    buildStatusCommands();
+}
+
 void GcodeDispatch::registerMuxCommand(
     const std::string& cmd, const std::string& key,
     std::optional<std::string> value, GcodeHandler func,
     std::optional<std::string> desc)
 {
+    registerAsyncMuxCommand(cmd, key, std::move(value),
+                            wrapSyncHandler(std::move(func)), std::move(desc));
+}
+
+void GcodeDispatch::registerAsyncMuxCommand(
+    const std::string& cmd, const std::string& key,
+    std::optional<std::string> value, AsyncGcodeHandler func,
+    std::optional<std::string> desc)
+{
     auto it = muxCommands_.find(cmd);
     if (it == muxCommands_.end())
     {
-        // First registration: register the mux dispatcher command.
-        GcodeHandler handler =
-            [this, cmd](GcodeCommand& g) { cmdMux(cmd, g); };
-        registerCommand(cmd, std::move(handler), false, desc);
+        AsyncGcodeHandler handler =
+            [this, cmd](GcodeCommand& g) -> Task<void> {
+                co_await cmdMux(cmd, g);
+            };
+        registerAsyncCommand(cmd, std::move(handler), false, desc);
         MuxEntry entry;
         entry.key = key;
         it = muxCommands_.emplace(cmd, std::move(entry)).first;
@@ -321,6 +385,15 @@ void GcodeDispatch::buildStatusCommands()
             sub.items["help"] = statusString(hit->second);
         commands.items[cmd] = statusObject(std::move(sub));
     }
+    for (const auto& [cmd, handler] : *activeAsyncHandlers_)
+    {
+        (void)handler;
+        StatusMap sub;
+        auto hit = gcodeHelp_.find(cmd);
+        if (hit != gcodeHelp_.end())
+            sub.items["help"] = statusString(hit->second);
+        commands.items[cmd] = statusObject(std::move(sub));
+    }
     statusCommands_ = std::move(commands);
 }
 
@@ -328,6 +401,7 @@ void GcodeDispatch::handleReady()
 {
     isPrinterReady_ = true;
     activeHandlers_ = &readyHandlers_;
+    activeAsyncHandlers_ = &readyAsyncHandlers_;
     buildStatusCommands();
     respondState("Ready");
 }
@@ -338,6 +412,7 @@ void GcodeDispatch::handleShutdown()
         return;
     isPrinterReady_ = false;
     activeHandlers_ = &baseHandlers_;
+    activeAsyncHandlers_ = &baseAsyncHandlers_;
     buildStatusCommands();
     respondState("Shutdown");
 }
@@ -399,8 +474,45 @@ void GcodeDispatch::getExtendedParams(GcodeCommand& gcmd)
     gcmd.params().merge(eparams);
 }
 
-void GcodeDispatch::processCommands(const std::vector<std::string>& commands,
-                                    bool needAck)
+Completion<void> GcodeDispatch::processCommands(
+    const std::vector<std::string>& commands, bool needAck)
+{
+    Completion<void> done(printer_.reactor());
+    auto task = runCommandBatch(commands, needAck, done);
+    if (task.done())
+    {
+        // Preserve synchronous error propagation for fire-and-forget callers.
+        task.await_resume();
+        return done;
+    }
+    activeCommandTasks_.erase(
+        std::remove_if(activeCommandTasks_.begin(),
+                       activeCommandTasks_.end(),
+                       [](const Task<void>& t) { return t.done(); }),
+        activeCommandTasks_.end());
+    activeCommandTasks_.push_back(std::move(task));
+    return done;
+}
+
+Task<void> GcodeDispatch::runCommandBatch(std::vector<std::string> commands,
+                                          bool needAck,
+                                          Completion<void> done)
+{
+    try
+    {
+        co_await processCommandsAsync(std::move(commands), needAck);
+    }
+    catch (...)
+    {
+        done.complete();
+        throw;
+    }
+    done.complete();
+    co_return;
+}
+
+Task<void> GcodeDispatch::processCommandsAsync(
+    std::vector<std::string> commands, bool needAck)
 {
     for (const auto& input : commands)
     {
@@ -413,13 +525,19 @@ void GcodeDispatch::processCommands(const std::vector<std::string>& commands,
         auto hit = activeHandlers_->find(cmd);
         if (hit != activeHandlers_->end())
             handler = hit->second;
+        AsyncGcodeHandler asyncHandler;
+        auto ahit = activeAsyncHandlers_->find(cmd);
+        if (ahit != activeAsyncHandlers_->end())
+            asyncHandler = ahit->second;
 
         try
         {
-            if (handler)
+            if (asyncHandler)
+                co_await asyncHandler(gcmd);
+            else if (handler)
                 handler(gcmd);
             else
-                cmdDefault(gcmd);
+                co_await cmdDefault(gcmd);
         }
         catch (const CommandError& e)
         {
@@ -440,6 +558,7 @@ void GcodeDispatch::processCommands(const std::vector<std::string>& commands,
         }
         gcmd.ack();
     }
+    co_return;
 }
 
 void GcodeDispatch::runScriptFromCommand(const std::string& script)
@@ -450,7 +569,7 @@ void GcodeDispatch::runScriptFromCommand(const std::string& script)
 Task<void> GcodeDispatch::runScript(const std::string& script)
 {
     auto guard = co_await mutex_.lock();
-    processCommands(splitLines(script), false);
+    co_await processCommandsAsync(splitLines(script), false);
 }
 
 std::shared_ptr<GcodeCommand> GcodeDispatch::createGcodeCommand(
@@ -463,19 +582,19 @@ std::shared_ptr<GcodeCommand> GcodeDispatch::createGcodeCommand(
 
 // -- cmd_default -----------------------------------------------------------------
 
-void GcodeDispatch::cmdDefault(GcodeCommand& gcmd)
+Task<void> GcodeDispatch::cmdDefault(GcodeCommand& gcmd)
 {
     std::string cmd = gcmd.command();
     if (cmd == "M105")
     {
         // Don't warn about temperature requests when not ready.
         gcmd.ack("T:0");
-        return;
+        co_return;
     }
     if (cmd == "M21")
     {
         // Don't warn about sd card init when not ready.
-        return;
+        co_return;
     }
     if (!isPrinterReady_)
         throw CommandError(printer_.stateMessage().first);
@@ -483,7 +602,7 @@ void GcodeDispatch::cmdDefault(GcodeCommand& gcmd)
     {
         if (!gcmd.commandLine().empty())
             printer_.log(gcmd.commandLine());
-        return;
+        co_return;
     }
     if (cmd.find(' ') != std::string::npos)
     {
@@ -493,12 +612,19 @@ void GcodeDispatch::cmdDefault(GcodeCommand& gcmd)
         std::string realcmd = cmd.substr(0, ws);
         if (realcmd == "M117" || realcmd == "M118" || realcmd == "M23")
         {
+            auto ahit = activeAsyncHandlers_->find(realcmd);
+            if (ahit != activeAsyncHandlers_->end())
+            {
+                gcmd.setCommand(realcmd);
+                co_await ahit->second(gcmd);
+                co_return;
+            }
             auto hit = activeHandlers_->find(realcmd);
             if (hit != activeHandlers_->end())
             {
                 gcmd.setCommand(realcmd);
                 hit->second(gcmd);
-                return;
+                co_return;
             }
         }
     }
@@ -506,25 +632,27 @@ void GcodeDispatch::cmdDefault(GcodeCommand& gcmd)
              gcmd.getFloat("S", 0.0) == 0.0)
     {
         // Don't warn about requests to turn off heaters when not present.
-        return;
+        co_return;
     }
     else if (cmd == "M107" ||
              (cmd == "M106" &&
               (gcmd.getFloat("S", 1.0) == 0.0 || isFileInput_)))
     {
         // Don't warn about requests to turn off fan when fan not present.
-        return;
+        co_return;
     }
     respondInfo("Unknown command:\"" + cmd + "\"", false);
+    co_return;
 }
 
 // -- mux -------------------------------------------------------------------------
 
-void GcodeDispatch::cmdMux(const std::string& command, GcodeCommand& gcmd)
+Task<void> GcodeDispatch::cmdMux(const std::string& command,
+                                 GcodeCommand& gcmd)
 {
     auto it = muxCommands_.find(command);
     if (it == muxCommands_.end())
-        return;
+        co_return;
     const MuxEntry& entry = it->second;
     bool hasNull = false;
     for (const auto& [v, f] : entry.values)
@@ -546,8 +674,8 @@ void GcodeDispatch::cmdMux(const std::string& command, GcodeCommand& gcmd)
     {
         if (v == keyParam || (!v && !keyParam))
         {
-            f(gcmd);
-            return;
+            co_await f(gcmd);
+            co_return;
         }
     }
 
@@ -655,6 +783,13 @@ void GcodeDispatch::cmdHelp(GcodeCommand& gcmd)
         lines.push_back("Printer is not ready - not all commands available.");
     lines.push_back("Available extended commands:");
     for (const auto& [cmd, handler] : *activeHandlers_)
+    {
+        (void)handler;
+        auto hit = gcodeHelp_.find(cmd);
+        if (hit != gcodeHelp_.end())
+            lines.push_back(pad10(cmd) + ": " + hit->second);
+    }
+    for (const auto& [cmd, handler] : *activeAsyncHandlers_)
     {
         (void)handler;
         auto hit = gcodeHelp_.find(cmd);
@@ -867,21 +1002,36 @@ void GcodeIO::processData(double eventtime)
         return;
     }
 
-    // Process commands. Upstream holds the gcode mutex here; our dispatch
-    // is synchronous on the reactor thread so it cannot interleave with a
-    // coroutine-held runScript (which also never yields mid-dispatch).
+    // Process commands. Like upstream, the gcode mutex is held while the
+    // pending-command drain is active (including across async waits).
     isProcessingData_ = true;
-    while (!pendingCommands_.empty())
+    processPendingTask_ = processPendingCommands();
+}
+
+Task<void> GcodeIO::processPendingCommands()
+{
+    ReactorMutex::Guard guard;
+    if (gcodeMutex_)
+        guard = co_await gcodeMutex_->lock();
+    try
     {
-        std::vector<std::string> batch;
-        batch.swap(pendingCommands_);
-        if (gcode_)
-            gcode_->processCommands(batch, true);
+        while (!pendingCommands_.empty())
+        {
+            std::vector<std::string> batch;
+            batch.swap(pendingCommands_);
+            if (gcode_)
+                co_await gcode_->processCommands(batch, true);
+        }
+    }
+    catch (...)
+    {
+        printer_.log("Internal error processing g-code input");
     }
     isProcessingData_ = false;
     if (!fdHandle_ && fd_ >= 0)
         fdHandle_ = printer_.reactor().registerFd(
             fd_, [this](double et) { processData(et); });
+    co_return;
 }
 
 void GcodeIO::respondRaw(const std::string& msg)
