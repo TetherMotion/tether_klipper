@@ -73,7 +73,17 @@ find_path(TETHER_RAPIDJSON_INCLUDE_DIR NAMES rapidjson/document.h REQUIRED)
 # Tether's bundled fmt is 11.x, whose formatter API changed enough to break
 # Jinja2Cpp's error-rendering code paths, so use the system fmt 10 package
 # privately for tether_jinja2cpp only.
-find_package(fmt 10 CONFIG REQUIRED)
+# fmt 8 suffices for jinja2cpp in practice (verified: all sources compile
+# cleanly against fmt 8.1.1/C++17 — the pinned 10.x was upstream's conanfile
+# choice, not a requirement).  fmt 11 genuinely breaks its error-rendering
+# paths, so bound the accepted range explicitly — a plain version floor
+# would silently accept 11+.
+find_package(fmt 8 CONFIG REQUIRED)
+if(fmt_VERSION VERSION_GREATER_EQUAL 11)
+    message(FATAL_ERROR
+        "jinja2cpp requires fmt >= 8 and < 11, but found fmt ${fmt_VERSION}. "
+        "fmt 11+ breaks its error-rendering code paths.")
+endif()
 
 add_library(tether_jinja2cpp STATIC ${TETHER_JINJA2CPP_SOURCES})
 target_include_directories(tether_jinja2cpp
