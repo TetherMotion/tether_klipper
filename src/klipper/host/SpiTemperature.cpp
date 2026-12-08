@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <format>
 
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/Errors.hpp"

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <format>
 
 #include "tether/klipper/host/Errors.hpp"
 #include "tether/klipper/host/Mcu.hpp"

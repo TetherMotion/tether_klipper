@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <format>
 #include <sstream>
 
 #include "tether/klipper/host/ConfigFile.hpp"

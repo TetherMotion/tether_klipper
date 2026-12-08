@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <format>
 
 #include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/Mcu.hpp"

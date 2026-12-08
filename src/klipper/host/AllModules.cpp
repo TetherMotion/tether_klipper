@@ -14,6 +14,7 @@
 #include "tether/klipper/host/BedLeveling.hpp"
 #include "tether/klipper/host/BedMesh.hpp"
 #include "tether/klipper/host/Buttons.hpp"
+#include "tether/klipper/host/DisplayModules.hpp"
 #include "tether/klipper/host/DisplayStatus.hpp"
 #include "tether/klipper/host/EndstopPhase.hpp"
 #include "tether/klipper/host/ExcludeObject.hpp"
@@ -77,6 +78,9 @@ void registerAllKlipperModules(ModuleRegistry& registry)
     registerPrintStatsModule(registry);
     registerPauseResumeModule(registry);
     registerDisplayStatusModule(registry);
+    // LCD displays + menu (KLIPPY-066): '[display]' PrinterLCD, LCD chip
+    // drivers, MenuManager/menu items/MenuKeys.
+    registerDisplayModules(registry);
     registerExcludeObjectModule(registry);
     registerVirtualSdcardModule(registry);
 

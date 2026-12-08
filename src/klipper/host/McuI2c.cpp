@@ -8,6 +8,7 @@
 #include "tether/klipper/host/McuI2c.hpp"
 
 #include <cstdio>
+#include <format>
 
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/ConfigWrapper.hpp"

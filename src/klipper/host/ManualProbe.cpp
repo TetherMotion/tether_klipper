@@ -218,6 +218,24 @@ ManualProbeMethod ManualProbe::getManualMethod(const std::string& key)
     return it->second;
 }
 
+void ManualProbe::registerManualMethodTask(
+    const std::string& key, ManualProbeMethodTask callback)
+{
+    if (callback)
+        manualMethodTasks_[key] = std::move(callback);
+    else
+        manualMethodTasks_.erase(key);
+}
+
+ManualProbeMethodTask ManualProbe::getManualMethodTask(
+    const std::string& key)
+{
+    auto it = manualMethodTasks_.find(key);
+    if (it == manualMethodTasks_.end())
+        return {};
+    return it->second;
+}
+
 void ManualProbe::resetStatus()
 {
     statusActive_ = false;
@@ -329,12 +347,13 @@ void ManualProbe::cmdZOffsetApplyDeltaEndstops(GcodeCommand& gcmd)
 // AutoProbeHelper (upstream AutoProbeHelper)
 // ---------------------------------------------------------------------------
 
-AutoProbeHelper::AutoProbeHelper(Printer& printer,
-                                 ManualProbeMethod probeCallback,
-                                 std::shared_ptr<GcodeCommand> gcmd,
-                                 ManualProbeFinalize finalizeCallback)
+AutoProbeHelper::AutoProbeHelper(
+    Printer& printer, ManualProbeMethod probeCallback,
+    std::shared_ptr<GcodeCommand> gcmd,
+    ManualProbeFinalize finalizeCallback,
+    ManualProbeMethodTask taskCallback)
     : printer_(&printer), probeCallback_(std::move(probeCallback)),
-      gcmd_(std::move(gcmd)),
+      taskCallback_(std::move(taskCallback)), gcmd_(std::move(gcmd)),
       finalizeCallback_(std::move(finalizeCallback))
 {
     gcode_ = lookupGcode(printer);
@@ -344,6 +363,7 @@ AutoProbeHelper::AutoProbeHelper(Printer& printer,
 
 void AutoProbeHelper::start(const std::shared_ptr<AutoProbeHelper>& self)
 {
+    selfWeak_ = self;
     gcode_->registerCommand(
         "NEXT", [self](GcodeCommand& g) { self->cmdNext(g); });
     gcode_->registerCommand(
@@ -353,7 +373,54 @@ void AutoProbeHelper::start(const std::shared_ptr<AutoProbeHelper>& self)
 void AutoProbeHelper::cmdNext(GcodeCommand& /*gcmd*/)
 {
     gcode_->registerCommand("NEXT", GcodeHandler{});
+    if (taskCallback_) {
+        // Coroutine method (e.g. probe_eddy_current "tap"): run it to
+        // completion, then let driveProbe dispatch ACCEPT — preserving
+        // upstream's serialized NEXT-then-ACCEPT ordering.
+        auto self = selfWeak_.lock();
+        if (!self) {
+            pos_ = std::nullopt;
+            return;
+        }
+        asyncProbe_ = true;
+        self->probeTask_ = taskCallback_(*gcmd_);
+        auto driver = self->driveProbe(self);
+        auto obj = printer_->lookupObject("manual_probe", nullptr);
+        auto* mp = obj ? dynamic_cast<ManualProbe*>(obj.get()) : nullptr;
+        if (mp)
+            mp->addPendingTask(std::move(driver));
+        else
+            driver.detach();
+        return;
+    }
     pos_ = probeCallback_(*gcmd_);
+}
+
+Task<void> AutoProbeHelper::driveProbe(
+    std::shared_ptr<AutoProbeHelper> self)
+{
+    try
+    {
+        self->pos_ = co_await self->probeTask_;
+    }
+    catch (const std::exception& e)
+    {
+        // Upstream surfaces the method's command_error on the NEXT
+        // dispatch; here NEXT already returned, so log and finalize
+        // with a null result (same as an aborted manual probe).
+        self->printer_->log(std::string("manual probe method failed: ") +
+                            e.what());
+        self->pos_ = std::nullopt;
+    }
+    try
+    {
+        self->gcode_->runScriptFromCommand("ACCEPT");
+    }
+    // Necessary error output happened inside run_script
+    catch (const CommandError&)
+    {
+    }
+    co_return;
 }
 
 void AutoProbeHelper::cmdAccept(GcodeCommand& /*gcmd*/)
@@ -421,9 +488,16 @@ void ManualProbeHelper::start(const std::shared_ptr<ManualProbeHelper>& self)
 {
     if (method_ != "manual") {
         // AutoProbeHelper path: NEXT+ACCEPT drive a registered method.
-        ManualProbeMethod callback = manualProbe_->getManualMethod(method_);
+        // Coroutine methods (ManualProbeMethodTask) are preferred when
+        // both registrations exist for the same key.
+        ManualProbeMethodTask taskCallback =
+            manualProbe_->getManualMethodTask(method_);
+        ManualProbeMethod callback;
+        if (!taskCallback)
+            callback = manualProbe_->getManualMethod(method_);
         auto aph = std::make_shared<AutoProbeHelper>(
-            *printer_, std::move(callback), gcmd_, finalizeCallback_);
+            *printer_, std::move(callback), gcmd_, finalizeCallback_,
+            std::move(taskCallback));
         aph->start(aph);
         printer_->reactor().registerCallback(
             [aph](double /*eventtime*/) { aph->callback(); });

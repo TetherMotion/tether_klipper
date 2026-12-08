@@ -6,6 +6,7 @@
 
 #include "tether/klipper/host/TmcDriver.hpp"
 
+#include <format>
 #include <map>
 #include <memory>
 #include <string>

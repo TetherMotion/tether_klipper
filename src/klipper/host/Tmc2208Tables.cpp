@@ -2,6 +2,7 @@
 // via Tmc2208Tables.hpp so tmc2209.cpp can extend them like upstream
 // tmc2209.py extends tmc2208's module-level tables.
 
+#include <format>
 #include "tether/klipper/host/Tmc2208Tables.hpp"
 
 #include "tether/klipper/host/TmcDriver.hpp"

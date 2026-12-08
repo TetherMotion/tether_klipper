@@ -14,6 +14,7 @@
 
 #include "tether/klipper/motion/MotionBlock.hpp"
 
+#include <print>
 #include <vector>
 #include <functional>
 #include <mutex>

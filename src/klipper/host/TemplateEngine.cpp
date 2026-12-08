@@ -226,6 +226,46 @@ private:
     std::shared_ptr<PrinterLookupState> state_;
 };
 
+jinja2::Value contextEntryToJinja(const TemplateContextEntry& entry) {
+    if (entry.callable.has_value()) {
+        const TemplateCallable& spec = *entry.callable;
+        jinja2::UserCallable callable;
+        for (const auto& argName : spec.argNames)
+            callable.argsInfo.push_back(jinja2::ArgInfo{argName, false});
+        std::vector<std::string> argNames = spec.argNames;
+        auto invoke = spec.invoke;
+        callable.callable =
+            [argNames, invoke](const jinja2::UserCallableParams& callParams)
+            -> jinja2::Value {
+            std::vector<StatusValue> args;
+            args.reserve(argNames.size());
+            for (const auto& name : argNames) {
+                auto it = callParams.args.find(name);
+                if (it != callParams.args.end())
+                    args.push_back(jinjaToStatus(it->second));
+                else
+                    args.push_back(statusNull());
+            }
+            StatusMap kwargs;
+            if (const auto* kw =
+                    callParams.extraKwArgs.getPtr<
+                        jinja2::RecWrapper<jinja2::ValuesMap>>()) {
+                kwargs = jinjaMapToStatus(**kw);
+            }
+            return statusToJinja(invoke(args, kwargs));
+        };
+        return jinja2::Value(std::move(callable));
+    }
+    if (!entry.children.empty()) {
+        jinja2::ValuesMap map;
+        map.reserve(entry.children.size());
+        for (const auto& child : entry.children)
+            map[child.name] = contextEntryToJinja(child);
+        return jinja2::Value(std::move(map));
+    }
+    return statusToJinja(entry.value);
+}
+
 jinja2::UserCallable makeAction(const TemplateActions& actions,
                                 const char* name,
                                 std::vector<jinja2::ArgInfo> args,
@@ -239,6 +279,280 @@ jinja2::UserCallable makeAction(const TemplateActions& actions,
 
 jinja2::Value emptyStringValue() {
     return jinja2::Value(std::string());
+}
+
+// -- Upstream jinja delimiter normalization -----------------------------------
+//
+// Upstream Klipper (gcode_macro.py) builds its jinja2.Environment with
+// block delimiters '{%'/'%}', comment delimiters '{#'/ '#}', and
+// *expression* delimiters '{'/'}' (single braces).  jinja2cpp only
+// supports '{{ '/'}}' expressions, and its regex-based rough tokenizer
+// also mistakes delimiter pairs inside string literals (e.g. the '%}'
+// in "{:>4.0%}") for block ends.  Normalize the source before loading:
+//
+//   * '{ expr }'                -> '{{ expr }}'
+//   * '{% ... %}'/'{# ... #}'/'{{ ... }}' blocks pass through with only
+//     their string literals sanitized ('{'/'}' inside them is jinja
+//     syntax such as dict literals and must not be rewritten)
+//   * inside jinja string literals, adjacent delimiter pairs are split
+//     into parenthesized ' ~ ' concatenations, preserving the rendered
+//     value while keeping the tokenizer happy
+//   * '{% raw %} ... {% endraw %}' interiors are copied verbatim
+//
+// '{{ ... }}' remains accepted as a Tether extension (upstream would
+// reject it); all upstream display.cfg/menu.cfg templates use '{ ... }'.
+
+bool isDelimiterPairAt(std::string_view s, size_t pos)
+{
+    static constexpr std::string_view kPairs[] = {
+        "{{", "}}", "{%", "%}", "{#", "#}"};
+    if (pos + 1 >= s.size())
+        return false;
+    for (const auto pair : kPairs)
+        if (s[pos] == pair[0] && s[pos + 1] == pair[1])
+            return true;
+    return false;
+}
+
+/// Find the position of `close` (2 chars) scanning from `pos`, skipping
+/// over '...' and "..." string literals (backslash escapes honored).
+/// Returns std::string::npos when not found.
+size_t findJinjaBlockEnd(const std::string& s, size_t pos,
+                         std::string_view close)
+{
+    char quote = 0;
+    bool escaped = false;
+    for (size_t i = pos; i + close.size() <= s.size(); ++i)
+    {
+        const char c = s[i];
+        if (quote != 0)
+        {
+            if (escaped)
+                escaped = false;
+            else if (c == '\\')
+                escaped = true;
+            else if (c == quote)
+                quote = 0;
+            continue;
+        }
+        if (c == '\'' || c == '"')
+        {
+            quote = c;
+            continue;
+        }
+        if (s.compare(i, close.size(), close) == 0)
+            return i;
+    }
+    return std::string::npos;
+}
+
+/// Sanitize jinja block *contents* (the text between delimiters):
+/// string literals containing adjacent delimiter pairs are rewritten
+/// as parenthesized ' ~ ' concatenations so jinja2cpp's tokenizer does
+/// not see the pairs.  Rendered values are unchanged.
+std::string sanitizeJinjaStrings(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (size_t i = 0; i < text.size();)
+    {
+        const char c = text[i];
+        if (c != '\'' && c != '"')
+        {
+            out += c;
+            ++i;
+            continue;
+        }
+        // String literal: find its extent, then check the content for
+        // delimiter pairs.
+        size_t end = std::string::npos;
+        {
+            bool escaped = false;
+            for (size_t j = i + 1; j < text.size(); ++j)
+            {
+                const char d = text[j];
+                if (escaped)
+                    escaped = false;
+                else if (d == '\\')
+                    escaped = true;
+                else if (d == c)
+                {
+                    end = j;
+                    break;
+                }
+            }
+        }
+        if (end == std::string::npos)
+        {
+            // Unterminated — copy the rest verbatim.
+            out.append(text.substr(i));
+            break;
+        }
+        const std::string_view content = text.substr(i + 1, end - i - 1);
+        bool needsSplit = false;
+        for (size_t j = 0; j + 1 < content.size(); ++j)
+            if (isDelimiterPairAt(content, j))
+            {
+                needsSplit = true;
+                break;
+            }
+        if (!needsSplit)
+        {
+            out.append(text.substr(i, end - i + 1));
+            i = end + 1;
+            continue;
+        }
+        // Split the content between each delimiter pair's two chars and
+        // re-emit as ("frag" ~ "frag" ~ ...) using the same quote char.
+        // Overlapping pairs (e.g. "%}}") are split at every boundary so
+        // no adjacent delimiter pair survives inside a fragment.
+        out += '(';
+        out += c;
+        size_t fragStart = 0;
+        for (size_t j = 0; j < content.size(); ++j)
+        {
+            if (j + 1 < content.size() && isDelimiterPairAt(content, j))
+            {
+                // Fragment covers content[fragStart .. j] inclusive of
+                // the pair's first char; next fragment starts at j+1.
+                out.append(content.substr(fragStart, j + 1 - fragStart));
+                out += c;
+                out += " ~ ";
+                out += c;
+                fragStart = j + 1;
+            }
+        }
+        out.append(content.substr(fragStart));
+        out += c;
+        out += ')';
+        i = end + 1;
+    }
+    return out;
+}
+
+/// Emit a jinja block `open + sanitized(inner) + close`.  jinja2cpp
+/// ignores a '%}'/'}}'/'#}' end delimiter when the preceding character
+/// is a single quote (a heuristic for quotes inside strings), so pad a
+/// space when the inner text ends with '\'' to keep the block closed.
+void appendJinjaBlock(std::string& out, std::string_view open,
+                      std::string_view inner, std::string_view close)
+{
+    const std::string sanitized = sanitizeJinjaStrings(inner);
+    out += open;
+    out += sanitized;
+    if (!sanitized.empty() && sanitized.back() == '\'')
+        out += ' ';
+    out += close;
+}
+
+/// Normalize upstream single-brace jinja expressions for jinja2cpp.
+/// See the comment block above for the rules.
+std::string normalizeKlipperJinja(const std::string& source)
+{
+    std::string out;
+    out.reserve(source.size() + 32);
+    const size_t n = source.size();
+    size_t i = 0;
+    bool inRaw = false;
+    while (i < n)
+    {
+        if (source[i] != '{' || i + 1 >= n)
+        {
+            out += source[i++];
+            continue;
+        }
+        const char c2 = source[i + 1];
+        if (inRaw)
+        {
+            // Inside {% raw %}: only '{% endraw %}' ends the block.
+            if (c2 != '%')
+            {
+                out += source[i++];
+                continue;
+            }
+            const size_t end = findJinjaBlockEnd(source, i + 2, "%}");
+            if (end == std::string::npos)
+            {
+                out.append(source, i, n - i);
+                break;
+            }
+            const std::string blk =
+                source.substr(i, end + 2 - i);
+            const std::string inner = blk.substr(2, blk.size() - 4);
+            if (trim(inner) == "endraw")
+            {
+                out += blk;
+                inRaw = false;
+            }
+            else
+            {
+                out += blk;
+            }
+            i = end + 2;
+            continue;
+        }
+        if (c2 == '%')
+        {
+            const size_t end = findJinjaBlockEnd(source, i + 2, "%}");
+            if (end == std::string::npos)
+            {
+                out.append(source, i, n - i);
+                break;
+            }
+            const std::string blk = source.substr(i, end + 2 - i);
+            const std::string inner = blk.substr(2, blk.size() - 4);
+            if (trim(inner) == "raw")
+            {
+                out += blk;
+                inRaw = true;
+            }
+            else
+            {
+                appendJinjaBlock(out, "{%", inner, "%}");
+            }
+            i = end + 2;
+            continue;
+        }
+        if (c2 == '#')
+        {
+            const size_t end = findJinjaBlockEnd(source, i + 2, "#}");
+            if (end == std::string::npos)
+            {
+                out.append(source, i, n - i);
+                break;
+            }
+            const std::string blk = source.substr(i, end + 2 - i);
+            const std::string inner = blk.substr(2, blk.size() - 4);
+            appendJinjaBlock(out, "{#", inner, "#}");
+            i = end + 2;
+            continue;
+        }
+        if (c2 == '{')
+        {
+            const size_t end = findJinjaBlockEnd(source, i + 2, "}}");
+            if (end == std::string::npos)
+            {
+                out.append(source, i, n - i);
+                break;
+            }
+            const std::string blk = source.substr(i, end + 2 - i);
+            const std::string inner = blk.substr(2, blk.size() - 4);
+            appendJinjaBlock(out, "{{", inner, "}}");
+            i = end + 2;
+            continue;
+        }
+        // Single-brace expression: '{ expr }' -> '{{ expr }}'.
+        const size_t end = findJinjaBlockEnd(source, i + 1, "}");
+        if (end == std::string::npos)
+        {
+            out.append(source, i, n - i);
+            break;
+        }
+        const std::string inner = source.substr(i + 1, end - i - 1);
+        appendJinjaBlock(out, "{{", inner, "}}");
+        i = end + 1;
+    }
+    return out;
 }
 
 void addAction(jinja2::ValuesMap& params,
@@ -264,7 +578,8 @@ TemplateEngine& TemplateEngine::operator=(TemplateEngine&&) noexcept = default;
 std::expected<void, KlipperError> TemplateEngine::load(const std::string& name,
                                                        const std::string& source) {
     jinja2::Template tpl;
-    auto result = tpl.Load(source, name);
+    const std::string normalized = normalizeKlipperJinja(source);
+    auto result = tpl.Load(normalized, name);
     if (!result) {
         // Upstream TemplateSyntaxError format:
         //   "Error loading template 'name'\nline N: <source line> # <msg>"
@@ -319,7 +634,7 @@ std::expected<std::string, KlipperError> TemplateEngine::render(
     if (input.printerStatus != nullptr) {
         auto state = std::make_shared<PrinterLookupState>(PrinterLookupState{
             .source = input.printerStatus,
-            .eventtime = std::nullopt,
+            .eventtime = input.eventTime,
             .cache = {},
         });
         auto accessor = std::make_shared<PrinterStatusAccessor>(state);
@@ -383,6 +698,13 @@ std::expected<std::string, KlipperError> TemplateEngine::render(
         params["params"] = jinja2::Value(statusFieldsToJinja(input.params));
         params["rawparams"] = jinja2::Value(input.rawparams);
     }
+
+    // Extra context entries (display/menu callables and nested dicts).
+    // Merged before exposeRenderCallable so the `render` sub-context
+    // (which copies `params`) also sees them, matching upstream where
+    // draw_progress_bar/render live in the shared display context.
+    for (const auto& entry : input.extraContext)
+        params[entry.name] = contextEntryToJinja(entry);
 
     if (input.exposeRenderCallable) {
         // Upstream output_pin.PrinterTemplateEvaluator: the `render`
