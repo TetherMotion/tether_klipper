@@ -73,16 +73,18 @@ find_path(TETHER_RAPIDJSON_INCLUDE_DIR NAMES rapidjson/document.h REQUIRED)
 # Tether's bundled fmt is 11.x, whose formatter API changed enough to break
 # Jinja2Cpp's error-rendering code paths, so use the system fmt 10 package
 # privately for tether_jinja2cpp only.
-# fmt 8 suffices for jinja2cpp in practice (verified: all sources compile
-# cleanly against fmt 8.1.1/C++17 — the pinned 10.x was upstream's conanfile
-# choice, not a requirement).  fmt 11 genuinely breaks its error-rendering
-# paths, so bound the accepted range explicitly — a plain version floor
-# would silently accept 11+.
-find_package(fmt 8 CONFIG REQUIRED)
-if(fmt_VERSION VERSION_GREATER_EQUAL 11)
-    message(FATAL_ERROR
-        "jinja2cpp requires fmt >= 8 and < 11, but found fmt ${fmt_VERSION}. "
-        "fmt 11+ breaks its error-rendering code paths.")
+# jinja2cpp (TetherMotion fork) is verified against fmt 8.1.1 and fmt 11.x
+# alike.  On platforms where Tether's <format>/<print> shim is active (any
+# native header missing), the vendored fmt 11 headers and FMT_HEADER_ONLY
+# are already on the global include path — jinja2cpp compiles against them
+# and needs neither a system fmt package nor a link step.  Mixing in the
+# system fmt there would compile fmt-11 headers but link libfmt.so.8 — an
+# ODR violation.  Only fully-native platforms use the system fmt.
+if(TETHER_HAVE_NATIVE_STD_FORMAT AND TETHER_HAVE_NATIVE_STD_PRINT)
+    find_package(fmt 8 CONFIG REQUIRED)
+    set(TETHER_JINJA2CPP_FMT_LIB fmt::fmt)
+else()
+    set(TETHER_JINJA2CPP_FMT_LIB "")
 endif()
 
 add_library(tether_jinja2cpp STATIC ${TETHER_JINJA2CPP_SOURCES})
@@ -110,7 +112,7 @@ target_compile_definitions(tether_jinja2cpp
         nssv_CONFIG_SELECT_STRING_VIEW=nssv_STRING_VIEW_STD
 )
 target_compile_features(tether_jinja2cpp PRIVATE cxx_std_17)
-target_link_libraries(tether_jinja2cpp PUBLIC Boost::filesystem Boost::headers PRIVATE fmt::fmt)
+target_link_libraries(tether_jinja2cpp PUBLIC Boost::filesystem Boost::headers PRIVATE ${TETHER_JINJA2CPP_FMT_LIB})
 set_target_properties(tether_jinja2cpp PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
