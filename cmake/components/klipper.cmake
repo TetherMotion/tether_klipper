@@ -88,13 +88,17 @@ else()
 endif()
 
 add_library(tether_jinja2cpp STATIC ${TETHER_JINJA2CPP_SOURCES})
+# Build-interface-only include paths: the jinja2cpp headers are bundled with
+# the source tree and not installed, so the export interface must not
+# reference them (consumers of the static archive only need the linker
+# artifacts, klipper's public API does not expose jinja2 types).
 target_include_directories(tether_jinja2cpp
     PUBLIC
-        "${TETHER_JINJA2CPP_ROOT}/include"
-        "${TETHER_ROOT}/dependencies/expected-lite/include"
-        "${TETHER_ROOT}/dependencies/variant-lite/include"
-        "${TETHER_ROOT}/dependencies/optional-lite/include"
-        "${TETHER_ROOT}/dependencies/string-view-lite/include"
+        "$<BUILD_INTERFACE:${TETHER_JINJA2CPP_ROOT}/include>"
+        "$<BUILD_INTERFACE:${TETHER_ROOT}/dependencies/expected-lite/include>"
+        "$<BUILD_INTERFACE:${TETHER_ROOT}/dependencies/variant-lite/include>"
+        "$<BUILD_INTERFACE:${TETHER_ROOT}/dependencies/optional-lite/include>"
+        "$<BUILD_INTERFACE:${TETHER_ROOT}/dependencies/string-view-lite/include>"
     PRIVATE
         "${TETHER_JINJA2CPP_ROOT}/src"
         "${TETHER_RAPIDJSON_INCLUDE_DIR}"
@@ -262,8 +266,14 @@ foreach(_tgt IN LISTS _variants)
     )
 endforeach()
 
-# Export for install/collection (matches other components)
+# Export for install/collection (matches other components).  The jinja2cpp
+# static archive must be exported alongside: static-library consumers link
+# it transitively even though it is a PRIVATE dependency (CMake records it
+# as $<LINK_ONLY:...> in the export interface).
 set(TETHER_KLIPPER_TARGETS ${_variants})
+if(TARGET tether_jinja2cpp)
+    list(APPEND TETHER_KLIPPER_TARGETS tether_jinja2cpp)
+endif()
 
 # Alias targets for convenience (shared preferred, matches other components)
 if(TARGET tether_klipper_shared)
