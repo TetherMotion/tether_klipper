@@ -70,12 +70,14 @@ InputShaperParams::InputShaperParams(char axis, ConfigWrapper& config)
     if (!sconfig)
         throw ConfigError("Unsupported shaper type: " + shaperType_);
     // damping_ratio_<axis> with upstream default/range
-    dampingRatio_ = config.getFloat(
-        "damping_ratio_" + std::string(1, axis_), kDefaultDampingRatio,
-        0., sconfig->maxDampingRatio);
+    dampingRatio_ =
+        config.getFloatOr("damping_ratio_" + std::string(1, axis_),
+                          kDefaultDampingRatio, 0.,
+                          sconfig->maxDampingRatio)
+            .value_or(kDefaultDampingRatio);
     shaperFreq_ =
-        config.getFloat("shaper_freq_" + std::string(1, axis_), 0.,
-                        0., std::nullopt);
+        config.getFloatOr("shaper_freq_" + std::string(1, axis_), 0., 0.)
+            .value_or(0.);
     // Validate input shaper (upstream self.get_shaper(error=config.error))
     try {
         computeShaper(shaperType_, shaperFreq_, dampingRatio_);

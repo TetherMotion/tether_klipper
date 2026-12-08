@@ -168,9 +168,11 @@ TEST(ShaperCalibrateTest, NormalizeToFrequencies)
     std::vector<double> psd(freqBins.size(), 1.0);
     CalibrationData data("test", freqBins, psd, psd, psd, psd);
     data.normalizeToFrequencies();
-    // psd[i] = 1/(f+.1); at f=10 -> ~0.099
-    const size_t i10 = 50; // f=10.0
-    EXPECT_NEAR(data.psdSum()[i10], 1. / 10.1, 1e-9);
+    // psd[i] = 1/(f+.1); at f=10.2 -> ~0.097.
+    // NB: bin 50 is f=9.999999999999998 (<10Hz) so it picks up the
+    // low-frequency gaussian suppression — use a bin clearly above it.
+    const size_t i10 = 51; // f=10.2
+    EXPECT_NEAR(data.psdSum()[i10], 1. / 10.3, 1e-9);
     // Low frequencies (<10Hz) get extra gaussian suppression.
     EXPECT_LT(data.psdSum()[0], 1. / 0.1 * 0.5);
     // Idempotent.
@@ -285,7 +287,8 @@ TEST(ResonanceTesterTest, GetFilename)
     Reactor reactor;
     StartArgs args;
     Printer printer(reactor, args);
-    CfgFixture fix("[resonance_tester]\naccel_chip = fake\n",
+    CfgFixture fix("[resonance_tester]\naccel_chip = fake\n"
+                   "probe_points = 0, 0, 0\n",
                    "resonance_tester", &printer);
     ResonanceTester tester(fix.cfg);
     TestAxis x("x");

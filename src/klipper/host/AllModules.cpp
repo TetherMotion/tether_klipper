@@ -9,6 +9,7 @@
 
 #include "tether/klipper/host/AllModules.hpp"
 
+#include "tether/klipper/host/AdcSensorModules.hpp"
 #include "tether/klipper/host/AioExecutor.hpp"
 #include "tether/klipper/host/BedLeveling.hpp"
 #include "tether/klipper/host/BedMesh.hpp"
@@ -50,6 +51,9 @@ void registerAllKlipperModules(ModuleRegistry& registry)
     // Temperature / heaters / fans (pulls temperature modules, heater
     // extras, and fan modules).
     registerHeaterModules(registry);
+
+    // ADC-based sensors (adc_scaled, ads1x1x) — KLIPPY-063.
+    registerAdcSensorModules(registry);
 
     // Probing.
     registerProbeModule(registry);

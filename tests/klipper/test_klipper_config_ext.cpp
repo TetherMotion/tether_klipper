@@ -208,9 +208,11 @@ TEST(KlipperStandardCommandsExt, RegistersSpi) {
     withStandardCommands(cfg, 180000000);
     auto dict = cfg.build();
 
+    EXPECT_TRUE(dict.lookupCommand("config_spi oid=%c pin=%u cs_active_high=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_spi_without_cs oid=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("spi_set_bus oid=%c spi_bus=%u mode=%u rate=%u").has_value());
     EXPECT_TRUE(dict.lookupCommand("spi_transfer oid=%c data=%*s").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_spi oid=%c pin=%u spi_bus=%u mode=%c rate=%u").has_value());
-    EXPECT_TRUE(dict.lookupResponse("spi_response oid=%c response=%*s").has_value());
+    EXPECT_TRUE(dict.lookupResponse("spi_transfer_response oid=%c response=%*s").has_value());
 }
 
 TEST(KlipperStandardCommandsExt, RegistersI2c) {
@@ -218,10 +220,10 @@ TEST(KlipperStandardCommandsExt, RegistersI2c) {
     withStandardCommands(cfg, 180000000);
     auto dict = cfg.build();
 
-    EXPECT_TRUE(dict.lookupCommand("i2c_write oid=%c addr=%c write=%*s").has_value());
-    EXPECT_TRUE(dict.lookupCommand("i2c_read oid=%c addr=%c read_len=%u").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_i2c oid=%c sda_pin=%u scl_pin=%u rate=%u").has_value());
-    EXPECT_TRUE(dict.lookupResponse("i2c_response oid=%c response=%*s").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_i2c oid=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("i2c_set_bus oid=%c i2c_bus=%u rate=%u address=%u").has_value());
+    EXPECT_TRUE(dict.lookupCommand("i2c_transfer oid=%c write=%*s read_len=%u").has_value());
+    EXPECT_TRUE(dict.lookupResponse("i2c_response oid=%c i2c_bus_status=%c response=%*s").has_value());
 }
 
 TEST(KlipperStandardCommandsExt, RegistersAnalogIn) {

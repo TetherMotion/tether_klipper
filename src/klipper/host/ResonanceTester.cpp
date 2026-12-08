@@ -178,14 +178,19 @@ std::array<double, 3> TestAxis::getPoint(double l) const
 VibrationPulseTestGenerator::VibrationPulseTestGenerator(
     ConfigWrapper& config)
 {
-    minFreq_ = config.getFloat("min_freq", 5., 1.);
-    maxFreq_ = config.getFloat("max_freq", 135., minFreq_, 300.);
-    maxFreqZ_ = config.getFloat("max_freq_z", 100., minFreq_, 300.);
-    accelPerHz_ = config.getFloat("accel_per_hz", 60., std::nullopt,
-                                  std::nullopt, 0.);
-    accelPerHzZ_ = config.getFloat("accel_per_hz_z", 15., std::nullopt,
-                                   std::nullopt, 0.);
-    hzPerSec_ = config.getFloat("hz_per_sec", 1., 0.1, 2.);
+    minFreq_ = config.getFloatOr("min_freq", 5., 1.).value_or(5.);
+    maxFreq_ = config.getFloatOr("max_freq", 135., minFreq_, 300.)
+                   .value_or(135.);
+    maxFreqZ_ = config.getFloatOr("max_freq_z", 100., minFreq_, 300.)
+                    .value_or(100.);
+    accelPerHz_ = config.getFloatOr("accel_per_hz", 60., std::nullopt,
+                                    std::nullopt, 0.)
+                      .value_or(60.);
+    accelPerHzZ_ = config.getFloatOr("accel_per_hz_z", 15., std::nullopt,
+                                     std::nullopt, 0.)
+                       .value_or(15.);
+    hzPerSec_ = config.getFloatOr("hz_per_sec", 1., 0.1, 2.)
+                    .value_or(1.);
 }
 
 void VibrationPulseTestGenerator::prepareTest(GcodeCommand& gcmd,
@@ -229,11 +234,14 @@ SweepingVibrationsTestGenerator::SweepingVibrationsTestGenerator(
     ConfigWrapper& config)
     : vibGen_(config)
 {
-    sweepingAccel_ = config.getFloat("sweeping_accel", 400., std::nullopt,
-                                     std::nullopt, 0.);
-    sweepingAccelZ_ = config.getFloat("sweeping_accel_z", 50., std::nullopt,
-                                      std::nullopt, 0.);
-    sweepingPeriod_ = config.getFloat("sweeping_period", 1.2, 0.);
+    sweepingAccel_ = config.getFloatOr("sweeping_accel", 400.,
+                                       std::nullopt, std::nullopt, 0.)
+                         .value_or(400.);
+    sweepingAccelZ_ = config.getFloatOr("sweeping_accel_z", 50.,
+                                        std::nullopt, std::nullopt, 0.)
+                          .value_or(50.);
+    sweepingPeriod_ = config.getFloatOr("sweeping_period", 1.2, 0.)
+                          .value_or(1.2);
 }
 
 void SweepingVibrationsTestGenerator::prepareTest(GcodeCommand& gcmd,
@@ -463,8 +471,9 @@ ResonanceTester::ResonanceTester(ConfigWrapper& config)
       generator_(config),
       executor_(printer_)
 {
-    moveSpeed_ = config.getFloat("move_speed", 50., std::nullopt,
-                                 std::nullopt, 0.);
+    moveSpeed_ = config.getFloatOr("move_speed", 50., std::nullopt,
+                                   std::nullopt, 0.)
+                     .value_or(50.);
     // Upstream accel chip selection.  accel_chip (branch 1) and
     // accel_chip_y (branch 2) are required options upstream.
     std::vector<std::pair<std::string, std::string>> chipNames;

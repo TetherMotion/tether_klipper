@@ -140,7 +140,8 @@ TEST(TmcFieldHelperTest, SignedFieldDecode) {
                      {"cur"});
     // 0x1ff as a 9-bit signed value is -1; plain decodes unsigned.
     EXPECT_EQ(f.getField("cur", 0x000001ff), -1);
-    EXPECT_EQ(f.getField("cur", 0x00000080), -128);
+    // 0x80 has bit 7 set but the 9-bit sign bit (0x100) is clear -> +128.
+    EXPECT_EQ(f.getField("cur", 0x00000080), 128);
     EXPECT_EQ(f.getField("cur", 0x00000100), -256);
     EXPECT_EQ(f.getField("plain", 0x01ff0000), 0x1ff);
 }
@@ -241,8 +242,9 @@ TEST(TmcCurrentHelperTest, Tmc2240Math) {
     Tmc2240CurrentHelper helper(cfg.config, dev, dev.fields());
     const TmcCurrentInfo info = helper.getCurrent();
     EXPECT_NEAR(info.run, 0.5, 0.02);
-    // max = KIFS[3] / rref(12000) / sqrt(2) = 36000/12000/1.41421
-    EXPECT_NEAR(info.maxCur, 36000. / 12000. / std::sqrt(2.), 1e-9);
+    // run_current=0.5 selects current_range=0 (KIFS[0]=11750 fits), so
+    // max = 11750/rref/sqrt(2) — upstream tmc2240._get_ifs_rms.
+    EXPECT_NEAR(info.maxCur, 11750. / 12000. / std::sqrt(2.), 1e-9);
     EXPECT_EQ(dev.fields().getField("current_range"), 0);
 }
 
