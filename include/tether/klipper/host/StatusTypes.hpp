@@ -37,21 +37,31 @@ struct StatusValue {
 
     Storage data;
 
-    StatusValue() = default;
-    StatusValue(std::nullptr_t) {}
-    StatusValue(bool value) : data(value) {}
-    StatusValue(int value) : data(static_cast<int64_t>(value)) {}
-    StatusValue(int64_t value) : data(value) {}
-    StatusValue(double value) : data(value) {}
-    StatusValue(const char* value) : data(std::string(value)) {}
-    StatusValue(const std::string& value) : data(value) {}
-    StatusValue(std::string&& value) : data(std::move(value)) {}
+    // All constructors are only *declared* here: their definitions
+    // instantiate std::variant construction, which eagerly evaluates
+    // destructibility of the unique_ptr alternatives on clang — illegal
+    // while StatusList/StatusMap are still incomplete. Everything is
+    // defined out-of-line below the complete types.
+    StatusValue();
+    StatusValue(std::nullptr_t);
+    StatusValue(bool value);
+    StatusValue(int value);
+    StatusValue(int64_t value);
+    StatusValue(double value);
+    StatusValue(const char* value);
+    StatusValue(const std::string& value);
+    StatusValue(std::string&& value);
     StatusValue(StatusList&& value);
     StatusValue(StatusMap&& value);
     StatusValue(const StatusValue&) = delete;
     StatusValue& operator=(const StatusValue&) = delete;
-    StatusValue(StatusValue&&) noexcept = default;
-    StatusValue& operator=(StatusValue&&) noexcept = default;
+    // Move ops and destructor are only *declared* here: the definitions
+    // must be deferred until after StatusList/StatusMap are complete,
+    // because instantiating them eagerly (clang does this for the
+    // exception specification) destroys unique_ptrs to incomplete types.
+    StatusValue(StatusValue&&) noexcept;
+    StatusValue& operator=(StatusValue&&) noexcept;
+    ~StatusValue();
 };
 
 /**@brief Ordered list of status values. */
@@ -64,11 +74,25 @@ struct StatusMap {
     std::map<std::string, StatusValue> items;
 };
 
+inline StatusValue::StatusValue() = default;
+inline StatusValue::StatusValue(std::nullptr_t) {}
+inline StatusValue::StatusValue(bool value) : data(value) {}
+inline StatusValue::StatusValue(int value) : data(static_cast<int64_t>(value)) {}
+inline StatusValue::StatusValue(int64_t value) : data(value) {}
+inline StatusValue::StatusValue(double value) : data(value) {}
+inline StatusValue::StatusValue(const char* value) : data(std::string(value)) {}
+inline StatusValue::StatusValue(const std::string& value) : data(value) {}
+inline StatusValue::StatusValue(std::string&& value) : data(std::move(value)) {}
+
 inline StatusValue::StatusValue(StatusList&& value)
     : data(std::make_unique<StatusList>(std::move(value))) {}
 
 inline StatusValue::StatusValue(StatusMap&& value)
     : data(std::make_unique<StatusMap>(std::move(value))) {}
+
+inline StatusValue::StatusValue(StatusValue&&) noexcept = default;
+inline StatusValue& StatusValue::operator=(StatusValue&&) noexcept = default;
+inline StatusValue::~StatusValue() = default;
 
 /**@brief Convenience constructors for StatusValue leaves/containers. */
 inline StatusValue statusNull() { return StatusValue{}; }
