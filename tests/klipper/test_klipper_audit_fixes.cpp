@@ -451,18 +451,33 @@ TEST(AuditUtf8Test, ThreeByteUtf8Encoding) {
 // VLQ MsgId Overflow Test
 // ============================================================================
 
-TEST(AuditVlqTest, MsgIdOverflowRejected) {
-    // Encode a msgid > 0x3FFF (16383) — should be rejected by decoder
-    // 0x4000 = (0x80 | 0x00) << 7 | 0x00 = but we need to craft bytes
-    // that produce a value > 0x3FFF
-    // b0 = 0xFF (0x7F << 7 = 0x3F80), b1 = 0x7F -> v = 0x3F80 | 0x7F = 0x3FFF (max valid)
-    // b0 = 0xFF, b1 = 0x80 -> v = 0x3F80 | 0x00 = 0x3F80 (valid, b1 & 0x7F = 0)
-    // Actually the max with 2 bytes is 0x3FFF. Values > 0x3FFF need 3+ bytes
-    // but decodeMsgId only reads 2 bytes max. So we can't actually produce > 0x3FFF.
-    // The check is a safety net. Let's test that valid max is accepted:
-    uint8_t buf[] = {0xFF, 0x7F}; // 0x3FFF = kMaxMsgId
+TEST(AuditVlqTest, MsgIdMaxAccepted) {
+    // msgids use the PT_int32 VLQ (upstream msgproto.py): 0x3FFF encodes
+    // as three bytes {0x80, 0xFF, 0x7F}.
+    uint8_t buf[] = {0x80, 0xFF, 0x7F};
     const uint8_t* p = buf;
-    auto result = tether::klipper::protocol::decodeMsgId(p, buf + 2);
+    auto result = tether::klipper::protocol::decodeMsgId(p, buf + 3);
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(*result, 0x3FFF);
+}
+
+TEST(AuditVlqTest, MsgIdOverflowRejected) {
+    // Values above UINT16_MAX are rejected by decodeMsgId's range check.
+    // 0x10000 encodes as {0x84, 0x80, 0x00}.
+    uint8_t buf[] = {0x84, 0x80, 0x00};
+    const uint8_t* p = buf;
+    auto result = tether::klipper::protocol::decodeMsgId(p, buf + 3);
+    EXPECT_FALSE(result.has_value());
+    // 0xFFFF (max valid) is accepted: {0x83, 0xFF, 0x7F}.
+    uint8_t maxbuf[] = {0x83, 0xFF, 0x7F};
+    p = maxbuf;
+    auto maxres = tether::klipper::protocol::decodeMsgId(p, maxbuf + 3);
+    ASSERT_TRUE(maxres.has_value());
+    EXPECT_EQ(*maxres, 0xFFFF);
+    // Negative values are rejected too (sign-extended PT_int32).
+    // -1 encodes as the single byte {0x7F}.
+    uint8_t neg[] = {0x7F};
+    p = neg;
+    EXPECT_FALSE(tether::klipper::protocol::decodeMsgId(p, neg + 1)
+                     .has_value());
 }

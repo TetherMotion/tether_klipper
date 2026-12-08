@@ -5,9 +5,11 @@
  * @details
  * Two distinct VLQ encodings are used:
  *
- * 1. **Msgid encoding** — a simplified *unsigned* VLQ, 1–2 bytes, no sign
- *    extension. Values < 128 fit in one byte; otherwise two bytes with the
- *    continuation bit set on the first byte. Max value 16383 (0x3FFF).
+ * 1. **Msgid encoding** — the same VLQ as integer parameters (upstream
+ *    `PT_int32` in klippy/msgproto.py, applied to the msgid before the
+ *    parameter list). Values < 96 fit in one byte; 96..12287 take two;
+ *    larger values take three or more. This MUST match the firmware's
+ *    msgid parser — a simplified unsigned VLQ diverges for msgids >= 96.
  *
  * 2. **Parameter encoding** — a *signed* VLQ, 1–5 bytes, with sign extension.
  *    Small integers near zero use fewer bytes; positive integers generally
@@ -37,45 +39,6 @@
 #include <optional>
 
 namespace tether::klipper::protocol {
-
-// ============================================================================
-// Msgid VLQ (unsigned, 1–2 bytes)
-// ============================================================================
-
-/**
- * @brief Encode an unsigned msgid (0..16383) into 1 or 2 bytes.
- * @param msgid Value to encode (must be <= kMaxMsgId).
- * @param out   Output buffer (at least 2 bytes).
- * @return Number of bytes written (1 or 2).
- */
-inline size_t encodeMsgId(uint16_t msgid, uint8_t* out) {
-    if (msgid < 0x80) {
-        out[0] = static_cast<uint8_t>(msgid);
-        return 1;
-    }
-    out[0] = static_cast<uint8_t>((msgid >> 7) | 0x80);
-    out[1] = static_cast<uint8_t>(msgid & 0x7F);
-    return 2;
-}
-
-/**
- * @brief Decode an unsigned msgid from a byte stream.
- * @param p   Pointer to bytes (advanced past the decoded msgid).
- * @param end End of buffer.
- * @return Decoded msgid, or std::nullopt on truncation/overflow.
- */
-inline std::optional<uint16_t> decodeMsgId(const uint8_t*& p, const uint8_t* end) {
-    if (p >= end) return std::nullopt;
-    uint8_t b0 = *p++;
-    if ((b0 & 0x80) == 0) {
-        return static_cast<uint16_t>(b0 & 0x7F);
-    }
-    if (p >= end) return std::nullopt;
-    uint8_t b1 = *p++;
-    uint16_t v = static_cast<uint16_t>((b0 & 0x7F) << 7) | static_cast<uint16_t>(b1 & 0x7F);
-    if (v > 0x3FFF) return std::nullopt; // exceeds kMaxMsgId
-    return v;
-}
 
 // ============================================================================
 // Parameter VLQ (signed, 1–5 bytes, sign-extended)
@@ -160,6 +123,37 @@ inline std::optional<uint32_t> decodeParamUnsigned(const uint8_t*& p, const uint
     auto r = decodeParam(p, end);
     if (!r) return std::nullopt;
     return static_cast<uint32_t>(*r);
+}
+
+// ============================================================================
+// Msgid VLQ (PT_int32 — identical byte format to the parameter VLQ)
+// ============================================================================
+
+/**
+ * @brief Encode a msgid using the PT_int32 VLQ (upstream msgproto.py).
+ *
+ * Upstream encodes the msgid with the same PT_int32 encoder used for
+ * integer parameters, so for non-negative msgids the bytes are identical
+ * to encodeParam(). Values < 96 take 1 byte, 96..12287 take 2, etc.
+ *
+ * @param msgid Value to encode.
+ * @param out   Output buffer (at least 5 bytes).
+ * @return Number of bytes written (1..5).
+ */
+inline size_t encodeMsgId(uint16_t msgid, uint8_t* out) {
+    return encodeParam(static_cast<int32_t>(msgid), out);
+}
+
+/**
+ * @brief Decode a msgid encoded as PT_int32 VLQ.
+ * @param p   Pointer to bytes (advanced past the decoded msgid).
+ * @param end End of buffer.
+ * @return Decoded msgid, or std::nullopt on truncation/invalid value.
+ */
+inline std::optional<uint16_t> decodeMsgId(const uint8_t*& p, const uint8_t* end) {
+    auto v = decodeParam(p, end);
+    if (!v || *v < 0 || *v > 0xFFFF) return std::nullopt;
+    return static_cast<uint16_t>(*v);
 }
 
 } // namespace tether::klipper::protocol

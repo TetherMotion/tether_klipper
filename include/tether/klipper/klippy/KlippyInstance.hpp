@@ -1183,6 +1183,21 @@ private:
         server_.registerObject(extruderObj_);
     }
 
+    /**
+     * @brief Push the tracked bed-mesh profile names into bedMeshObj_ so
+     *        bed_mesh/dump_mesh reports them (KLIPPY-069).
+     */
+    void syncBedMeshProfilesToObject() {
+        if (!bedMeshObj_) return;
+        std::vector<std::string> names;
+        names.reserve(bedMeshProfiles_.size());
+        for (const auto& [name, prof] : bedMeshProfiles_) {
+            (void)prof;
+            names.push_back(name);
+        }
+        bedMeshObj_->setProfileNames(names);
+    }
+
     void setupObjects() {
         // Create printer objects
         toolheadObj_ = std::make_shared<ToolheadObject>();
@@ -1261,6 +1276,7 @@ private:
         server_.registerObject(configfileObj_);
         server_.registerObject(webhooksObj_);
         server_.registerObject(firmwareRetractionObj_);
+        syncBedMeshProfilesToObject();
         if (probe_) server_.registerObject(probeObj_);
         if (adxl345Obj_) server_.registerObject(adxl345Obj_);
 

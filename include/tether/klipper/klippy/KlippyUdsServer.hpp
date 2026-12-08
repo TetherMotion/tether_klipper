@@ -18,7 +18,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -146,7 +145,8 @@ private:
 
     // UDS-specific subscriptions
     std::vector<Subscription> subscriptions_;
-    std::set<UdsConnection*> gcodeSubscribers_;
+    /**@brief gcode/subscribe_output clients -> response_template. */
+    std::map<UdsConnection*, JsonValue> gcodeSubscribers_;
     std::map<std::string, std::vector<RemoteMethod>> remoteMethods_;
 
     // Subscription refresh timing

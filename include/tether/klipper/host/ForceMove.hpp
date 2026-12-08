@@ -45,10 +45,12 @@ public:
                          MCUStepper* stepper) override;
     MCUStepper* lookupStepper(const std::string& name) const;
 
-private:
-    /// Upstream manual_move.
+    /// Upstream manual_move — public: angle.py calibration and
+    /// ENDSTOP_PHASE-style modules drive steppers through it.
     void manualMove(MCUStepper* stepper, double dist, double speed,
                     double accel = 0.);
+
+private:
     /// Upstream _force_enable -> did_enable.
     bool forceEnable(MCUStepper* stepper);
     /// Upstream _restore_enable.

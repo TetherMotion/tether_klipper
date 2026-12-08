@@ -163,6 +163,24 @@ public:
      */
     const std::vector<std::vector<double>>& matrix() const { return mesh_; }
 
+    /**
+     * @brief Whether a single mesh point has been probed.
+     * @param xIdx Column index
+     * @param yIdx Row index
+     */
+    bool isProbed(int xIdx, int yIdx) const {
+        return xIdx >= 0 && xIdx < xPoints_ && yIdx >= 0 && yIdx < yPoints_
+            && probed_[xIdx][yIdx];
+    }
+
+    /**@brief Whether at least one mesh point has been probed. */
+    bool anyProbed() const {
+        for (int i = 0; i < xPoints_; ++i)
+            for (int j = 0; j < yPoints_; ++j)
+                if (probed_[i][j]) return true;
+        return false;
+    }
+
 private:
     double minX_ = 0, maxX_ = 200, minY_ = 0, maxY_ = 200;
     int xPoints_ = 0, yPoints_ = 0;

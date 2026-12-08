@@ -94,7 +94,7 @@ McuI2c::McuI2c(Mcu& mcu, std::optional<std::string> bus, int addr,
             oid_, (*swPins)[0], (*swPins)[1], addr);
     } else {
         configFmt_ = std::format(
-            "i2c_set_bus oid={} i2c_bus=%s rate={} address={}", oid_, "%s",
+            "i2c_set_bus oid={} i2c_bus=%s rate={} address={}", oid_,
             speed_, addr);
     }
     cmdQueue_ = mcu_.allocCommandQueue();

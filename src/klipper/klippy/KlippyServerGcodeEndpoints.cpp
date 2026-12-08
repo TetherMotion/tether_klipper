@@ -17,6 +17,7 @@
 #include <set>
 #include <sstream>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace tether::klipper::klippy {
 
@@ -29,7 +30,15 @@ JsonValue KlippyServer::handleInfo(const JsonValue& params) {
     std::map<std::string, JsonValue> result;
     result["state"] = JsonValue(stateToString(state_));
     result["state_message"] = JsonValue(stateMessage_);
-    result["hostname"] = JsonValue("localhost");
+    // Upstream reports socket.gethostname(); use the real host name.
+    {
+        char hn[256];
+        if (::gethostname(hn, sizeof(hn)) == 0) {
+            result["hostname"] = JsonValue(std::string(hn));
+        } else {
+            result["hostname"] = JsonValue("localhost");
+        }
+    }
     result["klipper_path"] = JsonValue(config_.klipperPath);
     result["python_path"] = JsonValue(config_.pythonPath);
     result["process_id"] = JsonValue(static_cast<int64_t>(getpid()));
@@ -139,22 +148,46 @@ JsonValue KlippyServer::handleObjectsList(const JsonValue& params) {
 }
 
 JsonValue KlippyServer::handleObjectsQuery(const JsonValue& params) {
+    // Upstream QueryStatusHelper._handle_query calls
+    // web_request.get_dict('objects'): missing → "Missing Argument
+    // [objects]", present-but-not-a-dict → "Invalid Argument Type
+    // [objects]".  Values must be null or a list of strings.
+    const auto* objectsVal = params.find("objects");
+    if (!objectsVal) {
+        std::map<std::string, JsonValue> err;
+        err["error"] = JsonValue("Missing Argument [objects]");
+        return JsonValue(err);
+    }
+    if (!objectsVal->isObject()) {
+        std::map<std::string, JsonValue> err;
+        err["error"] = JsonValue("Invalid Argument Type [objects]");
+        return JsonValue(err);
+    }
     std::map<std::string, std::vector<std::string>> queryObjs;
-    if (params.has("objects") && params.find("objects")->isObject()) {
-        for (const auto& [objName, fieldsVal] : params.find("objects")->asObject()) {
-            std::vector<std::string> fields;
-            if (fieldsVal.isNull()) {
-                // null means all fields
-            } else if (fieldsVal.isArray()) {
-                for (const auto& f : fieldsVal.asArray()) {
-                    if (f.isString()) fields.push_back(f.asString());
+    for (const auto& [objName, fieldsVal] : objectsVal->asObject()) {
+        std::vector<std::string> fields;
+        if (fieldsVal.isNull()) {
+            // null means all fields
+        } else if (fieldsVal.isArray()) {
+            for (const auto& f : fieldsVal.asArray()) {
+                if (!f.isString()) {
+                    std::map<std::string, JsonValue> err;
+                    err["error"] = JsonValue("Invalid argument");
+                    return JsonValue(err);
                 }
+                fields.push_back(f.asString());
             }
-            queryObjs[objName] = fields;
+        } else {
+            std::map<std::string, JsonValue> err;
+            err["error"] = JsonValue("Invalid argument");
+            return JsonValue(err);
         }
+        queryObjs[objName] = fields;
     }
 
-    auto status = queryObjects(queryObjs);
+    // queryObjectsRequest applies upstream semantics: unknown objects
+    // appear as {} and missing fields come back as JSON null.
+    auto status = queryObjectsRequest(queryObjs);
     std::map<std::string, JsonValue> result;
     std::map<std::string, JsonValue> statusJson;
     for (const auto& [objName, fields] : status) {
@@ -172,20 +205,38 @@ JsonValue KlippyServer::handleObjectsQuery(const JsonValue& params) {
 }
 
 JsonValue KlippyServer::handleObjectsSubscribe(const JsonValue& params) {
-    // Parse requested objects
+    // Parse requested objects (same validation as objects/query)
+    const auto* objectsVal = params.find("objects");
+    if (!objectsVal) {
+        std::map<std::string, JsonValue> err;
+        err["error"] = JsonValue("Missing Argument [objects]");
+        return JsonValue(err);
+    }
+    if (!objectsVal->isObject()) {
+        std::map<std::string, JsonValue> err;
+        err["error"] = JsonValue("Invalid Argument Type [objects]");
+        return JsonValue(err);
+    }
     std::map<std::string, std::vector<std::string>> queryObjs;
-    if (params.has("objects") && params.find("objects")->isObject()) {
-        for (const auto& [objName, fieldsVal] : params.find("objects")->asObject()) {
-            std::vector<std::string> fields;
-            if (fieldsVal.isNull()) {
-                // null means all fields
-            } else if (fieldsVal.isArray()) {
-                for (const auto& f : fieldsVal.asArray()) {
-                    if (f.isString()) fields.push_back(f.asString());
+    for (const auto& [objName, fieldsVal] : objectsVal->asObject()) {
+        std::vector<std::string> fields;
+        if (fieldsVal.isNull()) {
+            // null means all fields
+        } else if (fieldsVal.isArray()) {
+            for (const auto& f : fieldsVal.asArray()) {
+                if (!f.isString()) {
+                    std::map<std::string, JsonValue> err;
+                    err["error"] = JsonValue("Invalid argument");
+                    return JsonValue(err);
                 }
+                fields.push_back(f.asString());
             }
-            queryObjs[objName] = fields;
+        } else {
+            std::map<std::string, JsonValue> err;
+            err["error"] = JsonValue("Invalid argument");
+            return JsonValue(err);
         }
+        queryObjs[objName] = fields;
     }
 
     // Get response template
@@ -193,8 +244,9 @@ JsonValue KlippyServer::handleObjectsSubscribe(const JsonValue& params) {
         ? *params.find("response_template")
         : JsonValue(std::map<std::string, JsonValue>{});
 
-    // Return initial snapshot
-    auto status = queryObjects(queryObjs);
+    // Return initial snapshot (upstream-shaped: unknown objects -> {},
+    // missing fields -> null)
+    auto status = queryObjectsRequest(queryObjs);
     std::map<std::string, JsonValue> result;
     std::map<std::string, JsonValue> statusJson;
     for (const auto& [objName, fields] : status) {

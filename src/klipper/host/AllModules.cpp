@@ -10,6 +10,7 @@
 #include "tether/klipper/host/AllModules.hpp"
 
 #include "tether/klipper/host/AdcSensorModules.hpp"
+#include "tether/klipper/host/AdvancedProbes.hpp"
 #include "tether/klipper/host/AioExecutor.hpp"
 #include "tether/klipper/host/BedLeveling.hpp"
 #include "tether/klipper/host/BedMesh.hpp"
@@ -17,6 +18,7 @@
 #include "tether/klipper/host/DisplayModules.hpp"
 #include "tether/klipper/host/DisplayStatus.hpp"
 #include "tether/klipper/host/EndstopPhase.hpp"
+#include "tether/klipper/host/EnvSensorModules.hpp"
 #include "tether/klipper/host/ExcludeObject.hpp"
 #include "tether/klipper/host/Fans.hpp"
 #include "tether/klipper/host/FilamentSensors.hpp"
@@ -27,7 +29,9 @@
 #include "tether/klipper/host/Heaters.hpp"
 #include "tether/klipper/host/Homing.hpp"
 #include "tether/klipper/host/HomingOverride.hpp"
+#include "tether/klipper/host/LedModules.hpp"
 #include "tether/klipper/host/ManualProbe.hpp"
+#include "tether/klipper/host/MiscModules.hpp"
 #include "tether/klipper/host/ModuleRegistry.hpp"
 #include "tether/klipper/host/MotionSupport.hpp"
 #include "tether/klipper/host/OutputPin.hpp"
@@ -38,6 +42,7 @@
 #include "tether/klipper/host/Probe.hpp"
 #include "tether/klipper/host/SafeZHome.hpp"
 #include "tether/klipper/host/TmcDriver.hpp"
+#include "tether/klipper/host/UtilityModules.hpp"
 #include "tether/klipper/host/VirtualSdcard.hpp"
 
 namespace tether::klipper::host {
@@ -59,6 +64,9 @@ void registerAllKlipperModules(ModuleRegistry& registry)
     // Probing.
     registerProbeModule(registry);
     registerManualProbeModule(registry);
+    // KLIPPY-065 advanced probes: bltouch, smart_effector, load_cell,
+    // load_cell_probe, probe_eddy_current, angle.
+    registerAdvancedProbeModules(registry);
     registerBedMeshModule(registry);
     registerBedLevelingModules(registry);
     registerSafeZHomeModule(registry);
@@ -83,6 +91,20 @@ void registerAllKlipperModules(ModuleRegistry& registry)
     registerDisplayModules(registry);
     registerExcludeObjectModule(registry);
     registerVirtualSdcardModule(registry);
+
+    // LED output modules (KLIPPY-066): [led], [neopixel], [dotstar],
+    // [pca9533], [pca9632].
+    registerLedModules(registry);
+
+    // Utility modules (KLIPPY-067): save_variables, delayed_gcode,
+    // sdcard_loop, tuning_tower, idle_timeout, garbage_collection.
+    registerUtilityModules(registry);
+
+    // CAN/bus/misc support + environment sensors (KLIPPY-068):
+    // canbus_ids, canbus_stats, duplicate_pin_override, samd_sercom,
+    // replicape, sx1509, aht10/bme280/htu21d/sht3x/lm75/ds18b20.
+    registerMiscModules(registry);
+    registerEnvSensorModules(registry);
 
     // Filament sensors + buttons substrate + Palette 2 (KLIPPY-064).
     // registerFilamentSensorModules pulls in 'buttons' itself.

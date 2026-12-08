@@ -27,6 +27,7 @@
 #include "tether/klipper/host/Kinematics.hpp" // Coord
 #include "tether/klipper/host/ModuleRegistry.hpp"
 #include "tether/klipper/host/PrinterObject.hpp"
+#include "tether/klipper/host/ReactorTask.hpp" // Task
 #include "tether/klipper/host/StatusTypes.hpp"
 
 namespace tether::klipper::host {
@@ -69,6 +70,12 @@ using ManualProbeFinalize =
 using ManualProbeMethod =
     std::function<std::optional<ProbeResult>(GcodeCommand& gcmd)>;
 
+/// Coroutine variant of ManualProbeMethod (upstream methods that yield —
+/// e.g. probe_eddy_current's "tap" — are driven to completion before the
+/// ACCEPT script runs, matching klippy's serialized command processing).
+using ManualProbeMethodTask =
+    std::function<Task<std::optional<ProbeResult>>(GcodeCommand& gcmd)>;
+
 /**
  * @brief Upstream ManualProbe — the 'manual_probe' printer object
  * (always loaded as a default module by toolhead.add_printer_objects).
@@ -84,6 +91,15 @@ public:
     void registerManualMethod(const std::string& key,
                               ManualProbeMethod callback);
     ManualProbeMethod getManualMethod(const std::string& key);
+    /// Coroutine variant (see ManualProbeMethodTask).
+    void registerManualMethodTask(const std::string& key,
+                                  ManualProbeMethodTask callback);
+    ManualProbeMethodTask getManualMethodTask(const std::string& key);
+    /// Keep-alive storage for coroutine manual-method drivers and other
+    /// fire-and-forget work spawned on this printer-lifetime object.
+    void addPendingTask(Task<void> task) {
+        pendingTasks_.push_back(std::move(task));
+    }
 
     /// Upstream manual_probe_finalize.
     void manualProbeFinalize(const std::optional<ProbeResult>& mpresult);
@@ -104,6 +120,9 @@ private:
     GcodeDispatch* gcode_ = nullptr;
     class GCodeMove* gcodeMove_ = nullptr;
     std::map<std::string, ManualProbeMethod> manualMethods_;
+    std::map<std::string, ManualProbeMethodTask> manualMethodTasks_;
+    /// Owns suspended coroutine work spawned by async manual methods.
+    std::vector<Task<void>> pendingTasks_;
     std::optional<double> zPositionEndstop_;
     std::optional<std::string> zEndstopConfigName_;
     std::optional<double> aPositionEndstop_;
@@ -122,7 +141,8 @@ class AutoProbeHelper {
 public:
     AutoProbeHelper(Printer& printer, ManualProbeMethod probeCallback,
                     std::shared_ptr<GcodeCommand> gcmd,
-                    ManualProbeFinalize finalizeCallback);
+                    ManualProbeFinalize finalizeCallback,
+                    ManualProbeMethodTask taskCallback = {});
     /// Registers NEXT/ACCEPT with lambdas capturing @p self so the
     /// helper outlives the one-shot reactor callback (upstream keeps it
     /// alive via bound methods in the command registry).
@@ -134,13 +154,23 @@ public:
 private:
     void cmdNext(GcodeCommand& gcmd);
     void cmdAccept(GcodeCommand& gcmd);
+    /// Drives an async (ManualProbeMethodTask) probe to completion, then
+    /// dispatches the ACCEPT script (upstream NEXT+ACCEPT ordering is
+    /// preserved because klippy serializes coroutine commands).
+    Task<void> driveProbe(std::shared_ptr<AutoProbeHelper> self);
 
     Printer* printer_ = nullptr;
     GcodeDispatch* gcode_ = nullptr;
     ManualProbeMethod probeCallback_;
+    ManualProbeMethodTask taskCallback_;
+    std::weak_ptr<AutoProbeHelper> selfWeak_;
     std::shared_ptr<GcodeCommand> gcmd_;
     std::optional<ProbeResult> pos_;
     ManualProbeFinalize finalizeCallback_;
+    /// Set once cmdNext takes the async path; ACCEPT is deferred to
+    /// driveProbe so it runs after the probe coroutine completes.
+    bool asyncProbe_ = false;
+    Task<std::optional<ProbeResult>> probeTask_;
 };
 
 /**

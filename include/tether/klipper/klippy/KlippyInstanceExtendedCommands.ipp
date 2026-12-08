@@ -98,6 +98,7 @@
                 bedMeshProfiles_.erase(name);
                 respond("// bed_mesh: removed profile '" + name + "'\n");
             }
+            syncBedMeshProfilesToObject();
             return true;
         }
 

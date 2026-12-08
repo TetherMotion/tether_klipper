@@ -80,9 +80,11 @@ public:
 
     /**
      * Upstream get_probe_params(gcmd=None).  @p gcmd may be nullptr to
-     * use the dummy command (config defaults only).
+     * use the dummy command (config defaults only).  Virtual so
+     * load_cell_probe's LoadCellParameterHelper can override it with
+     * the upstream sample_retract_dist -> load_cell_retract_dist remap.
      */
-    ProbeParams getProbeParams(const GcodeCommand* gcmd = nullptr) const;
+    virtual ProbeParams getProbeParams(const GcodeCommand* gcmd = nullptr) const;
 
 private:
     Printer* printer_ = nullptr;

@@ -141,7 +141,9 @@ TEST(KlipperVlqExt, ParamFiveByteRange) {
 }
 
 TEST(KlipperVlqExt, MsgIdOneByteRange) {
-    for (uint16_t v = 0; v < 128; ++v) {
+    // msgids use the PT_int32 VLQ (upstream msgproto.py): values < 96
+    // take a single byte.
+    for (uint16_t v = 0; v < 96; ++v) {
         uint8_t buf[4];
         size_t len = encodeMsgId(v, buf);
         ASSERT_EQ(len, 1u) << "msgid " << v << " should encode in 1 byte";
@@ -153,10 +155,24 @@ TEST(KlipperVlqExt, MsgIdOneByteRange) {
 }
 
 TEST(KlipperVlqExt, MsgIdTwoByteRange) {
-    for (uint16_t v : {128u, 255u, 511u, 1000u, 16383u}) {
+    // PT_int32 VLQ: values 96..12287 take two bytes.
+    for (uint16_t v : {96u, 127u, 255u, 511u, 1000u, 12287u}) {
         uint8_t buf[4];
         size_t len = encodeMsgId(v, buf);
         ASSERT_EQ(len, 2u) << "msgid " << v << " should encode in 2 bytes";
+        const uint8_t* p = buf;
+        auto decoded = decodeMsgId(p, buf + len);
+        ASSERT_TRUE(decoded.has_value());
+        EXPECT_EQ(*decoded, v);
+    }
+}
+
+TEST(KlipperVlqExt, MsgIdThreeByteRange) {
+    // PT_int32 VLQ: values >= 12288 take three bytes.
+    for (uint16_t v : {12288u, 16383u, 20000u, 65535u}) {
+        uint8_t buf[4];
+        size_t len = encodeMsgId(v, buf);
+        ASSERT_EQ(len, 3u) << "msgid " << v << " should encode in 3 bytes";
         const uint8_t* p = buf;
         auto decoded = decodeMsgId(p, buf + len);
         ASSERT_TRUE(decoded.has_value());

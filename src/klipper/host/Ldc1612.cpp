@@ -343,6 +343,7 @@ Task<void> Ldc1612::finishMeasurements()
     ffreader_->noteEnd();
     printer_->log(std::format("LDC1612 finished '{}' measurements",
                               name_));
+    co_return;
 }
 
 Task<StatusMap> Ldc1612::processBatch(double /*eventtime*/)

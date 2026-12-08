@@ -127,6 +127,23 @@ public:
     std::map<std::string, std::map<std::string, JsonValue>> queryObjects(
         const std::map<std::string, std::vector<std::string>>& objects) const;
 
+    /**
+     * @brief Query objects with upstream klippy objects/query semantics.
+     *
+     * Unlike queryObjects(), this normalises the result the way upstream
+     * klippy/extras QueryStatusHelper does:
+     *   - every requested object appears in the result, even unknown ones
+     *     (unknown objects produce an empty field map);
+     *   - a requested field that does not exist on the object is reported
+     *     as JSON null rather than omitted;
+     *   - an empty field list requests all fields (same as queryObjects).
+     *
+     * Used by the native klippy UDS endpoints (objects/query,
+     * objects/subscribe snapshot and subscription diffing).
+     */
+    std::map<std::string, std::map<std::string, JsonValue>> queryObjectsRequest(
+        const std::map<std::string, std::vector<std::string>>& objects) const;
+
     // ------------------------------------------------------------------
     // G-code output
     // ------------------------------------------------------------------
@@ -486,6 +503,28 @@ private:
     JsonValue handleMachinePeripheralsSerial(const JsonValue& params);
     JsonValue handleMachineUpdateClient(const JsonValue& params);
     JsonValue handleMachineUpdateRollback(const JsonValue& params);
+
+    // ------------------------------------------------------------------
+    // Native klippy UDS module endpoints (KLIPPY-069)
+    //
+    // Upstream registers pause_resume/*, bed_mesh/dump_mesh and
+    // query_endstops/status from the module itself, so the endpoints exist
+    // only while the corresponding printer object is registered.
+    // syncModuleEndpoints() keeps endpoints_ in sync with objects_.
+    // ------------------------------------------------------------------
+
+    /**@brief pause_resume/{pause,resume,cancel} — runs the matching
+     *        G-code script (PAUSE / RESUME / CANCEL_PRINT) like upstream. */
+    JsonValue handlePauseResumeEndpoint(const std::string& script,
+                                        const JsonValue& params);
+    /**@brief bed_mesh/dump_mesh — upstream dump request shape. */
+    JsonValue handleBedMeshDumpMesh(const JsonValue& params);
+    /**@brief query_endstops/status — fresh endstop query result. */
+    JsonValue handleNativeQueryEndstopsStatus(const JsonValue& params);
+
+    /**@brief Register/unregister module endpoints to match objects_.
+     *        MUST be called with mutex_ held. */
+    void syncModuleEndpoints();
 
     // ------------------------------------------------------------------
     // Internal helpers

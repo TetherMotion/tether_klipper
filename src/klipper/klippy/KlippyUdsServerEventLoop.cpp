@@ -84,33 +84,85 @@ void KlippyUdsServer::processConnections() {
             // Handle special endpoints that need connection context
             if (parsed->has("method")) {
                 std::string method = parsed->find("method")->asString();
+                // Upstream: a request with "id" absent or null is still
+                // executed but produces no response.
+                const JsonValue* idPtr = parsed->find("id");
+                const bool respond = idPtr && !idPtr->isNull();
                 if (method == "register_remote_method") {
                     const JsonValue& params = parsed->has("params")
                         ? *parsed->find("params")
                         : JsonValue(std::map<std::string, JsonValue>{});
-                    std::string methodName = params.has("remote_method")
-                        ? params.find("remote_method")->asString() : "";
-                    JsonValue tmpl = params.has("response_template")
-                        ? *params.find("response_template")
-                        : JsonValue(std::map<std::string, JsonValue>{});
-                    if (!methodName.empty()) {
-                        std::lock_guard<std::recursive_mutex> lock(transportMutex_);
-                        RemoteMethod reg{methodName, tmpl, cf.conn};
-                        remoteMethods_[methodName].push_back(reg);
+                    // Upstream requires both args as proper types; a
+                    // malformed registration raises WebRequestError.
+                    // Upstream _handle_rpc_registration calls
+                    // get_dict('response_template') then
+                    // get_str('remote_method') — each raises
+                    // "Missing Argument [x]" / "Invalid Argument Type [x]".
+                    const auto* tmplVal = params.find("response_template");
+                    if (!tmplVal) {
+                        if (respond) {
+                            sendError(*cf.conn, *idPtr,
+                                      "Missing Argument [response_template]");
+                        }
+                        continue;
                     }
-                    if (parsed->has("id")) {
-                        sendResponse(*cf.conn, *parsed->find("id"),
+                    if (!tmplVal->isObject()) {
+                        if (respond) {
+                            sendError(*cf.conn, *idPtr,
+                                      "Invalid Argument Type [response_template]");
+                        }
+                        continue;
+                    }
+                    const auto* methVal = params.find("remote_method");
+                    if (!methVal) {
+                        if (respond) {
+                            sendError(*cf.conn, *idPtr,
+                                      "Missing Argument [remote_method]");
+                        }
+                        continue;
+                    }
+                    if (!methVal->isString()) {
+                        if (respond) {
+                            sendError(*cf.conn, *idPtr,
+                                      "Invalid Argument Type [remote_method]");
+                        }
+                        continue;
+                    }
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(transportMutex_);
+                        // Upstream stores {conn: template} per method —
+                        // re-registering on the same connection replaces.
+                        auto& regs = remoteMethods_[methVal->asString()];
+                        regs.erase(std::remove_if(regs.begin(), regs.end(),
+                            [&](const RemoteMethod& r) {
+                                return r.conn == cf.conn;
+                            }),
+                            regs.end());
+                        regs.push_back(RemoteMethod{methVal->asString(),
+                                                     *tmplVal, cf.conn});
+                    }
+                    if (respond) {
+                        sendResponse(*cf.conn, *idPtr,
                             JsonValue(std::map<std::string, JsonValue>{}));
                     }
                     continue;
                 }
                 if (method == "gcode/subscribe_output") {
+                    const JsonValue& params = parsed->has("params")
+                        ? *parsed->find("params")
+                        : JsonValue(std::map<std::string, JsonValue>{});
+                    // Upstream stores the client's response_template
+                    // (default {}) and wraps every gcode response line.
+                    JsonValue tmpl = params.has("response_template")
+                        ? *params.find("response_template")
+                        : JsonValue(std::map<std::string, JsonValue>{});
+                    if (!tmpl.isObject()) tmpl = JsonValue(std::map<std::string, JsonValue>{});
                     {
                         std::lock_guard<std::recursive_mutex> lock(transportMutex_);
-                        gcodeSubscribers_.insert(cf.conn);
+                        gcodeSubscribers_[cf.conn] = tmpl;
                     }
-                    if (parsed->has("id")) {
-                        sendResponse(*cf.conn, *parsed->find("id"),
+                    if (respond) {
+                        sendResponse(*cf.conn, *idPtr,
                             JsonValue(std::map<std::string, JsonValue>{}));
                     }
                     continue;
@@ -119,27 +171,56 @@ void KlippyUdsServer::processConnections() {
                     const JsonValue& params = parsed->has("params")
                         ? *parsed->find("params")
                         : JsonValue(std::map<std::string, JsonValue>{});
+                    // Upstream: objects is a required dict; values are
+                    // null (all fields) or a list of field-name strings.
+                    const auto* objectsVal = params.find("objects");
+                    if (!objectsVal) {
+                        if (respond) {
+                            sendError(*cf.conn, *idPtr,
+                                      "Missing Argument [objects]");
+                        }
+                        continue;
+                    }
+                    if (!objectsVal->isObject()) {
+                        // Upstream get_dict('objects') type check.
+                        if (respond) {
+                            sendError(*cf.conn, *idPtr,
+                                      "Invalid Argument Type [objects]");
+                        }
+                        continue;
+                    }
+                    bool valid = true;
+                    for (const auto& [objName, fieldsVal] : objectsVal->asObject()) {
+                        if (fieldsVal.isNull()) continue;
+                        if (!fieldsVal.isArray()) { valid = false; break; }
+                        for (const auto& f : fieldsVal.asArray()) {
+                            if (!f.isString()) { valid = false; break; }
+                        }
+                        if (!valid) break;
+                    }
+                    if (!valid) {
+                        if (respond) {
+                            sendError(*cf.conn, *idPtr, "Invalid argument");
+                        }
+                        continue;
+                    }
                     Subscription sub;
                     sub.conn = cf.conn;
                     sub.responseTemplate = params.has("response_template")
                         ? *params.find("response_template")
                         : JsonValue(std::map<std::string, JsonValue>{});
-                    if (params.has("objects") && params.find("objects")->isObject()) {
-                        for (const auto& [objName, fieldsVal] : params.find("objects")->asObject()) {
-                            std::vector<std::string> fields;
-                            if (fieldsVal.isNull()) {
-                                // all fields
-                            } else if (fieldsVal.isArray()) {
-                                for (const auto& f : fieldsVal.asArray()) {
-                                    if (f.isString()) fields.push_back(f.asString());
-                                }
+                    for (const auto& [objName, fieldsVal] : objectsVal->asObject()) {
+                        std::vector<std::string> fields;
+                        if (fieldsVal.isArray()) {
+                            for (const auto& f : fieldsVal.asArray()) {
+                                fields.push_back(f.asString());
                             }
-                            sub.objects[objName] = fields;
                         }
+                        sub.objects[objName] = fields;
                     }
-                    // Get initial snapshot from KlippyServer
-                    auto status = server().queryObjects(sub.objects);
-                    std::map<std::string, JsonValue> result;
+                    // Upstream-shaped snapshot: unknown objects -> {},
+                    // missing fields -> null.
+                    auto status = server().queryObjectsRequest(sub.objects);
                     std::map<std::string, JsonValue> statusJson;
                     for (const auto& [objName, fields] : status) {
                         std::map<std::string, JsonValue> fieldMap;
@@ -149,15 +230,38 @@ void KlippyUdsServer::processConnections() {
                         }
                         statusJson[objName] = JsonValue(fieldMap);
                     }
+                    // Upstream freezes "all fields" (null) subscriptions to
+                    // the field list observed at subscribe time — fields
+                    // added later are not reported.
+                    for (auto& [objName, fields] : sub.objects) {
+                        if (fields.empty()) {
+                            auto sit = statusJson.find(objName);
+                            if (sit != statusJson.end()) {
+                                for (const auto& [f, _] : sit->second.asObject()) {
+                                    fields.push_back(f);
+                                }
+                            }
+                        }
+                    }
+                    std::map<std::string, JsonValue> result;
                     result["status"] = JsonValue(statusJson);
                     result["eventtime"] = JsonValue(
                         std::chrono::duration<double>(
                             std::chrono::steady_clock::now().time_since_epoch()).count());
-                    if (parsed->has("id")) {
-                        sendResponse(*cf.conn, *parsed->find("id"), JsonValue(result));
+                    if (respond) {
+                        sendResponse(*cf.conn, *idPtr, JsonValue(result));
                     }
                     {
                         std::lock_guard<std::recursive_mutex> lock(transportMutex_);
+                        // Upstream replaces any existing subscription from
+                        // the same connection.
+                        subscriptions_.erase(
+                            std::remove_if(subscriptions_.begin(),
+                                           subscriptions_.end(),
+                                [&](const Subscription& s) {
+                                    return s.conn == cf.conn;
+                                }),
+                            subscriptions_.end());
                         subscriptions_.push_back(std::move(sub));
                     }
                     continue;
@@ -182,7 +286,7 @@ void KlippyUdsServer::cleanupConnections() {
         subscriptions_.end());
     // Clean up gcode subscribers
     for (auto it = gcodeSubscribers_.begin(); it != gcodeSubscribers_.end();) {
-        if (!*it || (*it)->closed()) it = gcodeSubscribers_.erase(it);
+        if (!it->first || it->first->closed()) it = gcodeSubscribers_.erase(it);
         else ++it;
     }
     // Clean up remote methods
@@ -214,18 +318,26 @@ void KlippyUdsServer::subscriptionRefreshTick() {
     for (auto* subPtr : activeSubs) {
         auto& sub = *subPtr;
 
-        // Query current status from KlippyServer
-        auto status = server().queryObjects(sub.objects);
+        // Query current status with upstream objects/query semantics:
+        // every subscribed object is present and missing fields read as
+        // null, so field removal is detected as a change to null.
+        auto status = server().queryObjectsRequest(sub.objects);
 
-        // Compute diff against baseline
+        // Compute diff against baseline, per subscribed field.
         std::map<std::string, JsonValue> diff;
-        for (const auto& [objName, fields] : status) {
+        for (const auto& [objName, fields] : sub.objects) {
+            if (fields.empty()) continue;
             std::map<std::string, JsonValue> objDiff;
-            for (const auto& [f, v] : fields) {
-                auto baseIt = sub.baseline.find(objName);
-                if (baseIt == sub.baseline.end() ||
-                    baseIt->second.find(f) == baseIt->second.end() ||
-                    !(baseIt->second.at(f).dump() == v.dump())) {
+            auto sit = status.find(objName);
+            for (const auto& f : fields) {
+                JsonValue v;
+                if (sit != status.end()) {
+                    auto fit = sit->second.find(f);
+                    if (fit != sit->second.end()) v = fit->second;
+                }
+                auto& base = sub.baseline[objName];
+                auto bit = base.find(f);
+                if (bit == base.end() || !(bit->second.dump() == v.dump())) {
                     objDiff[f] = v;
                 }
             }
@@ -236,7 +348,8 @@ void KlippyUdsServer::subscriptionRefreshTick() {
 
         if (diff.empty()) continue;
 
-        // Build push message from template
+        // Build push message from template (upstream: dict(template) with
+        // params={'eventtime','status'}).
         JsonValue msg = sub.responseTemplate;
         if (!msg.isObject()) msg = JsonValue(std::map<std::string, JsonValue>{});
         msg.asObject()["params"] = JsonValue(std::map<std::string, JsonValue>{
@@ -251,9 +364,15 @@ void KlippyUdsServer::subscriptionRefreshTick() {
             }
         }
 
-        // Update baseline
-        for (const auto& [objName, fields] : status) {
-            for (const auto& [f, v] : fields) {
+        // Update baseline for every subscribed field (including nulls).
+        for (const auto& [objName, fields] : sub.objects) {
+            auto sit = status.find(objName);
+            for (const auto& f : fields) {
+                JsonValue v;
+                if (sit != status.end()) {
+                    auto fit = sit->second.find(f);
+                    if (fit != sit->second.end()) v = fit->second;
+                }
                 sub.baseline[objName][f] = v;
             }
         }

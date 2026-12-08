@@ -160,8 +160,8 @@ McuSpi::McuSpi(Mcu& mcu, std::optional<std::string> bus,
             oid_, (*swPins_)[0], (*swPins_)[1], (*swPins_)[2], mode_);
     } else {
         configFmt_ = std::format(
-            "spi_set_bus oid={} spi_bus=%s mode={} rate={}", oid_, "%s",
-            mode_, speed_);
+            "spi_set_bus oid={} spi_bus=%s mode={} rate={}", oid_, mode_,
+            speed_);
     }
     cmdQueue_ = mcu_.allocCommandQueue();
     mcu_.registerConfigCallback([this] { buildConfig(); });

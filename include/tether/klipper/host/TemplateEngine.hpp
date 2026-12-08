@@ -84,6 +84,39 @@ struct TemplateActions {
     std::function<void(const std::string& method, StatusMap kwargs)> callRemoteMethod;
 };
 
+/**
+ * @brief Callable exposed to templates (upstream context functions such
+ * as display.draw_progress_bar and the menu dict's back/exit entries).
+ * Positional arguments are bound by name; keyword arguments arrive via
+ * `kwargs`. Missing arguments are passed as statusNull().
+ */
+struct TemplateCallable {
+    /// Declared parameter names (bound by name from the call).
+    std::vector<std::string> argNames;
+    ///
+    /// Invoke the callable. `args` holds one StatusValue per argNames
+    /// entry (statusNull() when not supplied); `kwargs` holds extra
+    /// keyword arguments. The returned StatusValue becomes the template
+    /// result.
+    ///
+    std::function<StatusValue(const std::vector<StatusValue>& args,
+                              const StatusMap& kwargs)>
+        invoke;
+};
+
+/**
+ * @brief One entry of an extra template context group. A leaf carries a
+ * StatusValue; a callable carries a TemplateCallable; non-empty
+ * `children` builds a nested dict (e.g. upstream's `menu` mapping which
+ * mixes scalars and callables).
+ */
+struct TemplateContextEntry {
+    std::string name;
+    StatusValue value;
+    std::optional<TemplateCallable> callable;
+    std::vector<TemplateContextEntry> children;
+};
+
 /**@brief Per-render inputs for TemplateEngine::render(). */
 struct TemplateRenderInput {
     /** Optional lazy printer status source for the `printer` variable. */
@@ -123,6 +156,22 @@ struct TemplateRenderInput {
 
     /** Optional action_* callbacks. Missing callbacks are not callable. */
     TemplateActions actions;
+
+    /**
+     * Fixed eventtime for printer-status lookups in this render
+     * (upstream GetStatusWrapper(printer, eventtime) constructed with an
+     * explicit eventtime). Disengaged = lazy monotonic time on first
+     * status access (upstream eventtime=None).
+     */
+    std::optional<double> eventTime;
+
+    /**
+     * Extra top-level context entries supporting callables and nested
+     * dicts — used by display data groups (draw_progress_bar) and the
+     * menu engine (the `menu` dict with back/exit/event/ns/input).
+     * Entries are merged into the render context after `variables`.
+     */
+    std::vector<TemplateContextEntry> extraContext;
 };
 
 /**

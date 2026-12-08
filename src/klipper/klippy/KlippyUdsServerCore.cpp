@@ -46,13 +46,20 @@ KlippyUdsServer::~KlippyUdsServer() {
 
 void KlippyUdsServer::registerUdsCallbacks() {
     auto& srv = server();
-    // Forward gcode responses to UDS gcode subscribers
+    // Forward gcode responses to UDS gcode subscribers.  Upstream
+    // GCodeHelper._output_callback sends dict(template) with
+    // params={'response': msg} — the template supplies any extra keys
+    // (typically {"method": "process_gcode_response"}).
     srv.addGcodeResponseCallback([this](const std::string& response) {
         std::lock_guard<std::recursive_mutex> lock(transportMutex_);
-        for (auto* conn : gcodeSubscribers_) {
+        for (auto& [conn, tmpl] : gcodeSubscribers_) {
             if (conn && !conn->closed()) {
                 std::map<std::string, JsonValue> msg;
-                msg["method"] = JsonValue("process_gcode_response");
+                if (tmpl.isObject()) {
+                    for (const auto& [k, v] : tmpl.asObject()) {
+                        msg[k] = v;
+                    }
+                }
                 std::map<std::string, JsonValue> params;
                 params["response"] = JsonValue(response);
                 msg["params"] = JsonValue(params);
@@ -131,13 +138,17 @@ void KlippyUdsServer::invokeRemoteMethod(const std::string& method,
 
     for (auto& reg : it->second) {
         if (reg.conn && !reg.conn->closed()) {
-            JsonValue msg = reg.responseTemplate;
-            if (msg.isObject() || msg.isNull()) {
-                if (!msg.isObject()) msg = JsonValue(std::map<std::string, JsonValue>{});
-                msg.asObject()["method"] = JsonValue(method);
-                msg.asObject()["params"] = params;
+            // Upstream call_remote_method: out = {'params': kwargs};
+            // out.update(template) — the response template's keys win,
+            // including 'params' itself.  No 'method' key is injected.
+            std::map<std::string, JsonValue> out;
+            out["params"] = params;
+            if (reg.responseTemplate.isObject()) {
+                for (const auto& [k, v] : reg.responseTemplate.asObject()) {
+                    out[k] = v;
+                }
             }
-            reg.conn->sendFrame(msg.dump());
+            reg.conn->sendFrame(JsonValue(out).dump());
         }
     }
     // Clean up closed connections
@@ -164,42 +175,41 @@ void KlippyUdsServer::refreshSubscriptions() {
 void KlippyUdsServer::processFrame(UdsConnection& conn, const JsonValue& frame) {
     if (!frame.isObject()) return;
 
-    bool hasId = frame.has("id");
-    bool hasMethod = frame.has("method");
+    // Upstream WebRequest validation: the request must be a top-level
+    // object with a string "method" and (if present) a dict "params".
+    // Malformed requests are dropped silently — no response is sent.
+    auto* methodPtr = frame.find("method");
+    if (!methodPtr || !methodPtr->isString()) return;
+    if (frame.has("params") && !frame.find("params")->isObject()) return;
 
-    if (hasMethod && hasId) {
-        handleRequest(conn, frame);
-    } else if (hasMethod && !hasId) {
-        handleNotification(conn, frame);
-    }
+    handleRequest(conn, frame);
 }
 
 void KlippyUdsServer::handleRequest(UdsConnection& conn, const JsonValue& frame) {
+    // Upstream: id = base_request.get('id', None) — a request whose "id"
+    // is absent OR explicitly null is still executed, but finish() returns
+    // None so no response is sent.
     auto* idPtr = frame.find("id");
-    auto* methodPtr = frame.find("method");
-    if (!idPtr || !methodPtr) {
-        sendError(conn, JsonValue{}, "Missing 'id' or 'method' field");
-        return;
-    }
-    const JsonValue& id = *idPtr;
-    std::string method = methodPtr->asString();
+    const bool respond = idPtr && !idPtr->isNull();
+    std::string method = frame.find("method")->asString();
     JsonValue params = frame.has("params") ? *frame.find("params") : JsonValue(std::map<std::string, JsonValue>{});
 
     try {
         JsonValue result = server().callEndpoint(method, params);
+        if (!respond) return;
         if (!result.isObject()) {
             result = JsonValue(std::map<std::string, JsonValue>{});
         }
         // Check if callEndpoint returned an error (endpoint not found)
         if (result.has("error") && result.find("error")->isString()) {
-            sendError(conn, id, result.find("error")->asString());
+            sendError(conn, *idPtr, result.find("error")->asString());
         } else {
-            sendResponse(conn, id, result);
+            sendResponse(conn, *idPtr, result);
         }
     } catch (const EndpointError& e) {
-        sendError(conn, id, e.what());
+        if (respond) sendError(conn, *idPtr, e.what());
     } catch (const std::exception& e) {
-        sendError(conn, id, e.what());
+        if (respond) sendError(conn, *idPtr, e.what());
         server().setState(PrinterState::Shutdown, std::string("Internal error: ") + e.what());
     }
 }

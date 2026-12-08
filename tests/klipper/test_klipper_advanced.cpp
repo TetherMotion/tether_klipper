@@ -180,11 +180,14 @@ TEST(KlipperBedMeshObject, AvailableFields) {
     auto mesh = std::make_shared<BedMesh>();
     BedMeshObject obj(mesh);
     auto fields = obj.availableFields();
-    EXPECT_EQ(fields.size(), 5u);
+    // Upstream bed_mesh.get_status fields (KLIPPY-069).
+    EXPECT_EQ(fields.size(), 6u);
 }
 
 TEST(KlipperBedMeshObject, SetProfileName) {
     auto mesh = std::make_shared<BedMesh>();
+    mesh->configure(0, 200, 0, 200, 3, 3);
+    mesh->setPoint(0, 0, 0.0);
     BedMeshObject obj(mesh);
     obj.setProfileName("custom");
     auto status = obj.status({"profile_name"});
