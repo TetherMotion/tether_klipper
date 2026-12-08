@@ -250,35 +250,45 @@ public:
                 }
             }
 
-            // Firmware retract (no L word)
+            // Firmware retract (no L word). Upstream runs
+            // SAVE_GCODE_STATE / G91 / G1 E-<len> F<speed*60> /
+            // RESTORE_GCODE_STATE, so the move happens at
+            // retract_speed. The tracked E position accumulates the
+            // delta here (the emulation has no separate physical vs
+            // gcode E bookkeeping to restore into).
             if (callbacks_.retract) {
                 double eMove = callbacks_.retract();
                 if (!std::isnan(eMove)) {
                     state_->position[3] += eMove;
                     if (callbacks_.move) {
+                        double speed = callbacks_.retractSpeed
+                            ? callbacks_.retractSpeed() : 20.0;
                         auto machine = state_->coordTransform.toMachineXYZ(
                             state_->position[0], state_->position[1],
                             state_->position[2]);
                         callbacks_.move(
                             machine[0], machine[1], machine[2],
-                            state_->position[3], 20.0);
+                            state_->position[3], speed);
                     }
                 }
             }
             return true;
         } else if (g.code == "G11") {
-            // Firmware unretract
+            // Firmware unretract — same save/G91/G1/restore script at
+            // unretract_speed.
             if (callbacks_.unretract) {
                 double eMove = callbacks_.unretract();
                 if (!std::isnan(eMove)) {
                     state_->position[3] += eMove;
                     if (callbacks_.move) {
+                        double speed = callbacks_.unretractSpeed
+                            ? callbacks_.unretractSpeed() : 10.0;
                         auto machine = state_->coordTransform.toMachineXYZ(
                             state_->position[0], state_->position[1],
                             state_->position[2]);
                         callbacks_.move(
                             machine[0], machine[1], machine[2],
-                            state_->position[3], 10.0);
+                            state_->position[3], speed);
                     }
                 }
             }

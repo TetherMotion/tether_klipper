@@ -20,6 +20,9 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
+
+#include "tether/klipper/klippy/ServiceBackend.hpp"
 
 namespace tether::klipper::test {
 
@@ -108,6 +111,28 @@ public:
 
 private:
     std::string path_;
+};
+
+/// @brief Recording ServiceBackend for tests — never touches docker/systemd.
+/// Returns `next` from every apply() and records each call.
+class RecordingServiceBackend : public klippy::ServiceBackend {
+public:
+    klippy::ServiceActionResult next;
+
+    struct Call {
+        klippy::ServiceSpec spec;
+        std::string serviceName;
+        std::string action;
+    };
+    std::vector<Call> calls;
+
+    klippy::ServiceActionResult apply(
+        const klippy::ServiceSpec& spec,
+        const std::string& serviceName,
+        const std::string& action) override {
+        calls.push_back({spec, serviceName, action});
+        return next;
+    }
 };
 
 } // namespace tether::klipper::test

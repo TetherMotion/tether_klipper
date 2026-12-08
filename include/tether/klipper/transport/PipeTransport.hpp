@@ -39,6 +39,12 @@ struct PipeTransportConfig {
     int writeFd = -1;
     /**If true, the transport owns the fds and closes them on close(). */
     bool ownsFds = true;
+    /**
+     * @brief Open devicePath as a plain file (O_RDWR|O_NOCTTY|O_NONBLOCK)
+     *        instead of configuring serial termios. Used for klipper_host
+     *        pipe paths (/dev/rpmsg_*, /tmp/klipper_host_*).
+     */
+    bool noTermios = false;
 };
 
 /**
@@ -57,6 +63,7 @@ public:
     size_t write(std::span<const uint8_t> data) override;
     size_t available() const override;
     size_t read(uint8_t* out, size_t maxLen, bool canBlock = false) override;
+    int nativeReadFd() const override;
 
 private:
     PipeTransportConfig config_;

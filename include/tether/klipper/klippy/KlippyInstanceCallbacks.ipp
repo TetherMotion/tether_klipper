@@ -229,9 +229,18 @@
             server_.emitGcodeResponse(msg);
         };
 
-        // Firmware retraction
+        // Firmware retraction (G10/G11). The state machine gates the
+        // move on the is_retracted transition (NaN = no move) and the
+        // speed callbacks expose retract_speed/unretract_speed in mm/s,
+        // matching upstream's F = speed*60 feed rate.
         cb.retract = [this]() { return firmwareRetraction_->retract(); };
         cb.unretract = [this]() { return firmwareRetraction_->unretract(); };
+        cb.retractSpeed = [this]() {
+            return firmwareRetraction_->params().retractSpeed;
+        };
+        cb.unretractSpeed = [this]() {
+            return firmwareRetraction_->params().unretractSpeed;
+        };
 
         // SD card
         cb.selectSdFile = [this](const std::string& filename) {

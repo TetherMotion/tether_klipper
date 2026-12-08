@@ -13,6 +13,7 @@
 
 #include "tether/klipper/klippy/KlippyServer.hpp"
 #include "tether/klipper/klippy/JsonValue.hpp"
+#include "test_helpers.hpp"
 
 namespace {
 
@@ -36,6 +37,11 @@ protected:
         UdsServerConfig cfg;
         cfg.socketPath = sockPath_;
         server_ = std::make_unique<KlippyServer>(cfg);
+        // Service actions must never touch host systemd/docker in tests.
+        svcBackend_ = std::make_shared<
+            tether::klipper::test::RecordingServiceBackend>();
+        svcBackend_->next = {true, "", "active", "running"};
+        server_->setServiceBackend(svcBackend_);
     }
     void TearDown() override {
         server_.reset();
@@ -53,6 +59,7 @@ protected:
 
     std::string sockPath_ = uniqueSock();
     std::unique_ptr<KlippyServer> server_;
+    std::shared_ptr<tether::klipper::test::RecordingServiceBackend> svcBackend_;
 };
 
 // Call every registered endpoint with empty params — covers the

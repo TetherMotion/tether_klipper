@@ -1371,23 +1371,58 @@
             return true;
         }
 
-        // SET_RETRACTION — set firmware retraction parameters
+        // SET_RETRACTION — set firmware retraction parameters.
+        // Upstream (firmware_retraction.py cmd_SET_RETRACTION): each
+        // parameter is optional and defaults to its current value;
+        // lengths have minval=0 and speeds minval=1; afterwards
+        // is_retracted is cleared. No response is emitted.
         if (cmd == "SET_RETRACTION") {
-            double retractLength = g.getNamedDouble("RETRACT_LENGTH", -1);
-            double retractSpeed = g.getNamedDouble("RETRACT_SPEED", -1);
-            double unretractLength = g.getNamedDouble("UNRETRACT_EXTRA_LENGTH", -1);
-            double unretractSpeed = g.getNamedDouble("UNRETRACT_SPEED", -1);
-            double zHop = g.getNamedDouble("Z_HOP", -1);
             if (firmwareRetraction_) {
                 FirmwareRetractionParams params = firmwareRetraction_->params();
-                if (retractLength >= 0) params.retractLength = retractLength;
-                if (retractSpeed >= 0) params.retractSpeed = retractSpeed;
-                if (unretractLength >= 0) params.unretractLength = unretractLength;
-                if (unretractSpeed >= 0) params.unretractSpeed = unretractSpeed;
-                if (zHop >= 0) params.zHop = zHop;
+                auto getFloat = [&](const char* name, double cur,
+                                    double minval) -> double {
+                    if (!g.hasNamed(name)) return cur;
+                    double v = g.getNamedDouble(name);
+                    if (v < minval) {
+                        respond(std::string("// error: ") + name +
+                                " below minimum " +
+                                std::to_string(minval) + "\n");
+                        return cur;
+                    }
+                    return v;
+                };
+                params.retractLength = getFloat("RETRACT_LENGTH",
+                    params.retractLength, 0.0);
+                params.retractSpeed = getFloat("RETRACT_SPEED",
+                    params.retractSpeed, 1.0);
+                params.unretractLength = getFloat("UNRETRACT_EXTRA_LENGTH",
+                    params.unretractLength, 0.0);
+                params.unretractSpeed = getFloat("UNRETRACT_SPEED",
+                    params.unretractSpeed, 1.0);
+                // Tether extension: upstream has no Z_HOP parameter.
+                if (g.hasNamed("Z_HOP")) {
+                    params.zHop = g.getNamedDouble("Z_HOP");
+                }
                 firmwareRetraction_->setParams(params);
-                respond("// set_retraction: retract_length=" + std::to_string(params.retractLength) +
-                        " retract_speed=" + std::to_string(params.retractSpeed) + "\n");
+                firmwareRetraction_->clearRetracted();
+            }
+            return true;
+        }
+
+        // GET_RETRACTION — report firmware retraction parameters.
+        // Upstream responds with %.5f formatting:
+        //   "RETRACT_LENGTH=%.5f RETRACT_SPEED=%.5f
+        //    UNRETRACT_EXTRA_LENGTH=%.5f UNRETRACT_SPEED=%.5f"
+        if (cmd == "GET_RETRACTION") {
+            if (firmwareRetraction_) {
+                const auto& p = firmwareRetraction_->params();
+                std::ostringstream ss;
+                ss << std::fixed << std::setprecision(5)
+                   << "RETRACT_LENGTH=" << p.retractLength
+                   << " RETRACT_SPEED=" << p.retractSpeed
+                   << " UNRETRACT_EXTRA_LENGTH=" << p.unretractLength
+                   << " UNRETRACT_SPEED=" << p.unretractSpeed << "\n";
+                respond(ss.str());
             }
             return true;
         }

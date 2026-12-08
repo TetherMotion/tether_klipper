@@ -404,27 +404,22 @@ JsonValue KlippyServer::handleMachineServiceAction(const JsonValue& params,
         return JsonValue(result);
     }
 
-    // Drive the real systemd unit when available.  Moonraker service names
-    // map to systemd units; append ".service" when no suffix is present.
-    std::string unit = service;
-    if (unit.find('.') == std::string::npos) unit += ".service";
-    std::string output;
-    int rc = runCommand("systemctl " + act + " \"" + unit + "\"", &output);
-    if (rc != 0) {
-        result["error"] = JsonValue("systemctl " + act + " " + unit +
-                                    " failed (rc=" + std::to_string(rc) + ")" +
-                                    (output.empty() ? "" : ": " + output));
+    // Services are backed by Docker containers via the configured
+    // ServiceBackend (DockerServiceBackend by default) — never by host
+    // systemd units.
+    if (!serviceBackend_) {
+        result["error"] = JsonValue("No service backend configured");
+        return JsonValue(result);
+    }
+    auto actionResult = serviceBackend_->apply(it->second.spec, service, act);
+    if (!actionResult.ok) {
+        result["error"] = JsonValue(actionResult.error);
         return JsonValue(result);
     }
 
-    // Reflect the new state in the service table.
-    if (act == "stop") {
-        it->second.activeState = "inactive";
-        it->second.subState = "dead";
-    } else {
-        it->second.activeState = "active";
-        it->second.subState = "running";
-    }
+    // Reflect the reported state in the service table.
+    it->second.activeState = actionResult.activeState;
+    it->second.subState = actionResult.subState;
     result["result"] = JsonValue(true);
     return JsonValue(result);
 }

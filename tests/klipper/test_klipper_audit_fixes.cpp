@@ -6,6 +6,7 @@
 #include "tether/klipper/klippy/KlippyServer.hpp"
 #include "tether/klipper/klippy/KlippyUdsServer.hpp"
 #include "tether/klipper/protocol/Vlq.hpp"
+#include "test_helpers.hpp"
 
 #include <gtest/gtest.h>
 #include <filesystem>
@@ -247,9 +248,14 @@ TEST_F(AuditCallbackTest, PowerChangedCallbackInvokedFromEndpoint) {
 class AuditStubTest : public ::testing::Test {
 protected:
     KlippyServer server_;
+    std::shared_ptr<tether::klipper::test::RecordingServiceBackend> svcBackend_ =
+        std::make_shared<tether::klipper::test::RecordingServiceBackend>();
 
     void SetUp() override {
         server_.setState(PrinterState::Ready);
+        // Service actions must never touch host systemd/docker in tests.
+        svcBackend_->next = {false, "no such container", "inactive", "dead"};
+        server_.setServiceBackend(svcBackend_);
     }
 };
 

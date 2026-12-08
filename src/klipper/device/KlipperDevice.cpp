@@ -122,6 +122,9 @@ void KlipperDevice::processBlock(const protocol::MessageBlock& block) {
         auto getClockOpt = dict_.lookupCommand("get_clock");
         if (getClockOpt && msg.msgid == *getClockOpt) {
             // Respond with current clock.
+            if (getenv("HOMING_DEBUG"))
+                std::fprintf(stderr, "[dev] get_clock -> %u\n",
+                             mcuClock_.ticks32());
             sendResponse("clock clock=%u", {protocol::ParamValue{static_cast<int32_t>(mcuClock_.ticks32())}});
             continue;
         }

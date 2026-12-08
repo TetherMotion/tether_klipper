@@ -13,6 +13,7 @@
 #include "tether/klipper/klippy/JsonValue.hpp"
 #include "tether/klipper/klippy/PrinterState.hpp"
 #include "tether/klipper/klippy/PrinterObject.hpp"
+#include "tether/klipper/klippy/ServiceBackend.hpp"
 #include "tether/klipper/klippy/UdsTypes.hpp"
 
 #include "tether/klipper/config/ConfigParser.hpp"
@@ -202,6 +203,15 @@ public:
     void registerService(const std::string& name,
                           const std::string& activeState = "active",
                           const std::string& subState = "running");
+    /**@brief Map a registered service onto a Docker container spec used by
+     *        the service backend for start/stop/restart actions. */
+    void configureServiceContainer(const std::string& name,
+                                   const std::string& container,
+                                   const std::string& image,
+                                   std::vector<std::string> runArgs = {});
+    /**@brief Install a custom service backend (tests); default is
+     *        DockerServiceBackend. */
+    void setServiceBackend(std::shared_ptr<ServiceBackend> backend);
     void registerFileRoot(const std::string& name, const std::string& path,
                            bool writable = true);
     void initServerConfig();
@@ -598,8 +608,10 @@ private:
         std::string name;
         std::string activeState = "active";
         std::string subState = "running";
+        ServiceSpec spec;
     };
     std::map<std::string, Service> services_;
+    std::shared_ptr<ServiceBackend> serviceBackend_;
 
     // File roots
     struct FileRoot {

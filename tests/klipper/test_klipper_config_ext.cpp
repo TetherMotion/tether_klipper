@@ -154,8 +154,8 @@ TEST(KlipperStandardCommandsExt, RegistersDigitalOut) {
     auto dict = cfg.build();
 
     EXPECT_TRUE(dict.lookupCommand("update_digital_out oid=%c value=%c").has_value());
-    EXPECT_TRUE(dict.lookupCommand("queue_digital_out oid=%c clock=%u value=%c").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_digital_out oid=%c pin=%u value=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("queue_digital_out oid=%c clock=%u on_ticks=%u").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_digital_out oid=%c pin=%u value=%c default_value=%c max_duration=%u").has_value());
 }
 
 TEST(KlipperStandardCommandsExt, RegistersPWMOut) {
@@ -165,7 +165,8 @@ TEST(KlipperStandardCommandsExt, RegistersPWMOut) {
 
     EXPECT_TRUE(dict.lookupCommand("update_pwm_out oid=%c value=%hu").has_value());
     EXPECT_TRUE(dict.lookupCommand("queue_pwm_out oid=%c clock=%u value=%hu").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_pwm_out oid=%c pin=%u cycle_ticks=%u value=%hu").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_pwm_out oid=%c pin=%u cycle_ticks=%u value=%hu default_value=%hu max_duration=%u").has_value());
+    EXPECT_TRUE(dict.lookupCommand("set_digital_out_pwm_cycle oid=%c cycle_ticks=%u").has_value());
 }
 
 TEST(KlipperStandardCommandsExt, RegistersStepper) {
@@ -173,9 +174,10 @@ TEST(KlipperStandardCommandsExt, RegistersStepper) {
     withStandardCommands(cfg, 180000000);
     auto dict = cfg.build();
 
+    EXPECT_TRUE(dict.lookupCommand("stepper_get_position oid=%c").has_value());
     EXPECT_TRUE(dict.lookupCommand("queue_step oid=%c interval=%u count=%hu add=%hi").has_value());
     EXPECT_TRUE(dict.lookupCommand("set_next_step_dir oid=%c dir=%c").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_stepper oid=%c step_pin=%u dir_pin=%u invert_step=%c step_pulse_ticks=%u").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_stepper oid=%c step_pin=%c dir_pin=%c invert_step=%c step_pulse_ticks=%u").has_value());
     EXPECT_TRUE(dict.lookupCommand("reset_step_clock oid=%c clock=%u").has_value());
 }
 
@@ -184,9 +186,9 @@ TEST(KlipperStandardCommandsExt, RegistersEndstop) {
     withStandardCommands(cfg, 180000000);
     auto dict = cfg.build();
 
-    EXPECT_TRUE(dict.lookupCommand("endstop_query oid=%c").has_value());
-    EXPECT_TRUE(dict.lookupCommand("endstop_home oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u pin_value=%c").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_endstop oid=%c pin=%u flags=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("endstop_query_state oid=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("endstop_home oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u pin_value=%c trsync_oid=%c trigger_reason=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_endstop oid=%c pin=%c pull_up=%c").has_value());
     EXPECT_TRUE(dict.lookupResponse("endstop_state oid=%c homing=%c next_clock=%u pin_value=%c").has_value());
 }
 
@@ -195,7 +197,7 @@ TEST(KlipperStandardCommandsExt, RegistersTrsync) {
     withStandardCommands(cfg, 180000000);
     auto dict = cfg.build();
 
-    EXPECT_TRUE(dict.lookupCommand("trsync_start oid=%c report_clock=%u report_ticks=%u expire_clock=%u").has_value());
+    EXPECT_TRUE(dict.lookupCommand("trsync_start oid=%c report_clock=%u report_ticks=%u expire_reason=%c").has_value());
     EXPECT_TRUE(dict.lookupCommand("trsync_set_timeout oid=%c clock=%u").has_value());
     EXPECT_TRUE(dict.lookupCommand("config_trsync oid=%c").has_value());
     EXPECT_TRUE(dict.lookupResponse("trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u").has_value());

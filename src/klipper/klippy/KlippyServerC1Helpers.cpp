@@ -38,7 +38,24 @@ void KlippyServer::registerWebcam(const std::string& name, const std::string& ur
 void KlippyServer::registerService(const std::string& name,
                                         const std::string& activeState,
                                         const std::string& subState) {
-    services_[name] = {name, activeState, subState};
+    services_[name] = {name, activeState, subState, {}};
+}
+
+void KlippyServer::configureServiceContainer(const std::string& name,
+                                             const std::string& container,
+                                             const std::string& image,
+                                             std::vector<std::string> runArgs) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    auto it = services_.find(name);
+    if (it == services_.end()) return;
+    it->second.spec.container = container;
+    it->second.spec.image = image;
+    it->second.spec.runArgs = std::move(runArgs);
+}
+
+void KlippyServer::setServiceBackend(std::shared_ptr<ServiceBackend> backend) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    serviceBackend_ = std::move(backend);
 }
 
 void KlippyServer::registerFileRoot(const std::string& name, const std::string& path,

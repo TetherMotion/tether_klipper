@@ -1,0 +1,769 @@
+/**
+ * @file ToolHead.cpp
+ * @brief KLIPPY-031/032 — klippy/toolhead.py ToolHead core port.
+ */
+
+#include "tether/klipper/host/ToolHead.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+
+#include "tether/klipper/host/ConfigWrapper.hpp"
+#include "tether/klipper/host/Errors.hpp"
+#include "tether/klipper/host/GcodeCommand.hpp"
+#include "tether/klipper/host/GcodeDispatch.hpp"
+#include "tether/klipper/host/Kinematics.hpp"
+#include "tether/klipper/host/Mcu.hpp"
+#include "tether/klipper/host/Printer.hpp"
+#include "tether/klipper/motion/MotionQueuing.hpp"
+
+namespace tether::klipper::host {
+
+namespace {
+
+/// Coroutine sleep until an absolute reactor monotonic time
+/// (upstream reactor.pause(waketime) yield point).
+host::Task<void> sleepUntil(host::Reactor& reactor, double wakeTime)
+{
+    host::Completion<void> done(reactor);
+    // Capture done by value: the timer may fire after this coroutine's
+    // frame (and its `done` local) is gone.
+    reactor.registerTimer(
+        [done](double) -> double {
+            done.complete();
+            return host::Reactor::NEVER;
+        },
+        wakeTime);
+    co_await done;
+}
+
+} // namespace
+
+ToolHead::ToolHead(ConfigWrapper& config)
+    : PrinterObject(config.getPrinter())
+    , printer_(config.getPrinter())
+{
+    mcu_ = dynamic_cast<Mcu*>(
+        printer_->lookupObject("mcu", nullptr).get());
+    if (!mcu_)
+        throw ConfigError("toolhead requires an 'mcu' object");
+
+    // Velocity and acceleration control
+    maxVelocity_ = config.getFloat("max_velocity",
+                                   std::nullopt, std::nullopt,
+                                   0., std::nullopt, true);
+    maxAccel_ = config.getFloat("max_accel", std::nullopt, std::nullopt,
+                                0., std::nullopt, true);
+    minCruiseRatio_ = config.getFloatOr(
+                          "minimum_cruise_ratio", 0.5, std::nullopt,
+                          1., 0., std::nullopt, true)
+                          .value();
+    squareCornerVelocity_ = config.getFloatOr(
+                                "square_corner_velocity", 5., 0.,
+                                std::nullopt, std::nullopt, std::nullopt,
+                                true)
+                                .value();
+    calcJunctionDeviation();
+
+    // Print time tracking
+    printTime_ = 0.;
+    specialQueuingState_ = "NeedPrime";
+    canPause_ = !mcu_->isFileoutput();
+
+    // Setup for generating moves
+    auto mq = printer_->loadObject(config, "motion_queuing");
+    motionQueuing_ =
+        dynamic_cast<motion::MotionQueuing*>(mq.get());
+    if (!motionQueuing_)
+        throw ConfigError("motion_queuing object has unexpected type");
+    flushCallbackId_ = motionQueuing_->registerFlushCallback(
+        [this](double flushTime, double stepGenTime) {
+            handleStepFlush(flushTime, stepGenTime);
+        },
+        true);
+    lookahead_ = std::make_unique<motion::LookAheadQueue>();
+    lookahead_->setFlushTime(kBufferTimeHigh);
+    trapq_ = motionQueuing_->allocateTrapq();
+
+    // Upstream installs a DummyExtruder as extra_axes[0] until a real
+    // extruder object calls set_extruder (KLIPPY-033).
+    dummyExtruder_ = std::make_unique<DummyExtruder>(printer_);
+    extraAxes_.push_back(dummyExtruder_.get());
+    buildExtraAxesStatus();
+
+    // Kinematics class (upstream importlib kinematics.<name>)
+    const std::string kinName = config.get("kinematics");
+    try {
+        kin_ = KinematicsRegistry::instance().load(kinName, *this, config);
+    } catch (const ConfigError&) {
+        // Covers PinError too (PinError derives from ConfigError);
+        // upstream rethrows config.error and pins.error unchanged.
+        throw;
+    } catch (...) {
+        throw ConfigError("Error loading kinematics '" + kinName + "'");
+    }
+    // Upstream registers klippy:shutdown -> _handle_shutdown.
+    printer_->registerEventHandler("klippy:shutdown",
+                                   [this](const EventArgs&) {
+                                       canPause_ = false;
+                                       lookahead_->reset();
+                                       return StatusValue{};
+                                   });
+}
+
+ToolHead::~ToolHead() = default;
+
+void ToolHead::calcJunctionDeviation()
+{
+    const double scv2 = squareCornerVelocity_ * squareCornerVelocity_;
+    junctionDeviation_ =
+        scv2 * (std::sqrt(2.) - 1.) / maxAccel_;
+    mcrPseudoAccel_ = maxAccel_ * (1. - minCruiseRatio_);
+}
+
+std::tuple<double, double, double, double> ToolHead::setMaxVelocities(
+    std::optional<double> maxVelocity, std::optional<double> maxAccel,
+    std::optional<double> squareCornerVelocity,
+    std::optional<double> minCruiseRatio)
+{
+    if (maxVelocity)
+        maxVelocity_ = *maxVelocity;
+    if (maxAccel)
+        maxAccel_ = *maxAccel;
+    if (squareCornerVelocity)
+        squareCornerVelocity_ = *squareCornerVelocity;
+    if (minCruiseRatio)
+        minCruiseRatio_ = *minCruiseRatio;
+    calcJunctionDeviation();
+    return {maxVelocity_, maxAccel_, squareCornerVelocity_,
+            minCruiseRatio_};
+}
+
+motion::MoveContext ToolHead::moveContext() const
+{
+    motion::MoveContext ctx;
+    ctx.maxVelocity = maxVelocity_;
+    ctx.maxAccel = maxAccel_;
+    ctx.junctionDeviation = junctionDeviation_;
+    ctx.mcrPseudoAccel = mcrPseudoAccel_;
+    ctx.extraJunctions.reserve(extraAxes_.size());
+    for (size_t i = 0; i < extraAxes_.size(); ++i) {
+        auto* ea = extraAxes_[i];
+        ctx.extraJunctions.push_back(
+            [ea](const motion::Move& prev, const motion::Move& mv,
+                 size_t axis) { return ea->calcJunction(prev, mv, axis); });
+    }
+    return ctx;
+}
+
+void ToolHead::processLookahead(bool lazy)
+{
+    auto moves = lookahead_->flush(lazy);
+    if (moves.empty())
+        return;
+    // Resync print_time if necessary
+    if (!specialQueuingState_.empty()) {
+        // Transition from "NeedPrime"/"Priming" state to main state
+        specialQueuingState_.clear();
+        needCheckPause_ = -1.;
+        calcPrintTime();
+    }
+    // Queue moves into trapezoid motion queue (trapq)
+    double nextMoveTime = printTime_;
+    {
+        // Upstream wraps this section in reactor.assert_no_pause().
+        auto noPause = printer_->reactor().assertNoPause();
+        for (auto& move : moves) {
+        if (move->isKinematicMove) {
+            trapq_->append(nextMoveTime, move->accelT, move->cruiseT,
+                           move->decelT, move->startPos[0],
+                           move->startPos[1], move->startPos[2],
+                           move->axesR[0], move->axesR[1],
+                           move->axesR[2], move->startV, move->cruiseV,
+                           move->accel);
+        }
+        for (size_t e = 0; e < extraAxes_.size(); ++e) {
+            if (e + 3 < move->axesD.size() && move->axesD[e + 3] != 0.)
+                extraAxes_[e]->processMove(nextMoveTime, *move, e + 3);
+        }
+        nextMoveTime = nextMoveTime + move->accelT + move->cruiseT +
+                       move->decelT;
+        for (auto& cb : move->timingCallbacks)
+            cb(nextMoveTime);
+        }
+    }
+    // Generate steps for moves
+    advanceMoveTime(nextMoveTime);
+    motionQueuing_->noteMcuMovequeueActivity(nextMoveTime);
+}
+
+void ToolHead::flushLookahead(bool isRunout)
+{
+    // Transit from "NeedPrime"/"Priming"/main state to "NeedPrime"
+    const double prevPrintTime = printTime_;
+    processLookahead();
+    specialQueuingState_ = "NeedPrime";
+    needCheckPause_ = -1.;
+    lookahead_->setFlushTime(kBufferTimeHigh);
+    checkStallTime_ = 0.;
+    if (isRunout && prevPrintTime != printTime_)
+        checkStallTime_ = printTime_;
+}
+
+void ToolHead::handleStepFlush(double /*flushTime*/,
+                               double stepGenTime)
+{
+    if (!specialQueuingState_.empty())
+        return;
+    // In "main" state - flush lookahead if buffer runs low
+    const double kinFlushDelay = motionQueuing_->getKinFlushDelay();
+    if (stepGenTime >= printTime_ - kinFlushDelay - 0.001)
+        flushLookahead(true);
+}
+
+void ToolHead::flushStepGeneration()
+{
+    flushLookahead();
+    pendingFlush_ = motionQueuing_->flushAllSteps();
+}
+
+void ToolHead::calcPrintTime()
+{
+    const double curtime = printer_->reactor().monotonic();
+    const double estPrintTime = mcu_->estimatedPrintTime(curtime);
+    const double kinTime =
+        motionQueuing_->calcStepGenRestart(estPrintTime);
+    const double minPrintTime =
+        std::max(estPrintTime + kBufferTimeStart, kinTime);
+    if (minPrintTime > printTime_) {
+        printTime_ = minPrintTime;
+        EventArgs evargs;
+        evargs.push_back(statusDouble(curtime));
+        evargs.push_back(statusDouble(estPrintTime));
+        evargs.push_back(statusDouble(printTime_));
+        printer_->sendEvent("toolhead:sync_print_time", evargs);
+    }
+}
+
+double ToolHead::getLastMoveTime()
+{
+    if (!specialQueuingState_.empty()) {
+        flushLookahead();
+        calcPrintTime();
+    } else {
+        processLookahead();
+    }
+    return printTime_;
+}
+
+void ToolHead::move(const Coord& newPos, double speed)
+{
+    auto move = std::make_unique<motion::Move>(moveContext(), commandedPos_,
+                                               newPos, speed);
+    if (move->moveD == 0.)
+        return;
+    if (move->isKinematicMove)
+        kin_->checkMove(*move);
+    for (size_t e = 0; e < extraAxes_.size(); ++e) {
+        if (e + 3 < move->axesD.size() && move->axesD[e + 3] != 0.)
+            extraAxes_[e]->checkMove(*move, e + 3);
+    }
+    commandedPos_ = move->endPos;
+    if (lookahead_->addMove(std::move(move)))
+        processLookahead(true);
+    if (printTime_ > needCheckPause_)
+        checkPause();
+}
+
+void ToolHead::manualMove(
+    const std::vector<std::optional<double>>& coord, double speed)
+{
+    Coord curpos = commandedPos_;
+    for (size_t i = 0; i < coord.size() && i < curpos.size(); ++i)
+        if (coord[i])
+            curpos[i] = *coord[i];
+    move(curpos, speed);
+    printer_->sendEvent("toolhead:manual_move");
+}
+
+void ToolHead::dwell(double delay)
+{
+    flushLookahead();
+    const double nextPrintTime =
+        getLastMoveTime() + std::max(0., delay);
+    advanceMoveTime(nextPrintTime);
+    checkPause();
+}
+
+host::Task<void> ToolHead::waitMovesTask()
+{
+    flushLookahead();
+    double eventtime = printer_->reactor().monotonic();
+    // Upstream: while (not special_queuing_state
+    //            or print_time >= estimated_print_time(eventtime)).
+    // _flush_lookahead() above always leaves special_queuing_state
+    // truthy ("NeedPrime"), so the loop reduces to waiting for the MCU
+    // move queue to catch up with print_time.
+    while (specialQueuingState_.empty() ||
+           printTime_ >= mcu_->estimatedPrintTime(eventtime)) {
+        if (!canPause_)
+            break;
+        co_await sleepUntil(printer_->reactor(), eventtime + 0.100);
+        eventtime = printer_->reactor().monotonic();
+    }
+    co_return;
+}
+
+void ToolHead::setPosition(const Coord& newPos,
+                           const std::string& homingAxes)
+{
+    flushStepGeneration();
+    if (newPos.size() >= 3)
+        trapq_->setPosition(printTime_, newPos[0], newPos[1], newPos[2]);
+    if (commandedPos_.size() >= 3 && newPos.size() >= 3)
+        for (int i = 0; i < 3; ++i)
+            commandedPos_[i] = newPos[i];
+    kin_->setPosition(newPos, homingAxes);
+    printer_->sendEvent("toolhead:set_position");
+}
+
+void ToolHead::limitNextJunctionSpeed(double speed)
+{
+    auto* lastMove = lookahead_->getLast();
+    if (lastMove)
+        lastMove->limitNextJunctionSpeed(speed);
+}
+
+void ToolHead::registerLookaheadCallback(
+    std::function<void(double)> callback)
+{
+    auto* lastMove = lookahead_->getLast();
+    if (!lastMove) {
+        callback(getLastMoveTime());
+        return;
+    }
+    lastMove->timingCallbacks.push_back(std::move(callback));
+}
+
+// -- Pause / priming (upstream _check_pause family) -----------------------------
+
+void ToolHead::checkPause()
+{
+    Reactor& reactor = printer_->reactor();
+    if (!specialQueuingState_.empty())
+        checkPrimingState(reactor.monotonic());
+    if (checkPauseActive_)
+        return;
+    checkPauseActive_ = true;
+    checkPauseTask_ = checkPauseTask();
+}
+
+host::Task<void> ToolHead::checkPauseTask()
+{
+    // Clears checkPauseActive_ on every exit path, including exceptions.
+    struct ActiveGuard {
+        ToolHead* th;
+        ~ActiveGuard() { th->checkPauseActive_ = false; }
+    } guard{this};
+
+    Reactor& reactor = printer_->reactor();
+    double eventtime = reactor.monotonic();
+    bool didPause = false;
+    while (true) {
+        const double estPrintTime = mcu_->estimatedPrintTime(eventtime);
+        double pauseTime =
+            printTime_ - estPrintTime - kBufferTimeHigh;
+        if (pauseTime <= 0.)
+            break;
+        if (!canPause_) {
+            needCheckPause_ = Reactor::NEVER;
+            co_return;
+        }
+        pauseTime = std::max(0.005, std::min(1., pauseTime));
+        co_await sleepUntil(reactor, eventtime + pauseTime);
+        eventtime = reactor.monotonic();
+        didPause = true;
+    }
+    if (specialQueuingState_.empty()) {
+        // In main state - defer pause checking
+        needCheckPause_ = printTime_;
+        if (!didPause) {
+            // May be falling behind - yield to avoid starving other tasks
+            co_await yieldOnce();
+        }
+    }
+    co_return;
+}
+
+host::Task<void> ToolHead::yieldOnce()
+{
+    Completion<void> done(printer_->reactor());
+    // Capture done by value: the callback may fire after this
+    // coroutine's frame (and its `done` local) is gone.
+    printer_->reactor().registerCallback(
+        [done](double) { done.complete(); });
+    co_await done;
+}
+
+void ToolHead::checkPrimingState(double eventtime)
+{
+    if (lookahead_->isEmpty()) {
+        // In "NeedPrime" state and can remain there
+        return;
+    }
+    const double estPrintTime = mcu_->estimatedPrintTime(eventtime);
+    if (checkStallTime_ != 0.) {
+        // Was in "NeedPrime" state and got there from idle input
+        if (estPrintTime < checkStallTime_)
+            ++printStall_;
+        checkStallTime_ = 0.;
+    }
+    // Transition from "NeedPrime"/"Priming" state to "Priming" state
+    specialQueuingState_ = "Priming";
+    needCheckPause_ = -1.;
+    if (!primingTimer_) {
+        primingTimer_ = printer_->reactor().registerTimer(
+            [this](double t) { return primingHandler(t); });
+    }
+    const double willPauseTime =
+        printTime_ - estPrintTime - kBufferTimeHigh;
+    const double wtime =
+        eventtime + std::max(0., willPauseTime) + kPrimingCmdTime;
+    printer_->reactor().updateTimer(primingTimer_, wtime);
+}
+
+double ToolHead::primingHandler(double /*eventtime*/)
+{
+    // Upstream unregisters the timer and clears priming_timer.
+    if (primingTimer_) {
+        auto handle = primingTimer_;
+        printer_->reactor().unregisterTimer(handle);
+        primingTimer_.reset();
+    }
+    if (specialQueuingState_ == "Priming") {
+        try {
+            flushLookahead(true);
+        } catch (...) {
+            printer_->log("Exception in priming_handler");
+            printer_->invokeShutdown("Exception in priming_handler");
+        }
+    }
+    return Reactor::NEVER;
+}
+
+// -- Extra axes -------------------------------------------------------------------
+
+void ToolHead::buildExtraAxesStatus()
+{
+    extraAxesStatus_ = StatusMap{};
+    for (size_t i = 0; i < extraAxes_.size(); ++i) {
+        const std::string ename = extraAxes_[i]->getName();
+        if (!ename.empty())
+            extraAxesStatus_.items[ename] = statusInt(i + 3);
+    }
+}
+
+void ToolHead::setExtruder(ExtraAxisHandler* extruder, double extrudePos)
+{
+    // XXX - upstream notes this should use add_extra_axis
+    if (!extraAxes_.empty())
+        extraAxes_[0] = extruder;
+    else
+        extraAxes_.push_back(extruder);
+    if (commandedPos_.size() > 3)
+        commandedPos_[3] = extrudePos;
+    buildExtraAxesStatus();
+}
+
+void ToolHead::addExtraAxis(ExtraAxisHandler* ea, double axisPos)
+{
+    flushLookahead();
+    extraAxes_.push_back(ea);
+    commandedPos_.push_back(axisPos);
+    buildExtraAxesStatus();
+    EventArgs evargs;
+    printer_->sendEvent("toolhead:update_extra_axes", evargs);
+}
+
+void ToolHead::removeExtraAxis(ExtraAxisHandler* ea)
+{
+    flushLookahead();
+    auto it = std::find(extraAxes_.begin(), extraAxes_.end(), ea);
+    if (it == extraAxes_.end())
+        return;
+    const size_t eaIndex =
+        static_cast<size_t>(std::distance(extraAxes_.begin(), it)) + 3;
+    commandedPos_.erase(commandedPos_.begin() + eaIndex);
+    extraAxes_.erase(it);
+    buildExtraAxesStatus();
+    EventArgs evargs;
+    printer_->sendEvent("toolhead:update_extra_axes", evargs);
+}
+
+std::vector<ExtraAxisHandler*> ToolHead::getExtraAxes() const
+{
+    std::vector<ExtraAxisHandler*> res = {nullptr, nullptr, nullptr};
+    res.insert(res.end(), extraAxes_.begin(), extraAxes_.end());
+    return res;
+}
+
+// -- Misc -------------------------------------------------------------------------
+
+std::pair<bool, std::string> ToolHead::stats(double eventtime)
+{
+    const double estPrintTime = mcu_->estimatedPrintTime(eventtime);
+    const double bufferTime = printTime_ - estPrintTime;
+    const bool isActive =
+        bufferTime > -60. || specialQueuingState_.empty();
+    return {isActive,
+            std::format("print_time={:.3f} buffer_time={:.3f} "
+                        "print_stall={}",
+                        printTime_, std::max(bufferTime, 0.),
+                        printStall_)};
+}
+
+std::tuple<double, double, bool> ToolHead::checkBusy(double eventtime)
+{
+    const double estPrintTime = mcu_->estimatedPrintTime(eventtime);
+    return {printTime_, estPrintTime, lookahead_->isEmpty()};
+}
+
+// -- Homing "drip move" handling ----------------------------------------------------
+
+std::pair<double, double> ToolHead::dripLoadTrapq(
+    std::unique_ptr<motion::Move> submitMove)
+{
+    // Queue move into trapezoid motion queue (trapq)
+    if (submitMove->moveD) {
+        commandedPos_ = submitMove->endPos;
+        lookahead_->addMove(std::move(submitMove));
+    }
+    auto moves = lookahead_->flush();
+    calcPrintTime();
+    double startTime = printTime_, endTime = printTime_;
+    for (auto& move : moves) {
+        trapq_->append(endTime, move->accelT, move->cruiseT,
+                       move->decelT, move->startPos[0], move->startPos[1],
+                       move->startPos[2], move->axesR[0], move->axesR[1],
+                       move->axesR[2], move->startV, move->cruiseV,
+                       move->accel);
+        endTime = endTime + move->accelT + move->cruiseT + move->decelT;
+    }
+    lookahead_->reset();
+    return {startTime, endTime};
+}
+
+host::Task<void> ToolHead::dripMove(
+    const Coord& newPos, double speed, motion::DripCompletion& completion)
+{
+    // Create and verify move is valid (upstream newpos[:3] +
+    // commanded_pos[3:])
+    Coord fullPos = newPos;
+    if (fullPos.size() > 3)
+        fullPos.resize(3);
+    while (fullPos.size() < 3)
+        fullPos.push_back(0.);
+    for (size_t i = 3; i < commandedPos_.size(); ++i)
+        fullPos.push_back(commandedPos_[i]);
+    auto move = std::make_unique<motion::Move>(moveContext(),
+                                               commandedPos_, fullPos,
+                                               speed);
+    if (move->moveD)
+        kin_->checkMove(*move);
+    // Make sure stepper movement doesn't start before nominal start time
+    const double kinFlushDelay = motionQueuing_->getKinFlushDelay();
+    dwell(kinFlushDelay);
+    // Transmit move in "drip" mode
+    processLookahead();
+    auto [startTime, endTime] = dripLoadTrapq(std::move(move));
+    co_await motionQueuing_->dripUpdateTime(startTime, endTime, completion);
+    // Move finished; cleanup any remnants on trapq
+    motionQueuing_->wipeTrapq(trapq_);
+    co_return;
+}
+
+StatusMap ToolHead::getStatus(double eventtime)
+{
+    StatusMap res;
+    if (kin_)
+        for (auto& [k, v] : kin_->getStatus(eventtime).items)
+            res.items[k] = std::move(v);
+    // Upstream updates the kinematics status with the toolhead keys.
+    res.items["print_time"] = statusDouble(printTime_);
+    res.items["stalls"] = statusInt(printStall_);
+    res.items["estimated_print_time"] =
+        statusDouble(mcu_->estimatedPrintTime(eventtime));
+    res.items["extruder"] =
+        statusString(extraAxes_.empty() ? "" : extraAxes_[0]->getName());
+    StatusList position;
+    for (double v : commandedPos_)
+        position.items.push_back(statusDouble(v));
+    res.items["position"] = statusArray(std::move(position));
+    res.items["max_velocity"] = statusDouble(maxVelocity_);
+    res.items["max_accel"] = statusDouble(maxAccel_);
+    res.items["minimum_cruise_ratio"] = statusDouble(minCruiseRatio_);
+    res.items["square_corner_velocity"] =
+        statusDouble(squareCornerVelocity_);
+    res.items["extra_axes"] =
+        statusObject(cloneStatusMap(extraAxesStatus_));
+    return res;
+}
+
+namespace {
+
+/// Look up the 'toolhead' object as a ToolHead (upstream helper's
+/// self.toolhead, resolved lazily so handler lifetime is safe).
+ToolHead* lookupToolHead(Printer* printer)
+{
+    auto obj = printer->lookupObject("toolhead");
+    return dynamic_cast<ToolHead*>(obj.get());
+}
+
+/// Upstream ToolHeadCommandHelper.cmd_G4 — dwell.
+void cmdG4(Printer* printer, GcodeCommand& gcmd)
+{
+    ToolHead* th = lookupToolHead(printer);
+    if (!th)
+        return;
+    const double delay =
+        gcmd.getFloat("P", 0., 0., std::nullopt, std::nullopt,
+                      std::nullopt) /
+        1000.;
+    th->dwell(delay);
+}
+
+/// Upstream ToolHeadCommandHelper.cmd_M400 — wait for moves to finish.
+/// NOTE: upstream wait_moves blocks the gcode coroutine; Tether's
+/// synchronous GcodeHandler cannot await, so this starts the wait task
+/// fire-and-forget (the ack is emitted when the handler returns).
+void cmdM400(Printer* printer, GcodeCommand& gcmd)
+{
+    (void)gcmd;
+    ToolHead* th = lookupToolHead(printer);
+    if (th)
+        th->waitMoves();
+}
+
+/// Fetch an optional float gcode parameter (present-check via params()).
+std::optional<double> optFloat(GcodeCommand& gcmd, const char* name,
+                               std::optional<double> minval,
+                               std::optional<double> maxval,
+                               std::optional<double> above,
+                               std::optional<double> below)
+{
+    if (gcmd.params().find(name) == nullptr)
+        return std::nullopt;
+    return gcmd.getFloat(name, 0., minval, maxval, above, below);
+}
+
+/// Upstream ToolHeadCommandHelper.cmd_SET_VELOCITY_LIMIT.
+void cmdSetVelocityLimit(Printer* printer, GcodeCommand& gcmd)
+{
+    const auto maxVelocity =
+        optFloat(gcmd, "VELOCITY", std::nullopt, std::nullopt, 0.,
+                 std::nullopt);
+    const auto maxAccel =
+        optFloat(gcmd, "ACCEL", std::nullopt, std::nullopt, 0.,
+                 std::nullopt);
+    const auto squareCornerVelocity =
+        optFloat(gcmd, "SQUARE_CORNER_VELOCITY", 0., std::nullopt,
+                 std::nullopt, std::nullopt);
+    const auto minCruiseRatio =
+        optFloat(gcmd, "MINIMUM_CRUISE_RATIO", 0., std::nullopt,
+                 std::nullopt, 1.);
+    ToolHead* th = lookupToolHead(printer);
+    if (!th)
+        return;
+    auto [mv, ma, scv, mcr] = th->setMaxVelocities(
+        maxVelocity, maxAccel, squareCornerVelocity, minCruiseRatio);
+    const std::string msg =
+        std::format("max_velocity: {:.6f}\n"
+                    "max_accel: {:.6f}\n"
+                    "minimum_cruise_ratio: {:.6f}\n"
+                    "square_corner_velocity: {:.6f}",
+                    mv, ma, mcr, scv);
+    printer->setRolloverInfo("toolhead", "toolhead: " + msg);
+    if (!maxVelocity && !maxAccel && !squareCornerVelocity &&
+        !minCruiseRatio)
+        gcmd.responder()->respondInfo(msg, false);
+}
+
+/// Upstream ToolHeadCommandHelper.cmd_M204.
+void cmdM204(Printer* printer, GcodeCommand& gcmd)
+{
+    ToolHead* th = lookupToolHead(printer);
+    if (!th)
+        return;
+    std::optional<double> accel =
+        optFloat(gcmd, "S", std::nullopt, std::nullopt, 0., std::nullopt);
+    if (!accel) {
+        // Use minimum of P and T for accel
+        const auto p = optFloat(gcmd, "P", std::nullopt, std::nullopt,
+                                0., std::nullopt);
+        const auto t = optFloat(gcmd, "T", std::nullopt, std::nullopt,
+                                0., std::nullopt);
+        if (!p || !t) {
+            gcmd.responder()->respondInfo("Invalid M204 command \"" +
+                                              gcmd.commandLine() + "\"");
+            return;
+        }
+        accel = std::min(*p, *t);
+    }
+    th->setMaxVelocities(std::nullopt, accel, std::nullopt, std::nullopt);
+}
+
+/// Upstream ToolHeadCommandHelper — registers the toolhead G-code
+/// commands.  Lambdas capture the Printer (which owns the toolhead and
+/// the gcode dispatcher), so no separate helper object is needed.
+void registerToolHeadCommands(Printer* printer)
+{
+    auto gcode = dynamic_cast<GcodeDispatch*>(
+        printer->lookupObject("gcode").get());
+    if (!gcode)
+        return;
+    gcode->registerCommand(
+        "G4", [printer](GcodeCommand& gcmd) { cmdG4(printer, gcmd); });
+    gcode->registerCommand(
+        "M400", [printer](GcodeCommand& gcmd) { cmdM400(printer, gcmd); });
+    gcode->registerCommand(
+        "SET_VELOCITY_LIMIT",
+        [printer](GcodeCommand& gcmd) {
+            cmdSetVelocityLimit(printer, gcmd);
+        },
+        false, "Set printer velocity limits");
+    gcode->registerCommand(
+        "M204", [printer](GcodeCommand& gcmd) { cmdM204(printer, gcmd); });
+}
+
+} // namespace
+
+// -- Phase-1 printer object provider (upstream toolhead.add_printer_objects)
+void addPrinterObjectsToolhead(ConfigWrapper& config)
+{
+    Printer* printer = config.getPrinter();
+    if (!printer)
+        return;
+    ConfigWrapper thConfig = config.getSection("toolhead");
+    printer->addObject("toolhead",
+                       std::make_shared<ToolHead>(thConfig));
+    registerToolHeadCommands(printer);
+    // Upstream default modules (toolhead.add_printer_objects). Modules
+    // whose tickets have not landed yet are skipped via hasModule.
+    static const char* kDefaultModules[] = {
+        "gcode_move", "homing", "idle_timeout", "statistics",
+        "manual_probe", "tuning_tower", "garbage_collection",
+        // KLIPPY-037 print-lifecycle modules.  Upstream loads these via
+        // config sections only; Tether treats them as core defaults so
+        // Moonraker-facing objects (print_stats, pause_resume,
+        // display_status) exist whenever the modules are registered.
+        // virtual_sdcard stays section-driven ([virtual_sdcard] path=...).
+        "aio_executor", "print_stats", "pause_resume", "display_status",
+        "exclude_object"};
+    for (const char* name : kDefaultModules) {
+        if (printer->moduleRegistry().hasModule(name))
+            printer->loadObject(config, name);
+    }
+}
+
+} // namespace tether::klipper::host

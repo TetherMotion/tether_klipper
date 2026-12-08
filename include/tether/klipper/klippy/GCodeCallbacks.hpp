@@ -74,11 +74,17 @@ struct GcodeCallbacks {
 
     // --- Advanced callbacks ---
 
-    /**@brief Firmware retract (G10). Return E movement. */
+    /**@brief Firmware retract (G10). Return E movement (NaN = no move). */
     std::function<double()> retract;
 
-    /**@brief Firmware unretract (G11). Return E movement. */
+    /**@brief Firmware unretract (G11). Return E movement (NaN = no move). */
     std::function<double()> unretract;
+
+    /**@brief Retract move speed in mm/s (upstream F = retract_speed*60). */
+    std::function<double()> retractSpeed;
+
+    /**@brief Unretract move speed in mm/s (upstream F = unretract_speed*60). */
+    std::function<double()> unretractSpeed;
 
     /**@brief Select SD file (M23). */
     std::function<bool(const std::string& filename)> selectSdFile;

@@ -47,45 +47,63 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
           .addResponse("uptime high=%u clock=%u")
           .addResponse("stats count=%u sum=%u sumsq=%u");
 
-    // Digital out
+    // Digital out (formats match upstream firmware DECL_COMMAND strings -
+    // the host looks commands up by exact format string)
     config.addCommand("update_digital_out oid=%c value=%c")
-          .addCommand("queue_digital_out oid=%c clock=%u value=%c")
-          .addCommand("config_digital_out oid=%c pin=%u value=%c");
+          .addCommand("queue_digital_out oid=%c clock=%u on_ticks=%u")
+          .addCommand("config_digital_out oid=%c pin=%u value=%c default_value=%c max_duration=%u");
 
     // PWM out
     config.addCommand("update_pwm_out oid=%c value=%hu")
           .addCommand("queue_pwm_out oid=%c clock=%u value=%hu")
-          .addCommand("config_pwm_out oid=%c pin=%u cycle_ticks=%u value=%hu");
+          .addCommand("config_pwm_out oid=%c pin=%u cycle_ticks=%u value=%hu default_value=%hu max_duration=%u")
+          .addCommand("set_digital_out_pwm_cycle oid=%c cycle_ticks=%u");
 
     // Stepper
     config.addCommand("queue_step oid=%c interval=%u count=%hu add=%hi")
           .addCommand("set_next_step_dir oid=%c dir=%c")
-          .addCommand("config_stepper oid=%c step_pin=%u dir_pin=%u invert_step=%c step_pulse_ticks=%u")
-          .addCommand("reset_step_clock oid=%c clock=%u");
+          .addCommand("config_stepper oid=%c step_pin=%c dir_pin=%c invert_step=%c step_pulse_ticks=%u")
+          .addCommand("reset_step_clock oid=%c clock=%u")
+          .addCommand("stepper_get_position oid=%c")
+          .addResponse("stepper_position oid=%c pos=%i");
 
     // Endstop
-    config.addCommand("endstop_query oid=%c")
-          .addCommand("endstop_home oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u pin_value=%c")
+    config.addCommand("endstop_query_state oid=%c")
+          .addCommand("endstop_home oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u pin_value=%c trsync_oid=%c trigger_reason=%c")
           .addResponse("endstop_state oid=%c homing=%c next_clock=%u pin_value=%c")
-          .addCommand("config_endstop oid=%c pin=%u flags=%c");
+          .addCommand("config_endstop oid=%c pin=%c pull_up=%c");
 
     // Trsync
-    config.addCommand("trsync_start oid=%c report_clock=%u report_ticks=%u expire_clock=%u")
+    config.addCommand("trsync_start oid=%c report_clock=%u report_ticks=%u expire_reason=%c")
           .addCommand("trsync_set_timeout oid=%c clock=%u")
           .addResponse("trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u")
           .addCommand("trsync_trigger oid=%c reason=%c")
+          .addCommand("stepper_stop_on_trigger oid=%c trsync_oid=%c")
           .addCommand("config_trsync oid=%c");
 
-    // SPI
-    config.addCommand("spi_transfer oid=%c data=%*s")
-          .addResponse("spi_response oid=%c response=%*s")
-          .addCommand("config_spi oid=%c pin=%u spi_bus=%u mode=%c rate=%u");
+    // SPI — formats match upstream firmware DECL_COMMAND strings
+    // (src/spicmds.c, src/spi_software.c @ ce7002b).
+    config.addCommand("config_spi_without_cs oid=%c")
+          .addCommand("config_spi oid=%c pin=%u cs_active_high=%c")
+          .addCommand("spi_set_bus oid=%c spi_bus=%u mode=%u rate=%u")
+          .addCommand("spi_set_sw_bus oid=%c miso_pin=%u mosi_pin=%u"
+                      " sclk_pin=%u mode=%u pulse_ticks=%u")
+          .addCommand("config_spi_shutdown oid=%c spi_oid=%c"
+                      " shutdown_msg=%*s")
+          .addCommand("spi_send oid=%c data=%*s")
+          .addCommand("spi_transfer oid=%c data=%*s")
+          .addResponse("spi_transfer_response oid=%c response=%*s");
 
-    // I2C
-    config.addCommand("i2c_write oid=%c addr=%c write=%*s")
-          .addCommand("i2c_read oid=%c addr=%c read_len=%u")
-          .addResponse("i2c_response oid=%c response=%*s")
-          .addCommand("config_i2c oid=%c sda_pin=%u scl_pin=%u rate=%u");
+    // I2C — upstream firmware only has the combined i2c_transfer command
+    // (src/i2ccmds.c, src/i2c_software.c @ ce7002b); the host falls back
+    // to it when the newer split i2c_read/i2c_write commands are absent.
+    config.addCommand("config_i2c oid=%c")
+          .addCommand("i2c_set_bus oid=%c i2c_bus=%u rate=%u address=%u")
+          .addCommand("i2c_set_sw_bus oid=%c scl_pin=%u sda_pin=%u"
+                      " pulse_ticks=%u address=%u")
+          .addCommand("i2c_transfer oid=%c write=%*s read_len=%u")
+          .addResponse("i2c_response oid=%c i2c_bus_status=%c"
+                       " response=%*s");
 
     // Analog in
     config.addCommand("config_analog_in oid=%c pin=%u")
@@ -109,20 +127,53 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
           .addResponse("pulse_counter_result oid=%c count=%i")
           .addCommand("config_pulse_counter oid=%c pin=%u");
 
-    // ADXL345
-    config.addCommand("adxl345_query oid=%c")
-          .addResponse("adxl345_result oid=%c x=%hi y=%hi z=%hi")
-          .addCommand("config_adxl345 oid=%c spi_bus=%u");
+    // Bulk accelerometer sensors (KLIPPY-061) — upstream firmware
+    // src/sensor_{adxl345,bmi160,icm20948,lis2dw,mpu9250}.c @ ce7002b.
+    // All chips stream samples via sensor_bulk_data and answer their
+    // query_*_status command with sensor_bulk_status.
+    config.addResponse("sensor_bulk_data oid=%c sequence=%hu data=%*s")
+          .addResponse("sensor_bulk_status oid=%c clock=%u query_ticks=%u"
+                       " next_sequence=%hu buffered=%u"
+                       " possible_overflows=%hu");
 
-    // TMC UART
-    config.addCommand("tmc_uart_read oid=%c reg=%c")
-          .addResponse("tmc_uart_result oid=%c reg=%c value=%u")
-          .addCommand("tmc_uart_write oid=%c reg=%c value=%u")
-          .addCommand("config_tmc_uart oid=%c addr=%c");
+    // ADXL345 (SPI only)
+    config.addCommand("config_adxl345 oid=%c spi_oid=%c")
+          .addCommand("query_adxl345 oid=%c rest_ticks=%u")
+          .addCommand("query_adxl345_status oid=%c");
+
+    // BMI160 (SPI or I2C, selected by bus_oid_type)
+    config.addCommand("config_bmi160 oid=%c bus_oid=%c"
+                      " bus_oid_type=%c")
+          .addCommand("query_bmi160 oid=%c rest_ticks=%u")
+          .addCommand("query_bmi160_status oid=%c");
+
+    // ICM20948 (I2C only)
+    config.addCommand("config_icm20948 oid=%c i2c_oid=%c")
+          .addCommand("query_icm20948 oid=%c rest_ticks=%u")
+          .addCommand("query_icm20948_status oid=%c");
+
+    // LIS2DW / LIS3DH (SPI or I2C, selected by bus_oid_type +
+    // lis_chip_type)
+    config.addCommand("config_lis2dw oid=%c bus_oid=%c"
+                      " bus_oid_type=%c lis_chip_type=%c")
+          .addCommand("query_lis2dw oid=%c rest_ticks=%u")
+          .addCommand("query_lis2dw_status oid=%c");
+
+    // MPU9250 (I2C only)
+    config.addCommand("config_mpu9250 oid=%c i2c_oid=%c")
+          .addCommand("query_mpu9250 oid=%c rest_ticks=%u")
+          .addCommand("query_mpu9250_status oid=%c");
+
+    // TMC UART — upstream tmcuart command set (src/tmcuart.c @ ce7002b).
+    config.addCommand("config_tmcuart oid=%c rx_pin=%u pull_up=%c"
+                      " tx_pin=%u bit_time=%u")
+          .addCommand("tmcuart_send oid=%c write=%*s read=%c")
+          .addResponse("tmcuart_response oid=%c read=%*s");
 
     // Constants
     config.addConstant("CLOCK_FREQ", static_cast<int64_t>(clockFreqHz));
-    config.addConstant("STATS_SUMSQ_BASE", 0.000256);
+    // Float constants travel as strings (ConstantValue has no double).
+    config.addConstantString("STATS_SUMSQ_BASE", "0.000256");
     config.addConstant("STEPPER_BOTH_EDGE", 1);
     config.addConstantString("MCU", "tether_klipper");
 
@@ -133,6 +184,11 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
     config.addEnumValue("spi_bus", "spi1", 0);
     config.addEnumValue("spi_bus", "spi2", 1);
     config.addEnumValue("spi_bus", "spi3", 2);
+    // sensor_*.c DECL_ENUMERATION: bus type and LIS chip select.
+    config.addEnumValue("bus_oid_type", "spi", 0);
+    config.addEnumValue("bus_oid_type", "i2c", 1);
+    config.addEnumValue("lis_chip_type", "LIS2DW", 0);
+    config.addEnumValue("lis_chip_type", "LIS3DH", 1);
 
     return config;
 }

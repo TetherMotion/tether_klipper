@@ -75,6 +75,15 @@ public:
     virtual size_t read(uint8_t* out, size_t maxLen, bool canBlock = false) = 0;
 
     /**
+     * @brief Read file descriptor suitable for poll()/epoll when the
+     *        transport is fd-backed (serial port, pipe). Returns -1 for
+     *        transports without a pollable fd (loopback, TCP handled
+     *        elsewhere, CAN); callers should fall back to polling
+     *        available().
+     */
+    virtual int nativeReadFd() const { return -1; }
+
+    /**
      * @brief Convenience: read all currently-available bytes into a vector.
      * @return buffered bytes.
      */

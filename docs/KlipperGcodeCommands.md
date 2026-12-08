@@ -260,6 +260,7 @@ Command                           Description                                   
 ``SET_RETRACTION``                Set retraction parameters                          RETRACT_LENGTH, RETRACT_SPEED,
                                                                                      UNRETRACT_EXTRA_LENGTH,
                                                                                      UNRETRACT_SPEED, Z_HOP
+``GET_RETRACTION``                Report retraction parameters                       —
 ================================  =================================================  ==================================
 
 (Note: ``G10`` and ``G11`` are standard commands for retract/unretract)

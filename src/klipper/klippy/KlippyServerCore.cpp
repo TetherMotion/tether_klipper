@@ -24,7 +24,8 @@ namespace tether::klipper::klippy {
 // ============================================================================
 
 KlippyServer::KlippyServer(UdsServerConfig cfg)
-    : config_(std::move(cfg)) {
+    : config_(std::move(cfg)),
+      serviceBackend_(std::make_shared<DockerServiceBackend>()) {
     // Wire Spoolman URL from config
     if (!config_.spoolmanUrl.empty()) {
         spoolmanUrl_ = config_.spoolmanUrl;

@@ -77,10 +77,10 @@ Endpoint                               Description                              
 ``machine/system_perms``               Get system permissions                     --
 ``machine/reboot``                     Reboot the system                          --
 ``machine/shutdown``                   Shutdown the system                        --
-``machine/services/list``              List systemd services                      --
-``machine/services/start``             Start a service                            service
-``machine/services/stop``              Stop a service                             service
-``machine/services/restart``           Restart a service                          service
+``machine/services/list``              List services (docker-backed)             --
+``machine/services/start``             Start a service (docker container)       service
+``machine/services/stop``              Stop a service (docker container)        service
+``machine/services/restart``           Restart a service (recreate container)   service
 ``machine/update/status``              Get update status                          --
 ``machine/update/list``                List available updates                     --
 ``machine/update/refresh``             Refresh update info                        --

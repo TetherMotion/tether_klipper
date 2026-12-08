@@ -35,7 +35,7 @@ bool PipeTransport::open() {
     int rfd = config_.readFd;
     int wfd = config_.writeFd;
 
-    if (!config_.devicePath.empty()) {
+    if (!config_.devicePath.empty() && !config_.noTermios) {
         // Serial device mode: use io::PosixSerialDriver for termios setup,
         // then dup its fd so we avoid duplicating serial-port code.
         // The driver is destroyed (closing its fd) after we've dup'd.
@@ -58,6 +58,17 @@ bool PipeTransport::open() {
         }
         if (::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1) {
             KLIPPER_LOG_ERROR("PipeTransport: fcntl F_SETFL failed");
+        }
+        rfd = fd;
+        wfd = fd;
+    } else if (!config_.devicePath.empty()) {
+        // Plain-file mode (klipper_host pipes): no termios.
+        int fd = ::open(config_.devicePath.c_str(),
+                        O_RDWR | O_NOCTTY | O_NONBLOCK);
+        if (fd < 0) {
+            KLIPPER_LOG_ERROR("PipeTransport: failed to open " +
+                              config_.devicePath);
+            return false;
         }
         rfd = fd;
         wfd = fd;
@@ -119,6 +130,11 @@ size_t PipeTransport::read(uint8_t* out, size_t maxLen, bool canBlock) {
     return static_cast<size_t>(n);
 }
 
+int PipeTransport::nativeReadFd() const {
+    if (!open_ || config_.readFd < 0) return -1;
+    return config_.readFd;
+}
+
 } // namespace tether::klipper::transport
 
 #else // ESP_PLATFORM
@@ -132,6 +148,7 @@ void PipeTransport::close() { open_ = false; }
 size_t PipeTransport::write(std::span<const uint8_t>) { return 0; }
 size_t PipeTransport::available() const { return 0; }
 size_t PipeTransport::read(uint8_t*, size_t, bool) { return 0; }
+int PipeTransport::nativeReadFd() const { return -1; }
 
 } // namespace tether::klipper::transport
 
