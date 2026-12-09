@@ -117,7 +117,11 @@ std::tuple<double, double, double, double> calcMoveTime(
         speed = std::sqrt(maxCruiseV2);
     const double accelT = speed / accel;
     const double accelDecelD = accelT * speed;
-    const double cruiseT = (dist - accelDecelD) / speed;
+    // accelDecelD can exceed dist by an ulp when the triangular profile
+    // exactly fills the move — clamp the (mathematically non-negative)
+    // cruise time.
+    const double cruiseT =
+        std::max(0., (dist - accelDecelD) / speed);
     return {axisR, accelT, cruiseT, speed};
 }
 

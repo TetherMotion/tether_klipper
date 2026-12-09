@@ -61,8 +61,12 @@ Task<ResponseParams> McuQueryCommand::send(
     reqClock = std::max(minClock, reqClock);
     OutboundMessage msg{serial_->encodeMessage(cmdFormat_, params),
                         minClock, reqClock, cq_};
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    std::vector<OutboundMessage> msgs;
+    msgs.push_back(std::move(msg));
     auto result = co_await serial_->sendWithResponseBatch(
-        {std::move(msg)}, responseName_, oid_, retry ? 5 : 0);
+        std::move(msgs), responseName_, oid_, retry ? 5 : 0);
     if (!result)
         throw CommandError("Unable to obtain '" + responseName_ +
                            "' response");

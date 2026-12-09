@@ -1030,8 +1030,12 @@ private:
         ResponseParams params;
         for (int retry = 0; retry < 5; ++retry) {
             if (msg[0] & 0x04) {
-                params = co_await spiAngleTransferCmd_->send(
-                    {anglePi(oid_), anglePb(msg)});
+                // GCC 11 ICEs when an initializer_list of class-type
+                // elements is materialized inside a co_await expression
+                // — hoist it out.
+                const std::vector<protocol::ParamValue> args{
+                    anglePi(oid_), anglePb(msg)};
+                params = co_await spiAngleTransferCmd_->send(args);
             }
             else {
                 params = co_await spi_->spiTransfer(msg);

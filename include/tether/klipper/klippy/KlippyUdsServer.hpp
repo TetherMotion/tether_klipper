@@ -138,6 +138,9 @@ private:
     std::thread eventThread_;
 
     mutable std::recursive_mutex transportMutex_;
+    /**@brief Serializes subscriptionRefreshTick (event loop + manual
+     * refreshSubscriptions calls may run on different threads). */
+    std::mutex subscriptionTickMutex_;
 
     // Connections
     std::vector<std::unique_ptr<UdsConnection>> connections_;

@@ -181,8 +181,11 @@ void FixedFreqReader::setupQueryCommand(const std::string& msgFormat,
 
 Task<void> FixedFreqReader::updateClock(bool isReset)
 {
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<protocol::ParamValue> args{pi(oid_)};
     const ResponseParams params =
-        co_await queryStatusCmd_->send({pi(oid_)});
+        co_await queryStatusCmd_->send(args);
     const int64_t mcuClock =
         mcu_->clock32ToClock64(intField(params, "clock"));
     int64_t seqDiffV =

@@ -615,11 +615,14 @@ Task<void> PrinterNeopixel::sendDataTask(std::optional<double> printTime)
                 minclock = mcu_->printTimeToClock(*printTime);
             if (!getPrinter()->startArgs().debugoutput.has_value()) {
                 bool success = false;
+                // GCC 11 ICEs when an initializer_list of class-type
+                // elements is materialized inside a co_await expression
+                // — hoist it out.
+                const std::vector<protocol::ParamValue> args{pi(oid_)};
                 for (int i = 0; i < 8 && !success; ++i) {
                     const ResponseParams params =
                         co_await neopixelSendCmd_->send(
-                            {pi(oid_)}, minclock,
-                            kBackgroundPriorityClock);
+                            args, minclock, kBackgroundPriorityClock);
                     success = paramTruthy(params, "success");
                 }
                 if (!success)

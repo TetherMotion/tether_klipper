@@ -1844,6 +1844,11 @@ std::expected<std::string, KlipperError> TemplateEngine::render(
     for (const auto& entry : input.extraContext)
         params[entry.name] = contextEntryToJinja(entry);
 
+    // The `render` callable below stores itself inside baseCtx, so it
+    // must only weakly reference it — a strong capture would create a
+    // ValuesMap -> callable -> ValuesMap reference cycle that leaks.
+    // baseCtx is kept alive here until RenderAsString completes.
+    std::shared_ptr<jinja2::ValuesMap> baseCtx;
     if (input.exposeRenderCallable) {
         // Upstream output_pin.PrinterTemplateEvaluator: the `render`
         // callable closes over the *shared* template context (printer +
@@ -1852,7 +1857,8 @@ std::expected<std::string, KlipperError> TemplateEngine::render(
         // assembled params and removing the per-render variable keys
         // (context keys like printer/action_*/params/rawparams are never
         // variable-supplied upstream and are kept).
-        auto baseCtx = std::make_shared<jinja2::ValuesMap>(params);
+        baseCtx = std::make_shared<jinja2::ValuesMap>(params);
+        const std::weak_ptr<jinja2::ValuesMap> baseCtxWeak = baseCtx;
         static const char* const kContextKeys[] = {
             "printer", "params", "rawparams",
             "action_emergency_stop", "action_respond_info",
@@ -1872,9 +1878,13 @@ std::expected<std::string, KlipperError> TemplateEngine::render(
         jinja2::UserCallable renderCallable;
         renderCallable.argsInfo = {jinja2::ArgInfo{"name", true}};
         renderCallable.callable =
-            [engine, baseCtx, resolve](
+            [engine, baseCtxWeak, resolve](
                 const jinja2::UserCallableParams& callParams)
             -> jinja2::Value {
+            auto baseCtx = baseCtxWeak.lock();
+            if (!baseCtx)
+                throw std::runtime_error(
+                    "template render context is no longer available");
             const std::string name = jinjaToString(callParams["name"]);
             std::optional<std::pair<std::string,
                                     std::map<std::string, StatusValue>>>

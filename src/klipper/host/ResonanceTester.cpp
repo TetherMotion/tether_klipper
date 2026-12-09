@@ -688,8 +688,11 @@ Task<void> ResonanceTester::testResonancesRun(
     ShaperCalibrate helperObj(printer_);
     ShaperCalibrate* helper = csvOutput ? &helperObj : nullptr;
 
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<TestAxis> axes{*axis};
     auto results = co_await runTest(
-        gcmd, {*axis}, helper, nameSuffix,
+        gcmd, axes, helper, nameSuffix,
         rawOutput ? std::optional<std::string>(nameSuffix) : std::nullopt,
         hasChips ? &accelChips : nullptr, testPoint);
     const auto& data = results.front().data;

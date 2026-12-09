@@ -1187,8 +1187,11 @@ Task<uint32_t> PrinterTemperatureMCU::read16(uint32_t addr)
     protocol::ParamValue p2;
     p2.integer = static_cast<int32_t>(addr);
     p2.isInteger = true;
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<protocol::ParamValue> args{p1, p2};
     ResponseParams params =
-        co_await debugReadCmd_->send({p1, p2});
+        co_await debugReadCmd_->send(args);
     co_return static_cast<uint32_t>(paramInt(params, "val"));
 }
 
@@ -1200,8 +1203,11 @@ Task<uint32_t> PrinterTemperatureMCU::read32(uint32_t addr)
     protocol::ParamValue p2;
     p2.integer = static_cast<int32_t>(addr);
     p2.isInteger = true;
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<protocol::ParamValue> args{p1, p2};
     ResponseParams params =
-        co_await debugReadCmd_->send({p1, p2});
+        co_await debugReadCmd_->send(args);
     co_return static_cast<uint32_t>(paramInt(params, "val"));
 }
 

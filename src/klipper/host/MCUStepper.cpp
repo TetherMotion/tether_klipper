@@ -385,7 +385,10 @@ host::Task<void> MCUStepper::queryMcuPositionTask()
     if (mcu_.isFileoutput() || !getPositionCmd_)
         co_return;
     try {
-        ResponseParams params = co_await getPositionCmd_->send({pi(oid_)});
+        // GCC 11 ICEs when an initializer_list of class-type elements is
+        // materialized inside a co_await expression — hoist it out.
+        const std::vector<protocol::ParamValue> sendArgs{pi(oid_)};
+        ResponseParams params = co_await getPositionCmd_->send(sendArgs);
         int64_t lastPos = paramInt(params, "pos");
         if (invertDir_)
             lastPos = -lastPos;

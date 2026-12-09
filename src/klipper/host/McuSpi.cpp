@@ -240,17 +240,23 @@ Task<ResponseParams> McuSpi::spiTransfer(const std::vector<uint8_t>& data,
                                          int64_t minClock,
                                          int64_t reqClock)
 {
-    co_return co_await spiTransferCmd_->send({pi(oid_), pb(data)},
-                                             minClock, reqClock);
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<protocol::ParamValue> args{pi(oid_), pb(data)};
+    co_return co_await spiTransferCmd_->send(args, minClock, reqClock);
 }
 
 Task<ResponseParams> McuSpi::spiTransferWithPreface(
     const std::vector<uint8_t>& prefaceData,
     const std::vector<uint8_t>& data, int64_t minClock, int64_t reqClock)
 {
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<protocol::ParamValue> prefaceArgs{
+        pi(oid_), pb(prefaceData)};
+    const std::vector<protocol::ParamValue> args{pi(oid_), pb(data)};
     co_return co_await spiTransferCmd_->sendWithPreface(
-        *spiSendCmd_, {pi(oid_), pb(prefaceData)}, {pi(oid_), pb(data)},
-        minClock, reqClock);
+        *spiSendCmd_, prefaceArgs, args, minClock, reqClock);
 }
 
 // ---------------------------------------------------------------------------

@@ -357,8 +357,12 @@ TmcUartBitbang::regRead(
     const auto msg = encodeRead(0xf5, addr, reg);
     if (!tmcuartSendCmd_)
         throw McuCommandError("tmcuart_send command not built");
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<protocol::ParamValue> args{
+        pi(oid_), pb(msg), pi(10)};
     const auto params =
-        co_await tmcuartSendCmd_->send({pi(oid_), pb(msg), pi(10)});
+        co_await tmcuartSendCmd_->send(args);
     const std::string readBytes = paramString(params, "read");
     TmcRegRaw raw;
     raw.data = decodeRead(reg, readBytes);

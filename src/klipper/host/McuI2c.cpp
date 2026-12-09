@@ -288,18 +288,20 @@ Task<ResponseParams> McuI2c::i2cTransfer(const std::vector<uint8_t>& write,
     if (!configured_)
         throw McuError("I2C bus not configured");
 
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<protocol::ParamValue> args{
+        pi(oid_), pb(write), pi(readLen)};
     if (i2cReadCmd_ && readLen > 0) {
         // New-style: i2c_read command/response.
         ResponseParams params =
-            co_await i2cReadCmd_->send({pi(oid_), pb(write), pi(readLen)},
-                                       minClock, reqClock, retry);
+            co_await i2cReadCmd_->send(args, minClock, reqClock, retry);
         co_return params;
     }
     if (i2cTransferCmd_ && !fileoutputWriteOnly_) {
         ResponseParams params =
             co_await i2cTransferCmd_->send(
-                {pi(oid_), pb(write), pi(readLen)}, minClock, reqClock,
-                retry);
+                args, minClock, reqClock, retry);
         const std::string status = busStatus(params);
         if (status == "SUCCESS")
             co_return params;

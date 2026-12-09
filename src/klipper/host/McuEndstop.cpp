@@ -343,9 +343,11 @@ Task<int> McuTrsync::stop()
     triggerCompletion_.reset();
     if (mcu_.isFileoutput())
         co_return kTrsyncEndstopHit;
-    auto params = co_await trsyncQueryCmd_->send(
-        {pi(oid_),
-         pi(kTrsyncHostRequest)});
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<protocol::ParamValue> args{
+        pi(oid_), pi(kTrsyncHostRequest)};
+    auto params = co_await trsyncQueryCmd_->send(args);
     for (auto* s : steppers_)
         s->noteHomingEnd();
     co_return static_cast<int>(paramInt(params, "trigger_reason"));
@@ -543,8 +545,10 @@ Task<double> McuEndstop::homeWait(double homeEndTime)
     if (getenv("HOMING_DEBUG"))
         std::fprintf(stderr, "[endstop %d] homeWait: query state\n",
                      (int)oid_);
-    auto params = co_await queryCmd_->send(
-        {pi(oid_)});
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<protocol::ParamValue> args{pi(oid_)};
+    auto params = co_await queryCmd_->send(args);
     const int64_t nextClock =
         mcu_.clock32ToClock64(
             static_cast<uint32_t>(paramInt(params, "next_clock") &
@@ -557,8 +561,10 @@ Task<int> McuEndstop::queryEndstop(double printTime)
     const int64_t clock = mcu_.printTimeToClock(printTime);
     if (mcu_.isFileoutput())
         co_return 0;
-    auto params = co_await queryCmd_->send(
-        {pi(oid_)}, clock, 0, true);
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<protocol::ParamValue> args{pi(oid_)};
+    auto params = co_await queryCmd_->send(args, clock, 0, true);
     co_return static_cast<int>(paramInt(params, "pin_value")) ^
            (invert_ != 0 ? 1 : 0);
 }

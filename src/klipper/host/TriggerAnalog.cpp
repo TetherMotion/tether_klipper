@@ -112,8 +112,10 @@ int32_t taToFixed32(double value, int fracBits)
 {
     const int64_t fixedVal =
         static_cast<int64_t>(std::llround(value * std::ldexp(1.0, fracBits)));
+    // int32 min is excluded as well: -1.0 * 2^31 must not silently become
+    // INT32_MIN (asymmetric range would hide the overflow).
     if (fixedVal > std::numeric_limits<int32_t>::max() ||
-        fixedVal < std::numeric_limits<int32_t>::min())
+        fixedVal <= std::numeric_limits<int32_t>::min())
         throw std::overflow_error(std::format(
             "Fixed point Q{}.{} overflow", 31 - fracBits, fracBits));
     return static_cast<int32_t>(fixedVal);
@@ -426,7 +428,10 @@ Task<double> McuTriggerAnalog::clearHome()
 {
     homeCmd_->send({tpi(oid_), tpi(0), tpi(0), tpi(0), tpi(0), tpi(0),
                     tpi(0), tpi(0)});
-    const ResponseParams params = co_await queryStateCmd_->send({tpi(oid_)});
+    // GCC 11 ICEs when an initializer_list of class-type elements is
+    // materialized inside a co_await expression — hoist it out.
+    const std::vector<protocol::ParamValue> args{tpi(oid_)};
+    const ResponseParams params = co_await queryStateCmd_->send(args);
     // params['homing_clock'] is a uint32 clock value.
     int64_t homingClock = 0;
     auto it = params.items.find("homing_clock");

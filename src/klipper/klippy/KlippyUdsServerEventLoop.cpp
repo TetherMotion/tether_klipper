@@ -301,6 +301,11 @@ void KlippyUdsServer::cleanupConnections() {
 }
 
 void KlippyUdsServer::subscriptionRefreshTick() {
+    // refreshSubscriptions() may be invoked off the event-loop thread;
+    // serialize ticks so subscription baselines are not mutated
+    // concurrently.
+    std::lock_guard<std::mutex> tickLock(subscriptionTickMutex_);
+
     // Copy subscription list under lock
     std::vector<Subscription*> activeSubs;
     {
