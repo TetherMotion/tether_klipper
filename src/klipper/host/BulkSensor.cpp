@@ -14,6 +14,7 @@
 #include "tether/klipper/host/Mcu.hpp"
 #include "tether/klipper/host/McuSerial.hpp"
 #include "tether/klipper/host/Printer.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 
 namespace tether::klipper::host {
 
@@ -298,6 +299,40 @@ void BatchBulkHelper::addClient(ClientCallback cb)
     entry->cb = std::move(cb);
     clientCbs_.push_back(std::move(entry));
     start();
+}
+
+void BatchBulkHelper::addMuxEndpoint(
+    const std::string& path, const std::string& key,
+    const std::optional<std::string>& value, StatusMap webhooksStartResp)
+{
+    webhooksStartResp_ = std::move(webhooksStartResp);
+    // Upstream: self.printer.lookup_object('webhooks') — raises
+    // config_error when absent.
+    auto whObj = printer_->lookupObject("webhooks");
+    auto* wh = dynamic_cast<Webhooks*>(whObj.get());
+    if (!wh)
+        throw ConfigError("webhooks object has unexpected type");
+    wh->registerMuxEndpoint(path, key, value,
+                            [this](WebRequest& req) { addApiClient(req); });
+}
+
+void BatchBulkHelper::addApiClient(WebRequest& req)
+{
+    // Upstream BatchWebhooksClient: template defaults to {}, each batch
+    // sends {**template, 'params': msg} on the client connection.
+    auto client = req.client();
+    static const StatusMap kEmptyTemplate;
+    auto templ = std::make_shared<StatusMap>(
+        cloneStatusMap(req.getDict("response_template", &kEmptyTemplate)));
+    addClient([client, templ](const StatusMap& msg) {
+        if (client->isClosed())
+            return false;
+        StatusMap tmp = cloneStatusMap(*templ);
+        tmp.items["params"] = statusObject(cloneStatusMap(msg));
+        client->send(tmp);
+        return true;
+    });
+    req.send(statusObject(cloneStatusMap(webhooksStartResp_)));
 }
 
 void BatchBulkHelper::start()

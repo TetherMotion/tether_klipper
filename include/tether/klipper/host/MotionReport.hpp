@@ -5,10 +5,9 @@
 // (pinned Klipper commit).
 //
 // The upstream module serves stepper/trapq dumps through bulk_sensor
-// UDS endpoints (klippy Phase 12 in KLIPPER-PLAN).  This port implements
-// the full extraction, status, and shutdown-dump logic; the batch bulk
-// endpoints are stubbed until bulk_sensor lands (call processBatch()
-// directly, matching upstream _process_batch).
+// BatchBulkHelper mux endpoints (motion_report/dump_stepper,
+// motion_report/dump_trapq).  Both are registered here; processBatch()
+// remains public for tests.
 
 #include <cstdint>
 #include <map>
@@ -16,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "tether/klipper/host/BulkSensor.hpp"
 #include "tether/klipper/host/MCUStepper.hpp"
 #include "tether/klipper/host/Printer.hpp" // EventArgs
 #include "tether/klipper/host/PrinterObject.hpp"
@@ -62,9 +62,13 @@ public:
     MCUStepper* mcuStepper() const { return mcuStepper_; }
 
 private:
+    /// BatchBulkHelper batch_cb adapter (upstream _process_batch).
+    Task<StatusMap> batchTask(double eventtime);
+
     Printer* printer_ = nullptr;
     MCUStepper* mcuStepper_ = nullptr;
     uint64_t lastBatchClock_ = 0;
+    std::unique_ptr<BatchBulkHelper> batchBulk_;
 };
 
 /// Upstream DumpTrapQ — trapq history extraction.
@@ -87,11 +91,17 @@ public:
     motion::TrapQ* trapq() const { return trapq_; }
 
 private:
+    /// BatchBulkHelper batch_cb adapter (upstream _process_batch).
+    Task<StatusMap> batchTask(double eventtime);
+
     Printer* printer_ = nullptr;
     std::string name_;
     motion::TrapQ* trapq_ = nullptr;
-    /// Upstream last_batch_msg — last emitted trapq row (10 elements).
-    std::vector<double> lastBatchMsg_;
+    /// Upstream batch_bulk.
+    std::unique_ptr<BatchBulkHelper> batchBulk_;
+    /// Upstream last_batch_msg — last emitted trapq row (10 elements,
+    /// initialized to zeros like upstream `[0., 0.] + [0.]*8`).
+    std::vector<double> lastBatchMsg_ = std::vector<double>(10, 0.0);
     motion::MotionQueuing* motionQueuing_ = nullptr;
 };
 

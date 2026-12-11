@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <optional>
@@ -37,6 +38,7 @@
 #include "tether/klipper/host/Reactor.hpp"
 #include "tether/klipper/host/StepperEnable.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
 #include "tether/klipper/motion/Move.hpp"
 #include "tether/klipper/motion/TrapQ.hpp"
@@ -156,6 +158,7 @@ struct FmFixture {
         printer->addObject("pins", std::make_shared<PrinterPins>());
         printer->addObject("gcode",
                            std::make_shared<GcodeDispatch>(*printer));
+        addEarlyPrinterObjectsWebhooks(*printer);
         registerMotionSupportModules(printer->moduleRegistry());
         registerGcodeMoveModule(printer->moduleRegistry());
         registerHomingModule(printer->moduleRegistry());
@@ -649,4 +652,214 @@ TEST(MotionReportManualStepper, RegistersManualStepperTrapqs)
     EXPECT_TRUE(mr->dtrapqs().count("manual_stepper zstep") == 1);
     EXPECT_EQ(mr->dtrapqs().at("manual_stepper my_stepper")->name(),
               "manual_stepper my_stepper");
+}
+
+// ---------------------------------------------------------------------------
+// motion_report — bulk mux endpoints (KLIPPY-050)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+class FakeWebhookClient : public WebhookClient {
+public:
+    explicit FakeWebhookClient(uint64_t id) : uid_(id) {}
+    uint64_t uid() const override { return uid_; }
+    bool isClosed() const override { return closed_; }
+    void send(const StatusMap& data) override
+    {
+        sent_.push_back(cloneStatusMap(data));
+    }
+    void setClientInfo(const StatusMap*) override {}
+
+    uint64_t uid_;
+    bool closed_ = false;
+    std::vector<StatusMap> sent_;
+};
+
+const StatusMap* asStatusObject(const StatusValue& v)
+{
+    const auto* p = std::get_if<std::unique_ptr<StatusMap>>(&v.data);
+    return p ? p->get() : nullptr;
+}
+
+const StatusList* asStatusArray(const StatusValue& v)
+{
+    const auto* p = std::get_if<std::unique_ptr<StatusList>>(&v.data);
+    return p ? p->get() : nullptr;
+}
+
+std::string asStatusString(const StatusValue& v)
+{
+    const auto* s = std::get_if<std::string>(&v.data);
+    return s ? *s : std::string();
+}
+
+StatusMap nameParams(const std::string& name)
+{
+    StatusMap params;
+    params.items["name"] = statusString(name);
+    return params;
+}
+
+/// Find the most recent client notification carrying a "params" object
+/// (batch deliveries are raw {template..., params: msg} maps, not the
+/// {"id","result"} response envelope).
+const StatusMap* lastBatchParams(FakeWebhookClient& client)
+{
+    for (auto it = client.sent_.rbegin(); it != client.sent_.rend(); ++it) {
+        auto pit = it->items.find("params");
+        if (pit != it->items.end())
+            return asStatusObject(pit->second);
+    }
+    return nullptr;
+}
+
+} // namespace
+
+TEST(MotionReportBulk, MuxEndpointsRegistered)
+{
+    FmFixture f(baseConfig());
+    auto* wh = dynamic_cast<Webhooks*>(
+        f.printer->lookupObject("webhooks").get());
+    ASSERT_NE(wh, nullptr);
+
+    // dump_stepper endpoints are registered during stepper creation
+    // (register_stepper), before klippy:connect.
+    auto names = wh->endpointNames();
+    EXPECT_NE(std::find(names.begin(), names.end(),
+                        "motion_report/dump_stepper"),
+              names.end());
+
+    f.printer->sendEvent("klippy:connect");
+
+    // dump_trapq endpoints appear at klippy:connect (toolhead +
+    // manual steppers).
+    names = wh->endpointNames();
+    EXPECT_NE(std::find(names.begin(), names.end(),
+                        "motion_report/dump_trapq"),
+              names.end());
+}
+
+TEST(MotionReportBulk, StepperEndpointDeliversStepBatches)
+{
+    FmFixture f(baseConfig());
+    f.printer->sendEvent("klippy:connect");
+    auto* wh = dynamic_cast<Webhooks*>(
+        f.printer->lookupObject("webhooks").get());
+    ASSERT_NE(wh, nullptr);
+
+    // Generate steps so the stepcompress history is non-empty.
+    f.gcodeDispatch()->processCommands(
+        {"FORCE_MOVE STEPPER=stepper_x DISTANCE=10 VELOCITY=50 "
+         "ACCEL=1000"});
+
+    auto client = std::make_shared<FakeWebhookClient>(1);
+    auto resp = wh->handleRequest(
+        client, "motion_report/dump_stepper", nameParams("stepper_x"),
+        statusInt(1));
+    ASSERT_TRUE(resp.has_value());
+    const StatusMap* result = asStatusObject(resp->items.at("result"));
+    ASSERT_NE(result, nullptr);
+    // Upstream api_resp: {'header': ('interval', 'count', 'add')}.
+    const StatusList* header =
+        asStatusArray(result->items.at("header"));
+    ASSERT_NE(header, nullptr);
+    ASSERT_EQ(header->items.size(), 3u);
+    EXPECT_EQ(asStatusString(header->items[0]), "interval");
+    EXPECT_EQ(asStatusString(header->items[1]), "count");
+    EXPECT_EQ(asStatusString(header->items[2]), "add");
+
+    // Drive the 0.5s batch timer; the first batch drains the whole
+    // step history accumulated since last_batch_clock=0.
+    f.reactor.pause(f.reactor.monotonic() + 0.6);
+
+    const StatusMap* params = lastBatchParams(*client);
+    ASSERT_NE(params, nullptr) << "no batch notification delivered";
+    // params is the batch msg itself: {data: [(interval,count,add)...],
+    // first_clock, last_clock, start_position, step_distance, ...}
+    const StatusList* rows = asStatusArray(params->items.at("data"));
+    ASSERT_NE(rows, nullptr);
+    EXPECT_GT(rows->items.size(), 0u);
+    EXPECT_TRUE(params->items.count("first_clock"));
+    EXPECT_TRUE(params->items.count("last_clock"));
+    EXPECT_TRUE(params->items.count("start_position"));
+    EXPECT_TRUE(params->items.count("step_distance"));
+    // Upstream batch row: (interval, count, add) ints.
+    const StatusList* row = asStatusArray(rows->items[0]);
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->items.size(), 3u);
+}
+
+TEST(MotionReportBulk, TrapqEndpointDeliversBatches)
+{
+    FmFixture f(baseConfig());
+    f.printer->sendEvent("klippy:connect");
+    auto* wh = dynamic_cast<Webhooks*>(
+        f.printer->lookupObject("webhooks").get());
+    ASSERT_NE(wh, nullptr);
+
+    // Queue a toolhead move so the trapq has extractable entries.
+    // (FORCE_MOVE STEPPER= uses force_move's own trapq and wipes it,
+    // so it never reaches the toolhead dump.)
+    // Mark axes homed so toolhead moves are accepted.
+    f.gcodeDispatch()->processCommands(
+        {"SET_KINEMATIC_POSITION X=0 Y=0 Z=0 SET_HOMED=xyz"});
+    auto* th = dynamic_cast<ToolHead*>(
+        f.printer->lookupObject("toolhead").get());
+    ASSERT_NE(th, nullptr);
+    th->manualMove({10., std::nullopt, std::nullopt}, 50.);
+
+    auto client = std::make_shared<FakeWebhookClient>(2);
+    auto resp = wh->handleRequest(
+        client, "motion_report/dump_trapq", nameParams("toolhead"),
+        statusInt(2));
+    ASSERT_TRUE(resp.has_value());
+    const StatusMap* result = asStatusObject(resp->items.at("result"));
+    ASSERT_NE(result, nullptr);
+    const StatusList* header =
+        asStatusArray(result->items.at("header"));
+    ASSERT_NE(header, nullptr);
+    ASSERT_EQ(header->items.size(), 6u);
+    EXPECT_EQ(asStatusString(header->items[0]), "time");
+    EXPECT_EQ(asStatusString(header->items[5]), "direction");
+
+    f.reactor.pause(f.reactor.monotonic() + 0.6);
+
+    const StatusMap* params = lastBatchParams(*client);
+    ASSERT_NE(params, nullptr) << "no batch notification delivered";
+    const StatusList* rows = asStatusArray(params->items.at("data"));
+    ASSERT_NE(rows, nullptr);
+    EXPECT_GT(rows->items.size(), 0u);
+    // Upstream trapq row: (time, duration, start_velocity, accel,
+    // start_position[3], direction[3]).
+    const StatusList* row = asStatusArray(rows->items[0]);
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->items.size(), 6u);
+    const StatusList* sp = asStatusArray(row->items[4]);
+    const StatusList* dr = asStatusArray(row->items[5]);
+    ASSERT_NE(sp, nullptr);
+    ASSERT_NE(dr, nullptr);
+    EXPECT_EQ(sp->items.size(), 3u);
+    EXPECT_EQ(dr->items.size(), 3u);
+}
+
+TEST(MotionReportBulk, UnknownMuxValueIsWebRequestError)
+{
+    FmFixture f(baseConfig());
+    f.printer->sendEvent("klippy:connect");
+    auto* wh = dynamic_cast<Webhooks*>(
+        f.printer->lookupObject("webhooks").get());
+    ASSERT_NE(wh, nullptr);
+
+    auto client = std::make_shared<FakeWebhookClient>(3);
+    auto resp = wh->handleRequest(
+        client, "motion_report/dump_trapq", nameParams("bogus_trapq"),
+        statusInt(3));
+    ASSERT_TRUE(resp.has_value());
+    ASSERT_TRUE(resp->items.count("error"));
+    const StatusMap* err = asStatusObject(resp->items.at("error"));
+    ASSERT_NE(err, nullptr);
+    EXPECT_EQ(asStatusString(err->items.at("error")), "WebRequestError");
+    EXPECT_NE(asStatusString(err->items.at("message")).find("bogus_trapq"),
+              std::string::npos);
 }

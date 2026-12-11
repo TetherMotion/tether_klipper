@@ -34,6 +34,7 @@
 #include "tether/klipper/host/Reactor.hpp"
 #include "tether/klipper/host/StepperEnable.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 #include "tether/klipper/motion/Move.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
 #include "tether/klipper/transport/LoopbackTransport.hpp"
@@ -124,6 +125,7 @@ struct KinFixture {
         printer->addObject("pins", std::make_shared<PrinterPins>());
         printer->addObject("gcode",
                            std::make_shared<GcodeDispatch>(*printer));
+        addEarlyPrinterObjectsWebhooks(*printer);
         registerMotionSupportModules(printer->moduleRegistry());
 
         fileconfig_ =

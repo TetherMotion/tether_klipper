@@ -35,6 +35,7 @@ namespace tether::klipper::host {
 
 class Mcu;
 class Printer;
+class WebRequest;
 
 /// Upstream SENSOR_BULK_FMT.
 inline constexpr const char* kSensorBulkFmt =
@@ -176,6 +177,16 @@ public:
 
     /// Upstream add_client.
     void addClient(ClientCallback cb);
+    /**
+     * Upstream add_mux_endpoint + _add_api_client (BatchWebhooksClient):
+     * registers `path`/`key`=`value` on the 'webhooks' object; each
+     * matching request adds a client that receives
+     * `{**response_template, 'params': batch_msg}` notifications and
+     * replies with `webhooksStartResp`.
+     */
+    void addMuxEndpoint(const std::string& path, const std::string& key,
+                        const std::optional<std::string>& value,
+                        StatusMap webhooksStartResp);
     bool isStarted() const { return isStarted_; }
 
 private:
@@ -189,6 +200,11 @@ private:
     /// Drives a start/stop callback task; logs errors like upstream's
     /// command_error handler.
     Task<void> runTaskCb(TaskCallback& cb, const char* what);
+
+    /// Upstream _add_api_client.
+    void addApiClient(WebRequest& req);
+    /// Upstream webhooks_start_resp (set by add_mux_endpoint).
+    StatusMap webhooksStartResp_;
 
     Printer* printer_;
     BatchCallback batchCb_;

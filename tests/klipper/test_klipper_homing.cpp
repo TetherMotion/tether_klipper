@@ -36,6 +36,7 @@
 #include "tether/klipper/host/ReactorTask.hpp"
 #include "tether/klipper/host/Rail.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
 #include "tether/klipper/transport/LoopbackTransport.hpp"
 
@@ -763,6 +764,7 @@ struct HomingFixture {
         printer->addObject("pins", std::make_shared<PrinterPins>());
         printer->addObject("gcode",
                            std::make_shared<GcodeDispatch>(*printer));
+        addEarlyPrinterObjectsWebhooks(*printer);
         registerMotionSupportModules(printer->moduleRegistry());
         registerGcodeMoveModule(printer->moduleRegistry());
         registerHomingModule(printer->moduleRegistry());

@@ -30,6 +30,7 @@
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/Reactor.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 #include "tether/klipper/host/UtilityModules.hpp"
 #include "tether/klipper/host/VirtualSdcard.hpp"
 #include "tether/klipper/transport/LoopbackTransport.hpp"
@@ -119,6 +120,7 @@ struct LightFixture {
         printer->addObject("pins", std::make_shared<PrinterPins>());
         printer->addObject("gcode",
                            std::make_shared<GcodeDispatch>(*printer));
+        addEarlyPrinterObjectsWebhooks(*printer);
         registerGcodeMacroModule(printer->moduleRegistry());
         registerAioExecutorModule(printer->moduleRegistry());
         registerUtilityModules(printer->moduleRegistry());

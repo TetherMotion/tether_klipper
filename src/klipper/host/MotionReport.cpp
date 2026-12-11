@@ -53,6 +53,29 @@ StatusList makeTuple3(int64_t a, int64_t b, int64_t c)
 DumpStepper::DumpStepper(Printer* printer, MCUStepper* mcuStepper)
     : printer_(printer), mcuStepper_(mcuStepper)
 {
+    // Upstream: BatchBulkHelper + mux endpoint
+    // motion_report/dump_stepper (key "name" = stepper name).
+    batchBulk_ = std::make_unique<BatchBulkHelper>(
+        *printer,
+        [this](double eventtime) { return batchTask(eventtime); });
+    StatusList header;
+    header.items.push_back(statusString("interval"));
+    header.items.push_back(statusString("count"));
+    header.items.push_back(statusString("add"));
+    StatusMap apiResp;
+    apiResp.items["header"] = statusArray(std::move(header));
+    batchBulk_->addMuxEndpoint("motion_report/dump_stepper", "name",
+                               mcuStepper->getName(), std::move(apiResp));
+}
+
+Task<StatusMap> DumpStepper::batchTask(double eventtime)
+{
+    StatusValue v = processBatch(eventtime);
+    StatusMap out;
+    if (const auto* m =
+            std::get_if<std::unique_ptr<StatusMap>>(&v.data))
+        out = cloneStatusMap(**m);
+    co_return out;
 }
 
 std::pair<std::vector<motion::PullHistorySteps>,
@@ -155,6 +178,29 @@ DumpTrapQ::DumpTrapQ(Printer* printer, const std::string& name, motion::TrapQ* t
     auto mq = printer->lookupObject("motion_queuing", nullptr);
     motionQueuing_ = mq ? dynamic_cast<motion::MotionQueuing*>(mq.get())
                         : nullptr;
+    // Upstream: BatchBulkHelper + mux endpoint
+    // motion_report/dump_trapq (key "name" = trapq name).
+    batchBulk_ = std::make_unique<BatchBulkHelper>(
+        *printer,
+        [this](double eventtime) { return batchTask(eventtime); });
+    StatusList header;
+    for (const char* h : {"time", "duration", "start_velocity",
+                          "acceleration", "start_position", "direction"})
+        header.items.push_back(statusString(h));
+    StatusMap apiResp;
+    apiResp.items["header"] = statusArray(std::move(header));
+    batchBulk_->addMuxEndpoint("motion_report/dump_trapq", "name", name,
+                               std::move(apiResp));
+}
+
+Task<StatusMap> DumpTrapQ::batchTask(double eventtime)
+{
+    StatusValue v = processBatch(eventtime);
+    StatusMap out;
+    if (const auto* m =
+            std::get_if<std::unique_ptr<StatusMap>>(&v.data))
+        out = cloneStatusMap(**m);
+    co_return out;
 }
 
 std::pair<std::vector<motion::PullMove>,
