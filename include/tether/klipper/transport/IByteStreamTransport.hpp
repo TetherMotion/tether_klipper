@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <span>
+#include <string>
 #include <vector>
 #include <optional>
 
@@ -82,6 +83,19 @@ public:
      *        available().
      */
     virtual int nativeReadFd() const { return -1; }
+
+    /**
+     * @brief Device path of a raw serial UART usable for termios line
+     *        control (DTR/RTS/baud sequences like upstream serialhdl).
+     *        Returns nullptr for transports that are not a real serial
+     *        device (pipes, loopback, TCP, CAN).
+     */
+    virtual const std::string* serialDevicePath() const { return nullptr; }
+
+    /**
+     * @brief Baud rate of the serial UART, or 0 if not applicable.
+     */
+    virtual uint32_t serialBaud() const { return 0; }
 
     /**
      * @brief Convenience: read all currently-available bytes into a vector.

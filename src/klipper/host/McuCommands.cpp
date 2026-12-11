@@ -65,10 +65,13 @@ Task<ResponseParams> McuQueryCommand::send(
     // materialized inside a co_await expression — hoist it out.
     std::vector<OutboundMessage> msgs;
     msgs.push_back(std::move(msg));
+    // The caller's McuQueryCommand may be destroyed while this Task is
+    // still suspended — copy members needed after the co_await.
+    const std::string responseName = responseName_;
     auto result = co_await serial_->sendWithResponseBatch(
-        std::move(msgs), responseName_, oid_, retry ? 5 : 0);
+        std::move(msgs), responseName, oid_, retry ? 5 : 0);
     if (!result)
-        throw CommandError("Unable to obtain '" + responseName_ +
+        throw CommandError("Unable to obtain '" + responseName +
                            "' response");
     co_return std::move(*result);
 }
@@ -91,10 +94,11 @@ Task<ResponseParams> McuQueryCommand::sendWithPreface(
                     minClock, reqClock, prefaceCmd.commandQueue()});
     msgs.push_back({serial_->encodeMessage(cmdFormat_, params),
                     minClock, reqClock, cq_});
+    const std::string responseName = responseName_;
     auto result = co_await serial_->sendWithResponseBatch(
-        std::move(msgs), responseName_, oid_, retry ? 5 : 0);
+        std::move(msgs), responseName, oid_, retry ? 5 : 0);
     if (!result)
-        throw CommandError("Unable to obtain '" + responseName_ +
+        throw CommandError("Unable to obtain '" + responseName +
                            "' response");
     co_return std::move(*result);
 }

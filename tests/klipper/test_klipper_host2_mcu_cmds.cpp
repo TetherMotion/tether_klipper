@@ -155,10 +155,42 @@ struct Fixture {
     {
         makeMcu();
         mcu_->connectMcu();
-        ASSERT_TRUE(pumpUntil([this] {
-            return mcu_->serial().isConnected() &&
-                   sync_->estFreq() != 0.;
-        }));
+        // Clocksync connect chain is reactor-timer paced (upstream
+        // reactor.pause(+0.050) x8); interleave reactor.pause() to
+        // dispatch the timers while busy-waiting.  Advance the device
+        // clock with real elapsed time each iteration — KlipperDevice's
+        // clock is manual, and without it every get_clock sample reads
+        // the same ticks so the freq regression collapses to 0.
+        double lastT = reactor.monotonic();
+        bool finished = false;
+        for (int i = 0; i < 400 && !finished; ++i) {
+            dev_->pump();
+            mcu_->serial().pump();
+            finished = mcu_->serial().isConnected() &&
+                       sync_->connectFinished();
+            if (!finished)
+                reactor.pause(reactor.monotonic() + 0.003);
+            const double now = reactor.monotonic();
+            dev_->advanceClock(static_cast<uint32_t>(
+                (now - lastT) *
+                static_cast<double>(dev_->clock().frequency())));
+            lastT = now;
+        }
+        if (!finished)
+            FAIL() << "connectMcu timed out";
+        // finishConnect() fires one immediate get_clock; drain its
+        // response now so it cannot land mid-test and overwrite a
+        // manual setClockEst() pin via handleClock.
+        for (int i = 0; i < 20; ++i) {
+            dev_->pump();
+            mcu_->serial().pump();
+            reactor.pause(reactor.monotonic() + 0.001);
+            const double now = reactor.monotonic();
+            dev_->advanceClock(static_cast<uint32_t>(
+                (now - lastT) *
+                static_cast<double>(dev_->clock().frequency())));
+            lastT = now;
+        }
     }
 };
 
@@ -562,6 +594,225 @@ TEST(McuCommands, FileoutputQueryReturnsDummyResponse)
     // DummyResponse completes without touching the wire.
     ASSERT_TRUE(f.pumpUntil([&] { return task.done(); }));
     EXPECT_NO_THROW(task.await_resume());
+}
+
+// ===========================================================================
+// R5d — command/query wrapper parity: oid matching, retry exhaustion,
+//        wait_ack gating, wire bytes
+// ===========================================================================
+
+TEST(McuCommands, OidMismatchedResponseDoesNotSatisfyWaiter)
+{
+    Fixture f;
+    f.connectMcu();
+
+    // Upstream handlers key on (name, params['oid']): the first reply
+    // carries the wrong oid and must be ignored; the retry's reply with
+    // the matching oid completes the query.
+    int calls = 0;
+    f.dev_->onCommand("stepper_get_position oid=%c",
+                      [&](const std::vector<protocol::ParamValue>&) {
+                          ++calls;
+                          const int replyOid = (calls == 1) ? 6 : 5;
+                          f.dev_->sendResponse(
+                              "stepper_position oid=%c pos=%i",
+                              {intParam(replyOid), intParam(1234)});
+                      });
+
+    Task<ResponseParams> task;
+    bool threw = false;
+    f.reactor.registerCallback([&](double) {
+        auto q = f.mcu_->lookupQueryCommand(
+            "stepper_get_position oid=%c",
+            "stepper_position oid=%c pos=%i", uint8_t{5});
+        task = q.send({intParam(5)});
+    });
+    f.reactor.pause(f.reactor.monotonic() + 0.001);
+    ASSERT_TRUE(f.pumpUntil([&] { return task.done(); }));
+    ResponseParams params;
+    try {
+        params = task.await_resume();
+    } catch (...) {
+        threw = true;
+    }
+    EXPECT_FALSE(threw);
+    EXPECT_EQ(calls, 2);
+    ASSERT_TRUE(params.items.count("pos"));
+}
+
+TEST(McuCommands, OidLessWaiterRejectsOidResponse)
+{
+    Fixture f;
+    f.connectMcu();
+
+    // Upstream dispatch key is (name, params['oid']): a query registered
+    // without an oid never matches an oid-carrying response, so all
+    // retries are resent and the query ultimately fails.
+    int calls = 0;
+    f.dev_->onCommand("stepper_get_position oid=%c",
+                      [&](const std::vector<protocol::ParamValue>&) {
+                          ++calls;
+                          f.dev_->sendResponse(
+                              "stepper_position oid=%c pos=%i",
+                              {intParam(5), intParam(77)});
+                      });
+
+    Task<ResponseParams> task;
+    f.reactor.registerCallback([&](double) {
+        auto q = f.mcu_->lookupQueryCommand(
+            "stepper_get_position oid=%c",
+            "stepper_position oid=%c pos=%i");  // oid = nullopt
+        task = q.send({intParam(5)});
+    });
+    f.reactor.pause(f.reactor.monotonic() + 0.001);
+    // 1 initial send + 5 retries, backoff .01/.02/.04/.08/.16/.32 -> ~0.63s.
+    ASSERT_TRUE(f.pumpUntil([&] { return task.done(); }, 4000));
+    bool gotExpectedError = false;
+    try {
+        task.await_resume();
+    } catch (const CommandError& e) {
+        gotExpectedError =
+            std::string(e.what()).find(
+                "Unable to obtain 'stepper_position' response") !=
+            std::string::npos;
+    }
+    EXPECT_TRUE(gotExpectedError);
+    EXPECT_EQ(calls, 6);
+}
+
+TEST(McuCommands, OidLessHandlerMissesOidResponse)
+{
+    Fixture f;
+    f.connectMcu();
+
+    // Same exact-key rule for registered handlers: an oid-less
+    // subscription must not observe oid-carrying responses (upstream
+    // handlers.get((name, oid), handle_default) has no fallback).
+    int generic = 0, specific = 0;
+    f.mcu_->serial().registerResponse(
+        [&](const ResponseParams&) { ++generic; },
+        "stepper_position", std::nullopt);
+    f.mcu_->serial().registerResponse(
+        [&](const ResponseParams&) { ++specific; },
+        "stepper_position", uint8_t{7});
+
+    ASSERT_TRUE(f.dev_->sendResponse(
+        "stepper_position oid=%c pos=%i", {intParam(7), intParam(42)}));
+    f.pumpUntil([&] { return specific == 1; });
+    EXPECT_EQ(generic, 0);
+    EXPECT_EQ(specific, 1);
+}
+
+TEST(McuCommands, UnmatchedResponseNameDoesNotSatisfyWaiter)
+{
+    Fixture f;
+    f.connectMcu();
+
+    // A response with a different name must never satisfy the waiter.
+    f.dev_->onCommand("get_uptime",
+                      [&](const std::vector<protocol::ParamValue>&) {
+                          f.dev_->sendResponse(
+                              "stats count=%u sum=%u sumsq=%u",
+                              {intParam(1), intParam(2), intParam(3)});
+                      });
+
+    Task<ResponseParams> task;
+    f.reactor.registerCallback([&](double) {
+        auto q = f.mcu_->lookupQueryCommand(
+            "get_uptime", "uptime high=%u clock=%u");
+        task = q.send();
+    });
+    f.reactor.pause(f.reactor.monotonic() + 0.001);
+    ASSERT_TRUE(f.pumpUntil([&] { return task.done(); }, 4000));
+    EXPECT_THROW(task.await_resume(), CommandError);
+}
+
+TEST(McuCommands, WaitAckDefersRetryUntilTailTransmitted)
+{
+    Fixture f;
+    f.connectMcu();
+
+    // A query whose req_clock is gated far in the future must not be
+    // duplicated by retries: upstream raw_send_wait_ack blocks until the
+    // tail command is actually transmitted, so only one copy reaches the
+    // device even though the retry timers fire meanwhile.
+    int calls = 0;
+    f.dev_->onCommand("stepper_get_position oid=%c",
+                      [&](const std::vector<protocol::ParamValue>&) {
+                          ++calls;
+                          // Respond so the query completes on first try.
+                          f.dev_->sendResponse(
+                              "stepper_position oid=%c pos=%i",
+                              {intParam(5), intParam(9)});
+                      });
+
+    // Pin the clock estimate; req_clock = nowClock + 200ms of ticks.
+    auto& serial = f.mcu_->serial();
+    serial.setClockEst(1.0e6, f.reactor.monotonic(), 0);
+    const int64_t nowClock =
+        clockFromTime(serial.clockEstimate(), f.reactor.monotonic());
+    const int64_t reqClock = nowClock + 500000;  // +0.5s at 1e6 tps
+
+    Task<ResponseParams> task;
+    f.reactor.registerCallback([&](double) {
+        auto q = f.mcu_->lookupQueryCommand(
+            "stepper_get_position oid=%c",
+            "stepper_position oid=%c pos=%i", uint8_t{5});
+        task = q.send({intParam(5)}, 0, reqClock, true);
+    });
+    f.reactor.pause(f.reactor.monotonic() + 0.001);
+    // Well past the first retry delay (10ms) but before req_clock
+    // (released ~0.15s early per MIN_REQTIME_DELTA -> still gated at
+    // +0.05s for a +0.5s req_clock).
+    f.advance(0.05);
+    EXPECT_EQ(calls, 0);   // gated: nothing transmitted yet
+    // Cross req_clock: exactly one transmission, response completes.
+    ASSERT_TRUE(f.pumpUntil([&] { return task.done(); }, 4000));
+    EXPECT_EQ(calls, 1);
+    EXPECT_NO_THROW(task.await_resume());
+}
+
+TEST(McuCommands, EncodeMessageWireBytesGolden)
+{
+    Fixture f;
+    f.connectMcu();
+
+    auto& serial = f.mcu_->serial();
+    auto bytes = [&](const std::string& fmt,
+                     const std::vector<protocol::ParamValue>& params) {
+        return serial.encodeMessage(fmt, params);
+    };
+
+    // get_uptime: msgid-only message. msgid is looked up dynamically
+    // (registration order dependent); <96 encodes as a single VLQ byte.
+    const auto upid = f.dict_.lookupCommand("get_uptime");
+    ASSERT_TRUE(upid.has_value());
+    ASSERT_LT(*upid, 96);
+    EXPECT_EQ(bytes("get_uptime", {}),
+              std::vector<uint8_t>{static_cast<uint8_t>(*upid)});
+
+    // allocate_oids count=3: msgid + one 1-byte param VLQ (3 -> 0x03).
+    const auto aoid = f.dict_.lookupCommand("allocate_oids count=%c");
+    ASSERT_TRUE(aoid.has_value());
+    ASSERT_LT(*aoid, 96);
+    EXPECT_EQ(bytes("allocate_oids count=%c", {intParam(3)}),
+              (std::vector<uint8_t>{static_cast<uint8_t>(*aoid), 0x03}));
+
+    // queue_step oid=2 interval=1000 count=5 add=-3:
+    //   oid %c   = 2    -> 0x02
+    //   interval %u = 1000 -> 2-byte VLQ {0x87, 0x68}
+    //   count %hu = 5    -> 0x05
+    //   add %hi = -3     -> 1-byte VLQ 0x7D
+    //   msgid looked up dynamically (<96 assumed by dict size).
+    const auto qsid = f.dict_.lookupCommand(
+        "queue_step oid=%c interval=%u count=%hu add=%hi");
+    ASSERT_TRUE(qsid.has_value());
+    ASSERT_LT(*qsid, 96);
+    EXPECT_EQ(bytes("queue_step oid=%c interval=%u count=%hu add=%hi",
+                    {intParam(2), intParam(1000), intParam(5),
+                     intParam(-3)}),
+              (std::vector<uint8_t>{static_cast<uint8_t>(*qsid), 0x02,
+                                    0x87, 0x68, 0x05, 0x7D}));
 }
 
 // ===========================================================================

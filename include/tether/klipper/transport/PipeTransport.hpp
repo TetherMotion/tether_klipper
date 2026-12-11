@@ -45,6 +45,13 @@ struct PipeTransportConfig {
      *        pipe paths (/dev/rpmsg_*, /tmp/klipper_host_*).
      */
     bool noTermios = false;
+    /**
+     * @brief Deassert RTS immediately after opening the serial device.
+     *        Upstream serialhdl.connect_uart sets `serial_dev.rts` from
+     *        MCU lookup_attach_uart_rts() — false for 'cheetah' restart
+     *        method so the stateful bootloader is not triggered on attach.
+     */
+    bool deassertRts = false;
 };
 
 /**
@@ -64,6 +71,13 @@ public:
     size_t available() const override;
     size_t read(uint8_t* out, size_t maxLen, bool canBlock = false) override;
     int nativeReadFd() const override;
+    const std::string* serialDevicePath() const override {
+        // Raw-fd mode and noTermios (klipper_host pipes) are not UARTs.
+        if (config_.noTermios || config_.devicePath.empty())
+            return nullptr;
+        return &config_.devicePath;
+    }
+    uint32_t serialBaud() const override { return config_.baudRate; }
 
 private:
     PipeTransportConfig config_;

@@ -853,9 +853,12 @@ struct HomingFixture {
         const double mt0 = reactor.monotonic();
         const uint64_t ck0 = dev_->clock().ticks64();
         mcu_->connectMcu();
+        // pump() ends with reactor.pause(dt) which dispatches the
+        // reactor-timer-paced clocksync connect chain (upstream
+        // reactor.pause(+0.050) x8); wait for it to finish, then settle.
         pumpUntil([this] {
             return mcu_->serial().isConnected() &&
-                   sync_->estFreq() != 0.;
+                   sync_->connectFinished();
         });
         // Settle: let periodic get_clock samples refine estFreq.
         for (int i = 0; i < 2500; ++i)

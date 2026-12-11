@@ -100,6 +100,9 @@ public:
     /**@return The baud rate. */
     uint32_t baudRate() const { return baudRate_; }
 
+    const std::string* serialDevicePath() const override { return &port_; }
+    uint32_t serialBaud() const override { return baudRate_; }
+
 private:
     std::unique_ptr<tether::io::ISerialDriver> driver_;
     std::string port_;

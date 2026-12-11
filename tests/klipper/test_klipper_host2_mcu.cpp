@@ -23,6 +23,7 @@
 #include "tether/klipper/config/StandardCommands.hpp"
 #include "tether/klipper/device/KlipperDevice.hpp"
 #include "tether/klipper/protocol/CommandTable.hpp"
+#include "tether/utils/Crc.hpp"
 
 #include <memory>
 #include <string>
@@ -130,10 +131,41 @@ struct Fixture {
     {
         makeMcu();
         mcu_->connectMcu();
-        ASSERT_TRUE(pumpUntil([this] {
-            return mcu_->serial().isConnected() &&
-                   sync_->estFreq() != 0.;
-        }));
+        // The clocksync connect chain is reactor-timer paced (upstream
+        // reactor.pause(+0.050) before each of 8 get_clock exchanges), so
+        // pumpUntil alone never advances it — interleave reactor.pause()
+        // which dispatches timers while busy-waiting real time. Advance
+        // the device clock with real elapsed time like a real MCU (the
+        // device clock is manual; without this every get_clock sample
+        // reads 0 and the regression correctly estimates freq=0).
+        double lastT = reactor.monotonic();
+        bool finished = false;
+        for (int i = 0; i < 400 && !finished; ++i) {
+            const double now = reactor.monotonic();
+            dev_->advanceClock(static_cast<uint32_t>(
+                dev_->clock().frequency() * (now - lastT)));
+            lastT = now;
+            dev_->pump();
+            mcu_->serial().pump();
+            finished = mcu_->serial().isConnected() &&
+                       sync_->connectFinished();
+            if (!finished)
+                reactor.pause(reactor.monotonic() + 0.003);
+        }
+        if (!finished)
+            FAIL() << "connectMcu timed out";
+        // finishConnect() fires one immediate get_clock; drain its
+        // response so it cannot land mid-test and overwrite a manual
+        // setClockEst() pin via handleClock.
+        for (int i = 0; i < 20; ++i) {
+            const double now = reactor.monotonic();
+            dev_->advanceClock(static_cast<uint32_t>(
+                dev_->clock().frequency() * (now - lastT)));
+            lastT = now;
+            dev_->pump();
+            mcu_->serial().pump();
+            reactor.pause(reactor.monotonic() + 0.001);
+        }
     }
 };
 
@@ -294,6 +326,61 @@ TEST(McuConnectFlow, RestartCmdsAndInitCmdsSeparated) {
     f.printer.sendEvent("klippy:connect");
     ASSERT_TRUE(f.pumpUntil([&] { return f.dev_->isConfigFinalized(); }));
     SUCCEED();
+}
+
+TEST(McuConnectFlow, BoardAliasesExpandExactlyOnceOnWire) {
+    // R5: [board_pins] aliases must be expanded exactly once when config
+    // commands are finalized — the same update_command pass upstream
+    // mcu.py applies to config/restart/init command lists.  Stepper,
+    // endstop, and fan (pwm_out) commands exercise the '_pin=' and ' pin='
+    // rewrite forms.  The device stores the CRC from finalize_config,
+    // which the host computes over the *expanded* command text: a
+    // matching CRC proves the wire carried expanded names, and a second
+    // expansion pass would have thrown (active_pins alias conflict), so
+    // equality also proves exactly-once.
+    Fixture f("[mcu]\nserial = /tmp/klipper_host_test\n"
+              "[board_pins]\n"
+              "aliases = STEPPER_X_STEP=PC0, STEPPER_X_DIR=PC1, "
+              "ENDSTOP_X=PA5, FAN_PIN=PB7\n");
+    f.connectMcu();
+    {
+        // board_pins resolves aliases against registered chips, so it is
+        // applied after the MCU identifies (upstream load order has
+        // board_pins before [mcu], but the alias table only needs to be
+        // populated before finalize_config).
+        auto tracking = std::make_shared<ConfigAccessTracking>();
+        ConfigWrapper bpConfig(&f.printer, &f.fileconfig_, tracking,
+                                "board_pins");
+        auto aliases = std::make_shared<PrinterBoardAliases>(bpConfig);
+        (void)aliases;
+    }
+    for (int i = 0; i < 4; ++i)
+        f.mcu_->createOid();
+    f.mcu_->addConfigCmd(
+        "config_stepper oid=0 step_pin=STEPPER_X_STEP "
+        "dir_pin=STEPPER_X_DIR invert_step=0 step_pulse_ticks=100");
+    f.mcu_->addConfigCmd("config_endstop oid=1 pin=ENDSTOP_X pull_up=1");
+    f.mcu_->addConfigCmd(
+        "config_pwm_out oid=2 pin=FAN_PIN cycle_ticks=1000 value=128 "
+        "default_value=0 max_duration=0");
+    f.mcu_->addConfigCmd("config_digital_out oid=3 pin=FAN_PIN "
+                         "value=1 default_value=0 max_duration=0");
+    f.printer.sendEvent("klippy:connect");
+    ASSERT_TRUE(f.pumpUntil([&] { return f.dev_->isConfigFinalized(); }));
+
+    const std::string expected =
+        "allocate_oids count=4\n"
+        "config_stepper oid=0 step_pin=PC0 dir_pin=PC1 invert_step=0 "
+        "step_pulse_ticks=100\n"
+        "config_endstop oid=1 pin=PA5 pull_up=1\n"
+        "config_pwm_out oid=2 pin=PB7 cycle_ticks=1000 value=128 "
+        "default_value=0 max_duration=0\n"
+        "config_digital_out oid=3 pin=PB7 value=1 default_value=0 "
+        "max_duration=0";
+    const uint32_t expectedCrc = EtherCAT::Utils::crc32(
+        reinterpret_cast<const uint8_t*>(expected.data()),
+        expected.size()) & 0xffffffffu;
+    EXPECT_EQ(f.dev_->configCrc(), expectedCrc);
 }
 
 // -- Command helpers ------------------------------------------------------------

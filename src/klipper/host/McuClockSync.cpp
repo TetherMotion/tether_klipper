@@ -44,6 +44,10 @@ void McuClockSync::connect(McuSerial& serial)
     serial_ = &serial;
     mcuFreq_ = serial.getConstantFloat("CLOCK_FREQ");
     connectSyncCount_ = 0;
+    if (connectStepTimer_) {
+        reactor_.unregisterTimer(connectStepTimer_);
+        connectStepTimer_.reset();
+    }
     connectStepUptime();
 }
 
@@ -83,13 +87,24 @@ void McuClockSync::connectStepUptime()
 
 void McuClockSync::connectStepClock()
 {
-    // Upstream runs 8 synchronous get_clock exchanges to seed the
-    // regression (resetting last_prediction_time before each); here each
-    // response drives the next exchange.
     if (connectSyncCount_ >= 8) {
         finishConnect();
         return;
     }
+    // Upstream reactor.pause(+0.050) before each get_clock exchange so the
+    // 8 regression seeds span ~400ms; firing them back-to-back would seed
+    // time_variance on a ~0ms window and produce a noisy initial freq.
+    connectStepTimer_ = reactor_.registerTimer(
+        [this](double) {
+            connectStepTimer_.reset();
+            sendConnectGetClock();
+            return Reactor::NEVER;
+        },
+        reactor_.monotonic() + 0.050);
+}
+
+void McuClockSync::sendConnectGetClock()
+{
     ++connectSyncCount_;
     lastPredictionTime_ = -9999.;
     if (getenv("HOMING_DEBUG"))
@@ -124,6 +139,7 @@ void McuClockSync::finishConnect()
             return t + kClockQueryInterval;
         },
         reactor_.monotonic());
+    onConnectFinished();
 }
 
 void McuClockSync::getClockEvent(double eventtime)
@@ -196,6 +212,10 @@ void McuClockSync::handleClock(const StatusMap& params)
     if (sentTime <= 0.)
         return; // unknown sent_time (retransmit) — upstream early-out
 
+    // Upstream updates min_half_rtt for every valid sent_time sample
+    // BEFORE the outlier filter — rejected samples still count.
+    updateBestRtt(sentTime, receiveTime);
+
     if (!updateRegression(sentTime, clock))
         return; // outlier
 
@@ -209,7 +229,6 @@ void McuClockSync::handleClock(const StatusMap& params)
                      estFreq_);
     serial_->setClockEst(newFreq, timeAvg_ + kTransmitExtra,
                          static_cast<int64_t>(clockAvg_ - 3. * predStddev));
-    updateBestRtt(sentTime, receiveTime);
     estSampleTime_ = timeAvg_ + minHalfRtt_;
     estClock_ = clockAvg_;
     estFreq_ = newFreq;
@@ -295,18 +314,17 @@ SecondaryMcuClockSync::SecondaryMcuClockSync(Reactor& reactor,
 void SecondaryMcuClockSync::connect(McuSerial& serial)
 {
     McuClockSync::connect(serial);
+    // Upstream sets clock_adj=(0, mcu_freq) here and computes the real
+    // offset in calibrate_clock AFTER ClockSync.connect's synchronous
+    // regression completes. host2's connect is async, so the offset
+    // computation is deferred to onConnectFinished().
     clockAdjOffset_ = 0.;
     clockAdjFreq_ = mcuFreq_;
+}
+
+void SecondaryMcuClockSync::onConnectFinished()
+{
     const double curtime = reactor_.monotonic();
-    // Upstream computes these after ClockSync.connect completes; our
-    // connect is async, so defer calibration until the regression is
-    // seeded — done lazily on first calibrateClock call from callers.
-    // For parity with upstream we schedule calibration once connected:
-    // connectStepClock chain ends in finishConnect (base), so hook it by
-    // wrapping: perform calibration when the first 'clock' response has
-    // been processed. Simplest faithful-enough approach: calibrate now
-    // using current (pre-sync) estimates — upstream does the same thing
-    // immediately after its synchronous connect.
     const double mainPrintTime = mainSync_.estimatedPrintTime(curtime);
     const double localPrintTime = estimatedPrintTime(curtime);
     clockAdjOffset_ = mainPrintTime - localPrintTime;

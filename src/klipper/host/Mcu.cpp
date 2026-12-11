@@ -4,12 +4,14 @@
  */
 
 #include "tether/klipper/host/Mcu.hpp"
+#include "tether/klipper/host/HubPowerControl.hpp"
 #include "tether/klipper/host/McuAdc.hpp"
 #include "tether/klipper/host/McuDigitalOut.hpp"
 #include "tether/klipper/host/McuEndstop.hpp"
 #include "tether/klipper/host/McuPwm.hpp"
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/ModuleRegistry.hpp"
+#include "tether/klipper/host/SerialLineControl.hpp"
 #include "tether/klipper/host/Errors.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
 #include "tether/utils/Crc.hpp"
@@ -17,12 +19,14 @@
 #include "tether/klipper/transport/PipeTransport.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <exception>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
+#include <thread>
 #include <unistd.h>
 
 namespace tether::klipper::host {
@@ -124,6 +128,10 @@ Mcu::Mcu(ConfigWrapper& config, std::shared_ptr<McuClockSync> clocksync,
             pc.noTermios = true;
         } else {
             pc.baudRate = static_cast<uint32_t>(baud_);
+            // Upstream connect_uart passes lookup_attach_uart_rts() to the
+            // serial handle: RTS deasserted for 'cheetah' so the stateful
+            // bootloader is not triggered on attach.
+            pc.deassertRts = !lookupAttachUartRts();
         }
         transport = std::make_shared<transport::PipeTransport>(pc);
     }
@@ -869,11 +877,15 @@ void Mcu::restartViaCommand()
     if (resetCmd_.empty()) {
         printer_->log("Attempting MCU '" + name_ + "' config_reset command");
         forceLocalShutdown();
+        // Upstream reactor.pause(+0.015) between shutdown and send, and
+        // again before disconnect (host2 runs synchronously: sleep_for).
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
         serial_->sendCommandLine(configResetCmd_);
     } else {
         printer_->log("Attempting MCU '" + name_ + "' reset command");
         serial_->sendCommandLine(resetCmd_);
     }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
     serial_->disconnect();
 }
 
@@ -881,21 +893,42 @@ void Mcu::restartArduino()
 {
     printer_->log("Attempting MCU '" + name_ + "' reset");
     serial_->disconnect();
-    // TODO(KLIPPY): stk500v2_leave serial toggle (serialhdl.arduino_reset).
+    // Upstream serialhdl.arduino_reset: DTR toggle at 2400 baud on a
+    // transient handle. Non-UART transports have no device path and skip.
+    if (auto* devPath = serial_->serialDevicePath()) {
+        if (!SerialLineControl::arduinoReset(*devPath))
+            printer_->log("Unable to open serial port '" + *devPath +
+                          "' for MCU '" + name_ + "' reset");
+    }
 }
 
 void Mcu::restartCheetah()
 {
     printer_->log("Attempting MCU '" + name_ + "' Cheetah-style reset");
     serial_->disconnect();
-    // TODO(KLIPPY): cheetah_reset RTS/DTR toggle (serialhdl.cheetah_reset).
+    // Upstream serialhdl.cheetah_reset: RTS/DTR dance at 2400 baud.
+    if (auto* devPath = serial_->serialDevicePath()) {
+        if (!SerialLineControl::cheetahReset(*devPath))
+            printer_->log("Unable to open serial port '" + *devPath +
+                          "' for MCU '" + name_ + "' reset");
+    }
 }
 
 void Mcu::restartRpiUsb()
 {
     printer_->log("Attempting MCU '" + name_ + "' reset via rpi usb power");
     serial_->disconnect();
-    // TODO(KLIPPY): chelper.run_hub_ctrl power toggle.
+    // Upstream chelper.run_hub_ctrl(0/1): power-cycle hub port 2. Upstream
+    // reactor.pause(2s) yields cooperatively; host2 runs this synchronously
+    // so the delay is a blocking sleep — the wall-clock timing is identical
+    // and the reactor is already tearing down for the restart.
+    if (!setUsbHubPortPower(false))
+        printer_->log("Unable to disable USB hub port power for MCU '" +
+                      name_ + "'");
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    if (!setUsbHubPortPower(true))
+        printer_->log("Unable to enable USB hub port power for MCU '" +
+                      name_ + "'");
 }
 
 void Mcu::firmwareRestart(bool force)

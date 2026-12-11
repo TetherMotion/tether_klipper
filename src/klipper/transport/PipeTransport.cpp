@@ -44,6 +44,16 @@ bool PipeTransport::open() {
             KLIPPER_LOG_ERROR("PipeTransport: failed to open serial device: " + config_.devicePath);
             return false;
         }
+        if (config_.deassertRts) {
+            // Upstream connect_uart opens with rts=False for 'cheetah' so
+            // the bootloader is not triggered. Line state is per-tty, so
+            // applying it on the driver fd persists on the dup below.
+            int status = 0;
+            if (::ioctl(driver->fd(), TIOCMGET, &status) == 0) {
+                status &= ~TIOCM_RTS;
+                ::ioctl(driver->fd(), TIOCMSET, &status);
+            }
+        }
         int fd = ::dup(driver->fd());
         driver.reset();  // closes the original fd; our dup remains valid
         if (fd < 0) {

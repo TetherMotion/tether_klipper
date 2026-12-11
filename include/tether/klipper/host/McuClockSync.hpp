@@ -89,6 +89,9 @@ public:
     // -- misc ------------------------------------------------------------------
     virtual int64_t clock32ToClock64(uint32_t clock32) const;
     virtual bool isActive() const { return queriesPending_ <= 4; }
+    /// True once the connect sequence finished (upstream returns from
+    /// ClockSync.connect): periodic get_clock timer registered.
+    bool connectFinished() const { return static_cast<bool>(clockTimer_); }
     virtual std::string dumpDebug() const;
     virtual std::string stats() const;
     /// Upstream calibrate_clock(print_time, eventtime).
@@ -130,9 +133,14 @@ protected:
 
     // Connect sequencing state.
     int connectSyncCount_ = 0;
+    TimerHandle connectStepTimer_;
     void connectStepUptime();
     void connectStepClock();
+    void sendConnectGetClock();
     void finishConnect();
+    /// Hook run after the connect sequence completes (upstream SecondarySync
+    /// computes clock_adj only after ClockSync.connect finishes).
+    virtual void onConnectFinished() {}
 };
 
 /// Upstream SecondarySync: MCU whose clock is slaved to the primary MCU.
@@ -142,6 +150,7 @@ public:
 
     void connect(McuSerial& serial) override;
     void connectFile(McuSerial& serial, bool pace = false) override;
+    void onConnectFinished() override;
 
     int64_t printTimeToClock(double printTime) const override;
     double clockToPrintTime(int64_t clock) const override;

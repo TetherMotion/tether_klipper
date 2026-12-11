@@ -185,6 +185,18 @@ foreach(_tgt IN LISTS _variants)
                 " be compatible with real klippy hosts")
     endif()
 
+    # libusb-1.0 for the rpi_usb MCU restart method (upstream hub-ctrl).
+    # Optional: without it setUsbHubPortPower() is a stub returning false.
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIBUSB1 QUIET libusb-1.0)
+    endif()
+    if(LIBUSB1_FOUND)
+        target_include_directories(${_tgt} PRIVATE ${LIBUSB1_INCLUDE_DIRS})
+        target_link_libraries(${_tgt} PRIVATE ${LIBUSB1_LIBRARIES})
+        target_compile_definitions(${_tgt} PRIVATE TETHER_HAVE_LIBUSB=1)
+    endif()
+
     if(TETHER_ENABLE_KLIPPER_JSON)
         target_include_directories(${_tgt} PRIVATE ${GLAZE_PATH}/include)
         target_compile_definitions(${_tgt} PRIVATE TETHER_ENABLE_KLIPPER_JSON=1)

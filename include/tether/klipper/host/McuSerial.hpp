@@ -30,6 +30,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -54,6 +55,12 @@ struct OutboundMessage {
     int64_t minClock = 0;
     int64_t reqClock = 0;
     uint32_t cmdQueue = 0;
+    // ResponseWaiter owner tracking (0 = untracked): upstream
+    // raw_send_wait_ack blocks until the tail command is transmitted
+    // before a query retry may resend; retryOwner/retrySeq identify the
+    // queued copy so flushOutgoing can mark the attempt's tail sent.
+    uint64_t retryOwner = 0;
+    uint64_t retrySeq = 0;
 };
 
 class McuSerial {
@@ -87,6 +94,16 @@ public:
     void disconnect();
     bool isConnected() const { return connected_; }
     const std::string& mcuName() const { return mcuName_; }
+
+    /// Serial device path for upstream serialhdl line-control sequences
+    /// (stk500v2_leave / *_reset), or nullptr for non-UART transports.
+    const std::string* serialDevicePath() const {
+        return transport_ ? transport_->serialDevicePath() : nullptr;
+    }
+    /// Configured UART baud (0 for non-serial transports).
+    uint32_t serialBaud() const {
+        return transport_ ? transport_->serialBaud() : 0;
+    }
 
     /// Called once after the dictionary is installed (upstream
     /// 'klippy:mcu_identify' is emitted by the Printer afterwards).
@@ -265,6 +282,13 @@ private:
         double sendTime = 0.;                   ///< monotonic at (re)send
         std::vector<OutboundMessage> lastContents;
         bool waitAck = true;
+        // wait_ack tracking: ownerId keys retryOwners_; tailSeq is the
+        // retrySeq of the current attempt's last queued message;
+        // tailSent flips when flushOutgoing transmits that copy.
+        uint64_t ownerId = 0;
+        uint64_t nextSeq = 0;
+        uint64_t tailSeq = 0;
+        bool tailSent = false;
     };
 
     Reactor& reactor_;
@@ -282,6 +306,12 @@ private:
         handlers_;
     // One-shot waiters (sendWithResponse).
     std::vector<std::unique_ptr<ResponseWaiter>> waiters_;
+    // ownerId -> live waiter for wait_ack tail tracking; entries are
+    // removed when the waiter completes so stale queued copies cannot
+    // dereference a destroyed waiter.
+    std::unordered_map<uint64_t, ResponseWaiter*> retryOwners_;
+    uint64_t nextOwnerId_ = 1;
+    void enqueueWaiterAttempt(ResponseWaiter& w);
     // FIFO of tagged send-times per response name.
     std::map<std::string, std::deque<double>> taggedSendTimes_;
     // Responses that arrived while no handler/waiter existed are dropped
