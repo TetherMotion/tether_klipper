@@ -11,6 +11,7 @@
 
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/Errors.hpp"
+#include "tether/klipper/host/Extruder.hpp"
 #include "tether/klipper/host/GcodeCommand.hpp"
 #include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/Kinematics.hpp"
@@ -634,15 +635,16 @@ void cmdG4(Printer* printer, GcodeCommand& gcmd)
 }
 
 /// Upstream ToolHeadCommandHelper.cmd_M400 — wait for moves to finish.
-/// NOTE: upstream wait_moves blocks the gcode coroutine; Tether's
-/// synchronous GcodeHandler cannot await, so this starts the wait task
-/// fire-and-forget (the ack is emitted when the handler returns).
-void cmdM400(Printer* printer, GcodeCommand& gcmd)
+/// Upstream blocks the gcode thread inside wait_moves (reactor.pause
+/// loop); host2 registers M400 as an async command so processCommands
+/// co_awaits the same wait, stalling the command stream identically.
+Task<void> cmdM400Task(Printer* printer, GcodeCommand& gcmd)
 {
     (void)gcmd;
     ToolHead* th = lookupToolHead(printer);
     if (th)
-        th->waitMoves();
+        co_await th->waitMovesTask();
+    co_return;
 }
 
 /// Fetch an optional float gcode parameter (present-check via params()).
@@ -724,8 +726,10 @@ void registerToolHeadCommands(Printer* printer)
         return;
     gcode->registerCommand(
         "G4", [printer](GcodeCommand& gcmd) { cmdG4(printer, gcmd); });
-    gcode->registerCommand(
-        "M400", [printer](GcodeCommand& gcmd) { cmdM400(printer, gcmd); });
+    gcode->registerAsyncCommand(
+        "M400",
+        [printer](GcodeCommand& gcmd) { return cmdM400Task(printer, gcmd); },
+        false, std::nullopt);
     gcode->registerCommand(
         "SET_VELOCITY_LIMIT",
         [printer](GcodeCommand& gcmd) {
@@ -748,6 +752,9 @@ void addPrinterObjectsToolhead(ConfigWrapper& config)
     printer->addObject("toolhead",
                        std::make_shared<ToolHead>(thConfig));
     registerToolHeadCommands(printer);
+    // Upstream toolhead.add_printer_objects: kinematics.extruder
+    // loads [extruder]/[extruderN] sections before the default modules.
+    addPrinterObjectsExtruder(config);
     // Upstream default modules (toolhead.add_printer_objects). Modules
     // whose tickets have not landed yet are skipped via hasModule.
     static const char* kDefaultModules[] = {

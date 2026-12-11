@@ -183,8 +183,10 @@ struct GmFixture {
         if (!toolhead_)
             throw std::runtime_error("toolhead missing");
 
-        if (withExtruder)
-            addPrinterObjectsExtruder(rootCfg);
+        // addPrinterObjectsToolhead loads [extruder] sections itself
+        // (upstream toolhead.add_printer_objects →
+        // kinematics.extruder.add_printer_objects).
+        (void)withExtruder;
 
         gm_ = std::dynamic_pointer_cast<GCodeMove>(
             printer->loadObject(rootCfg, "gcode_move"));
@@ -624,3 +626,4 @@ TEST(GcodeMove, StatusFields)
     ASSERT_NE(homing, nullptr);
     EXPECT_DOUBLE_EQ(listAt(*homing, 0), 0.);
 }
+

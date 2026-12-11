@@ -210,8 +210,10 @@ void GCodeMove::updateExtraAxes()
         if (valid)
             axisMap_.push_back({c, static_cast<int>(index)});
     }
-    // Upstream base_position[4:] = [0.] * (len(extra_axes) - 4)
-    basePosition_.resize(extraAxes.size());
+    // Upstream base_position[4:] = [0.] * (len(extra_axes) - 4):
+    // the first four entries are never touched, so the vector keeps at
+    // least four elements even with fewer than four extra axes.
+    basePosition_.resize(std::max<size_t>(4, extraAxes.size()), 0.);
     for (size_t i = 4; i < basePosition_.size(); ++i)
         basePosition_[i] = 0.;
     resetLastPosition();
@@ -527,8 +529,9 @@ Coord GCodeMove::getGcodePosition() const
         p[i] = lastPosition_[i] - basePosition_[i];
     if (p.size() > 3)
         p[3] /= extrudeFactor_;
-    else if (p.size() == 3)
-        p.push_back(0.); // upstream p[3] would IndexError; pad defensively
+    // Pad to XYZE like upstream's fixed four-element lists (upstream
+    // would IndexError below four entries; pad defensively instead).
+    p.resize(4, 0.);
     return p;
 }
 
