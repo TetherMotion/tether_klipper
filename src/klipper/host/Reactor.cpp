@@ -734,6 +734,17 @@ bool ReactorMutex::test() const
     return m_state->locked;
 }
 
+std::optional<ReactorMutex::Guard> ReactorMutex::tryLock()
+{
+    if (!m_state)
+        return Guard{};
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    if (m_state->locked)
+        return std::nullopt;
+    m_state->locked = true;
+    return Guard(m_state);
+}
+
 bool ReactorMutex::LockOperation::await_ready()
 {
     std::lock_guard<std::mutex> lock(m_state->mutex);

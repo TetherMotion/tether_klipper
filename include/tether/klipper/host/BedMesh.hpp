@@ -52,6 +52,7 @@ class GCodeMove;
 class Printer;
 class PrinterProbe;
 class ToolHead;
+class WebRequest;
 
 /// Upstream BedMeshError — mesh/interpolation failures.
 class BedMeshError : public std::runtime_error {
@@ -436,6 +437,9 @@ private:
     void cmdBedMeshMap(GcodeCommand& gcmd);
     void cmdBedMeshClear(GcodeCommand& /*gcmd*/);
     void cmdBedMeshOffset(GcodeCommand& gcmd);
+    /// Upstream _handle_dump_request — webhooks endpoint
+    /// "bed_mesh/dump_mesh".
+    void handleDumpRequest(WebRequest& req);
 
     Printer* printer_ = nullptr;
     GcodeDispatch* gcode_ = nullptr;

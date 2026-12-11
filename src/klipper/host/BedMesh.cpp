@@ -19,7 +19,10 @@
 #include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/GcodeMove.hpp"
 #include "tether/klipper/host/Printer.hpp"
+#include "tether/klipper/host/Probe.hpp"
+#include "tether/klipper/host/PythonLiteral.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 #include "tether/klipper/klippy/JsonValue.hpp"
 
 namespace tether::klipper::host {
@@ -438,6 +441,20 @@ StatusValue meshParamsToStatus(const MeshParams& p)
     m.items["algo"] = statusString(p.algo);
     m.items["tension"] = statusDouble(p.tension);
     return statusObject(std::move(m));
+}
+
+/// Convert one webhooks `mesh_args` StatusValue into the gcode param
+/// text form.  Strings pass through verbatim (upstream params values
+/// are used as-is); numbers/bools use their JSON repr so the typed
+/// getters parse them; lists/maps serialize to JSON, which the
+/// coordinate getters reject just like upstream's non-string values.
+std::string statusValueToParamString(const StatusValue& v)
+{
+    if (const auto* s = std::get_if<std::string>(&v.data))
+        return *s;
+    if (const auto* b = std::get_if<bool>(&v.data))
+        return *b ? "1" : "0";
+    return statusValueToJson(v);
 }
 
 } // namespace (anonymous helpers)
@@ -2535,10 +2552,17 @@ BedMesh::BedMesh(ConfigWrapper& config)
         "BED_MESH_OFFSET",
         [this](GcodeCommand& g) { cmdBedMeshOffset(g); }, false,
         "Add X/Y offsets to the mesh lookup");
-    // Upstream registers a webhooks endpoint "bed_mesh/dump_mesh"; the
-    // host2 webhooks object is not yet ported (same omission as
-    // pause_resume), so the endpoint is skipped.  dumpCalibration()
-    // remains available for a future hookup.
+    // Upstream registers a webhooks endpoint "bed_mesh/dump_mesh".
+    {
+        auto webhooksObj = printer_->lookupObject("webhooks");
+        auto* wh = dynamic_cast<Webhooks*>(webhooksObj.get());
+        if (!wh)
+            throw ConfigError(
+                "bed_mesh requires a 'webhooks' printer object");
+        wh->registerEndpoint(
+            "bed_mesh/dump_mesh",
+            [this](WebRequest& req) { handleDumpRequest(req); });
+    }
 
     // Register transform
     auto gcmObj = printer_->loadObject(config, "gcode_move");
@@ -2803,6 +2827,70 @@ void BedMesh::cmdBedMeshOffset(GcodeCommand& gcmd)
     } else {
         gcmd.responder()->respondInfo("No mesh loaded to offset");
     }
+}
+
+void BedMesh::handleDumpRequest(WebRequest& req)
+{
+    const double eventtime = printer_->reactor().monotonic();
+    StatusMap result;
+
+    StatusMap currentMesh;
+    if (zMesh_) {
+        currentMesh.items["name"] = statusString(zMesh_->profileName());
+        currentMesh.items["probed_matrix"] =
+            matrixToStatus(zMesh_->probedMatrix());
+        currentMesh.items["mesh_matrix"] =
+            matrixToStatus(zMesh_->meshMatrix());
+        currentMesh.items["mesh_params"] =
+            meshParamsToStatus(zMesh_->meshParams());
+    }
+    result.items["current_mesh"] = statusObject(std::move(currentMesh));
+    result.items["profiles"] = pmgr_->profilesStatus();
+
+    static const StatusMap kEmptyMeshArgs;
+    const StatusMap& meshArgs = req.getDict("mesh_args", &kEmptyMeshArgs);
+    std::shared_ptr<GcodeCommand> gcmd;
+    if (!meshArgs.items.empty()) {
+        ParamMap params;
+        for (const auto& [key, value] : meshArgs.items)
+            params.set(key, statusValueToParamString(value));
+        gcmd = gcode_->createGcodeCommand("", "", params);
+        // Upstream `with self.gcode.get_mutex()` around dump_calibration.
+        // The endpoint callback is synchronous, so the coroutine-style
+        // lock() cannot be used; tryLock() acquires when uncontended and
+        // reports contention instead of upstream's greenlet queue wait
+        // (see ReactorMutex::tryLock docs).
+        auto guard = gcode_->getMutex().tryLock();
+        if (!guard)
+            throw CommandError("timed out waiting for gcode mutex");
+        result.items["calibration"] = bmc_->dumpCalibration(gcmd.get());
+    } else {
+        result.items["calibration"] = bmc_->dumpCalibration();
+    }
+
+    std::array<double, 3> offsets{0., 0., 0.};
+    auto probeObj = printer_->lookupObject("probe", nullptr);
+    if (probeObj) {
+        if (auto* pprobe = dynamic_cast<PrinterProbe*>(probeObj.get()))
+            offsets = pprobe->getOffsets();
+    }
+    StatusList probeOffsets;
+    for (double v : offsets)
+        probeOffsets.items.push_back(statusDouble(v));
+    result.items["probe_offsets"] = statusArray(std::move(probeOffsets));
+
+    auto thObj = printer_->lookupObject("toolhead", nullptr);
+    if (thObj) {
+        if (auto* th = dynamic_cast<ToolHead*>(thObj.get())) {
+            const StatusMap thSts = th->getStatus(eventtime);
+            for (const char* key : {"axis_minimum", "axis_maximum"}) {
+                auto it = thSts.items.find(key);
+                if (it != thSts.items.end())
+                    result.items[key] = cloneStatusValue(it->second);
+            }
+        }
+    }
+    req.send(statusObject(std::move(result)));
 }
 
 void registerBedMeshModule(ModuleRegistry& registry)
