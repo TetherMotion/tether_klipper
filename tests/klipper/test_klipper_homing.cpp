@@ -1373,3 +1373,33 @@ TEST(PrinterHomingAPI, ProbingMoveReturnsEndstopPosition)
     EXPECT_GT(epos[0], 0.);
     EXPECT_LT(epos[0], 30.);
 }
+
+TEST(G28, NoTriggerAfterFullMovementReportsError)
+{
+    // Upstream homing_move: an endstop that never triggers produces
+    // "No trigger on <name> after full movement" once the move
+    // completes (the trsync simply expires without a trigger).
+    HomingFixture f;
+    f.toolhead = f.makeToolHead();
+    f.emu_->defaultTriggerSteps = INT64_MAX; // never fires
+
+    auto* gcode = dynamic_cast<GcodeDispatch*>(
+        f.printer->lookupObject("gcode", nullptr).get());
+    ASSERT_NE(gcode, nullptr);
+    f.printer->sendEvent("klippy:ready");
+    f.pump(0.01);
+
+    std::string out;
+    gcode->registerOutputHandler(
+        [&](const std::string& msg) { out += msg; });
+
+    gcode->processCommands({"G28 X"}, false);
+    f.runUntil([&]() {
+        auto* ph = dynamic_cast<PrinterHoming*>(
+            f.printer->lookupObject("homing", nullptr).get());
+        return ph == nullptr || !ph->homingBusy();
+    });
+
+    EXPECT_NE(out.find("No trigger on"), std::string::npos);
+    EXPECT_NE(out.find("after full movement"), std::string::npos);
+}
