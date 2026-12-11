@@ -433,25 +433,30 @@ void ControllerFan::handleConnect()
         stepperNames_ = allSteppers;
         return;
     }
-    // Upstream validates the whole list up front and reports all names.
-    std::string bad;
-    for (const auto& name : *stepperNames_) {
+    // Upstream validates the whole list up front; the error reports
+    // the full requested list (self.stepper_names), not just the bad
+    // entries.
+    bool anyBad = false;
+    for (const auto& name : *stepperNames_)
         if (std::find(allSteppers.begin(), allSteppers.end(), name) ==
             allSteppers.end()) {
-            if (!bad.empty())
-                bad += ", ";
-            bad += name;
+            anyBad = true;
+            break;
         }
-    }
-    if (!bad.empty()) {
-        std::string valid;
+    if (anyBad) {
+        std::string requested, valid;
+        for (const auto& s : *stepperNames_) {
+            if (!requested.empty())
+                requested += ", ";
+            requested += s;
+        }
         for (const auto& s : allSteppers) {
             if (!valid.empty())
                 valid += ", ";
             valid += s;
         }
         throw ConfigError(
-            "One or more of these steppers are unknown: " + bad +
+            "One or more of these steppers are unknown: " + requested +
             " (valid steppers are: " + valid + ")");
     }
 }
