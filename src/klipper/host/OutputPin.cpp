@@ -311,9 +311,10 @@ void PrinterTemplateEvaluator::setTemplate(
     const void* owner, const GcodeCommand& gcmd,
     TemplateCallback callback, FlushCallback flushCallback)
 {
-    // Upstream gcmd.get("TEMPLATE") -> None when absent; an empty value
-    // is falsy and takes the template=None (deactivate) branch.
-    const std::string tplName = gcmd.get("TEMPLATE", "");
+    // Upstream gcmd.get("TEMPLATE") — required; a missing param errors
+    // (SET_LED_TEMPLATE relies on this), while an empty value is falsy
+    // and takes the template=None (deactivate) branch.
+    const std::string tplName = gcmd.get("TEMPLATE");
     if (tplName.empty()) {
         // Upstream: template=None removes the callback's entry.
         activeTemplates_.erase(owner);
