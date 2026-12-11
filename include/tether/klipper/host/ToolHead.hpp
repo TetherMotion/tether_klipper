@@ -142,6 +142,15 @@ public:
     void dwell(double delay);
     /// Upstream flush_step_generation.
     void flushStepGeneration();
+    /**
+     * @brief Coroutine form of flush_step_generation: identical
+     *        lookahead flush, but co_awaits motion_queuing.flush_all_steps
+     *        so callers that must observe generated steps (e.g. force_move
+     *        before wiping/restoring a stepper trapq) get upstream's
+     *        blocking reactor.pause semantics instead of a deferred
+     *        fire-and-forget flush.
+     */
+    Task<void> flushStepGenerationTask();
     /// Upstream wait_moves (coroutine form).
     Task<void> waitMovesTask();
     /// PrinterObject hook — fire-and-forget start of waitMovesTask

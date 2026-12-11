@@ -646,17 +646,17 @@ private:
             printer_->lookupObject("toolhead", nullptr).get());
         if (!th)
             throw CommandError("toolhead object not available");
-        fmove->manualMove(mcuStepper, -(rotationDist + alignDist),
+        co_await fmove->manualMove(mcuStepper, -(rotationDist + alignDist),
                           moveSpeed);
-        fmove->manualMove(mcuStepper, 2. * rotationDist, moveSpeed);
-        fmove->manualMove(mcuStepper, -2. * rotationDist, moveSpeed);
-        fmove->manualMove(mcuStepper,
+        co_await fmove->manualMove(mcuStepper, 2. * rotationDist, moveSpeed);
+        co_await fmove->manualMove(mcuStepper, -2. * rotationDist, moveSpeed);
+        co_await fmove->manualMove(mcuStepper,
                           .5 * rotationDist - fullStepDist, moveSpeed);
         // Move to each full step position
         std::vector<std::pair<double, double>> times;
         double sampDist = fullStepDist;
         for (int64_t i = 0; i < 2 * fullSteps; ++i) {
-            fmove->manualMove(mcuStepper, sampDist, moveSpeed);
+            co_await fmove->manualMove(mcuStepper, sampDist, moveSpeed);
             const double startQueryTime =
                 th->getLastMoveTime() + 0.050;
             const double endQueryTime = startQueryTime + 0.050;
@@ -664,15 +664,15 @@ private:
             th->dwell(0.150);
             if (i == fullSteps - 1) {
                 // Reverse direction and test each full step again
-                fmove->manualMove(mcuStepper, .5 * rotationDist,
+                co_await fmove->manualMove(mcuStepper, .5 * rotationDist,
                                   moveSpeed);
-                fmove->manualMove(mcuStepper,
+                co_await fmove->manualMove(mcuStepper,
                                   -.5 * rotationDist + sampDist,
                                   moveSpeed);
                 sampDist = -sampDist;
             }
         }
-        fmove->manualMove(mcuStepper, .5 * rotationDist + alignDist,
+        co_await fmove->manualMove(mcuStepper, .5 * rotationDist + alignDist,
                           moveSpeed);
         co_await th->waitMovesTask();
         // Finish data collection
@@ -1440,15 +1440,15 @@ private:
         const double fullStepDist = stepDist * microsteps;
         const double rotationDist = fullSteps * fullStepDist;
         const double speed = rps * rotationDist;
-        fmove->manualMove(mcuStepper, 2 * rotationDist, speed);
+        co_await fmove->manualMove(mcuStepper, 2 * rotationDist, speed);
         co_await writeReg(0x155, 0x5e);
-        fmove->manualMove(mcuStepper, 20 * rotationDist, speed);
+        co_await fmove->manualMove(mcuStepper, 20 * rotationDist, speed);
         int64_t val = co_await readReg(0x113);
         int code = static_cast<int>(val >> 6);
         gcmd->responder()->respondInfo(
             std::format("Status: {}", statusName(code)));
         while (code == 1) {
-            fmove->manualMove(mcuStepper, 5 * rotationDist, speed);
+            co_await fmove->manualMove(mcuStepper, 5 * rotationDist, speed);
             val = co_await readReg(0x113);
             code = static_cast<int>(val >> 6);
             gcmd->responder()->respondInfo(

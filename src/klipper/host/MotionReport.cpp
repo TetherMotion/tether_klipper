@@ -361,7 +361,13 @@ void PrinterMotionReport::onConnect()
         dtrapqs_[ename] = std::make_unique<DumpTrapQ>(
             printer_, ename, asTrapper->getTrapq());
     }
-    // Lookup manual_stepper trapqs (KLIPPY later phase; none registered yet)
+    // Lookup manual_stepper trapqs (upstream lookup_objects loop)
+    for (auto& [msname, ms] : printer_->lookupObjects("manual_stepper")) {
+        auto* asTrapper = dynamic_cast<TrapqProvider*>(ms.get());
+        if (asTrapper && asTrapper->getTrapq())
+            dtrapqs_[msname] = std::make_unique<DumpTrapQ>(
+                printer_, msname, asTrapper->getTrapq());
+    }
     // Populate 'trapq' and 'steppers' in get_status result
     StatusList steppers, trapq;
     for (const auto& [name, ds] : steppers_)

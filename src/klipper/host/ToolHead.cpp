@@ -229,6 +229,12 @@ void ToolHead::flushStepGeneration()
     pendingFlush_ = motionQueuing_->flushAllSteps();
 }
 
+Task<void> ToolHead::flushStepGenerationTask()
+{
+    flushLookahead();
+    co_await motionQueuing_->flushAllSteps();
+}
+
 void ToolHead::calcPrintTime()
 {
     const double curtime = printer_->reactor().monotonic();

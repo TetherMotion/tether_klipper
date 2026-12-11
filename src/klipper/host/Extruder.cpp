@@ -26,21 +26,31 @@ namespace {
 
 ToolHead* lookupToolHead(Printer* printer)
 {
-    // Upstream lookup_object raises when the object is missing.
-    return dynamic_cast<ToolHead*>(
+    // Upstream lookup_object raises when the object is missing; a
+    // wrong-typed object is an internal error upstream (AttributeError).
+    auto* th = dynamic_cast<ToolHead*>(
         printer->lookupObject("toolhead").get());
+    if (!th)
+        throw ConfigError("toolhead object has unexpected type");
+    return th;
 }
 
 GcodeDispatch* lookupGcode(Printer* printer)
 {
-    return dynamic_cast<GcodeDispatch*>(
+    auto* g = dynamic_cast<GcodeDispatch*>(
         printer->lookupObject("gcode").get());
+    if (!g)
+        throw ConfigError("gcode object has unexpected type");
+    return g;
 }
 
 motion::MotionQueuing* lookupMotionQueuing(Printer* printer)
 {
-    return dynamic_cast<motion::MotionQueuing*>(
+    auto* mq = dynamic_cast<motion::MotionQueuing*>(
         printer->lookupObject("motion_queuing").get());
+    if (!mq)
+        throw ConfigError("motion_queuing object has unexpected type");
+    return mq;
 }
 
 } // namespace
@@ -53,10 +63,21 @@ ExtruderStepper::ExtruderStepper(ConfigWrapper& config)
 {
     printer_ = config.getPrinter();
     {
-        // upstream config.get_name().split()[-1]
+        // upstream config.get_name().split()[-1] — last
+        // whitespace-delimited token (Python split() treats any run of
+        // whitespace as one separator and ignores leading whitespace).
         const std::string& full = config.getName();
-        auto pos = full.find_last_of(' ');
-        name_ = pos == std::string::npos ? full : full.substr(pos + 1);
+        const auto isWs = [](char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+                   || c == '\v' || c == '\f';
+        };
+        size_t end = full.size();
+        while (end > 0 && isWs(full[end - 1]))
+            --end;
+        size_t start = end;
+        while (start > 0 && !isWs(full[start - 1]))
+            --start;
+        name_ = full.substr(start, end - start);
     }
     configPa_ = config.getFloatOr("pressure_advance", 0., 0.)
                     .value_or(0.);
@@ -180,9 +201,14 @@ void ExtruderStepper::setPressureAdvance(double pressureAdvance,
 void ExtruderStepper::cmdDefaultSetPressureAdvance(GcodeCommand& gcmd)
 {
     ToolHead* toolhead = lookupToolHead(printer_);
+    // Upstream accesses extruder.extruder_stepper unconditionally —
+    // a DummyExtruder (or any non-extruder axis) raises AttributeError,
+    // an internal error rather than a command error.
     auto* extruder = dynamic_cast<PrinterExtruder*>(
         toolhead->getExtruder());
-    if (extruder == nullptr || extruder->extruderStepper() == nullptr)
+    if (extruder == nullptr)
+        throw ConfigError("Active extruder does not have a stepper");
+    if (extruder->extruderStepper() == nullptr)
         throw CommandError("Active extruder does not have a stepper");
     ExtruderStepper* es = extruder->extruderStepper();
     if (es->stepper()->getTrapq() != extruder->getTrapq())

@@ -118,13 +118,15 @@ void PrinterStepperEnable::registerStepper(ConfigWrapper& config,
                                            MCUStepper* stepper)
 {
     const std::string name = stepper->getName();
+    // Upstream lookup_object('gcode') — config_error if absent.
     auto gcode = std::dynamic_pointer_cast<GcodeDispatch>(
-        printer_->lookupObject("gcode", nullptr));
-    if (gcode)
-        gcode->registerMuxCommand(
-            "SET_STEPPER_ENABLE", "STEPPER", name,
-            [this](GcodeCommand& g) { cmdSetStepperEnable(g); },
-            "Enable/disable individual stepper by name");
+        printer_->lookupObject("gcode"));
+    if (!gcode)
+        throw ConfigError("gcode object not available");
+    gcode->registerMuxCommand(
+        "SET_STEPPER_ENABLE", "STEPPER", name,
+        [this](GcodeCommand& g) { cmdSetStepperEnable(g); },
+        "Enable/disable individual stepper by name");
     auto enable =
         setupEnablePin(config.getOr("enable_pin", std::nullopt, true));
     enableLines_[name] =
@@ -135,7 +137,7 @@ bool PrinterStepperEnable::setMotorsEnable(
     const std::vector<std::string>& stepperNames, bool enable)
 {
     auto th = dynamic_cast<ToolHead*>(
-        printer_->lookupObject("toolhead", nullptr).get());
+        printer_->lookupObject("toolhead").get());
     if (!th)
         throw CommandError("toolhead not available");
     // Flush steps to ensure all auto enable callbacks invoked
@@ -144,8 +146,10 @@ bool PrinterStepperEnable::setMotorsEnable(
     bool didChange = false;
     for (const auto& stepperName : stepperNames) {
         auto it = enableLines_.find(stepperName);
+        // Upstream self.enable_lines[stepper_name] raises KeyError — an
+        // internal error (shutdown), not a command error.
         if (it == enableLines_.end())
-            throw CommandError("Unknown stepper '" + stepperName + "'");
+            throw ConfigError("Unknown stepper '" + stepperName + "'");
         EnableTracking& el = *it->second;
         if (el.isMotorEnabled() == enable)
             continue;
@@ -172,7 +176,7 @@ void PrinterStepperEnable::motorOff()
     const auto names = getSteppers();
     setMotorsEnable(names, false);
     auto th = dynamic_cast<ToolHead*>(
-        printer_->lookupObject("toolhead", nullptr).get());
+        printer_->lookupObject("toolhead").get());
     if (th)
         if (auto* kin = th->getKinematics())
             kin->clearHomingState("xyz");

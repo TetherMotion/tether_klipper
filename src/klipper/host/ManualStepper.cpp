@@ -34,89 +34,20 @@ namespace {
 
 ToolHead* lookupToolHead(Printer* printer)
 {
-    return dynamic_cast<ToolHead*>(
-        printer->lookupObject("toolhead", nullptr).get());
+    // Upstream lookup_object raises config_error when absent and an
+    // AttributeError on a wrong-typed object — both are internal
+    // errors, so ConfigError (non-CommandError) is the parity class.
+    auto* th = dynamic_cast<ToolHead*>(
+        printer->lookupObject("toolhead").get());
+    if (!th)
+        throw ConfigError("toolhead object has unexpected type");
+    return th;
 }
 
 GcodeDispatch* lookupGcode(Printer* printer)
 {
     return dynamic_cast<GcodeDispatch*>(
         printer->lookupObject("gcode", nullptr).get());
-}
-
-std::string trimCopy(const std::string& s)
-{
-    const size_t b = s.find_first_not_of(" \t\n\r\f\v");
-    if (b == std::string::npos)
-        return {};
-    const size_t e = s.find_last_not_of(" \t\n\r\f\v");
-    return s.substr(b, e - b + 1);
-}
-
-std::vector<std::string> splitLines(const std::string& s)
-{
-    std::vector<std::string> out;
-    size_t pos = 0;
-    while (pos <= s.size()) {
-        const size_t nl = s.find('\n', pos);
-        if (nl == std::string::npos) {
-            out.push_back(s.substr(pos));
-            break;
-        }
-        out.push_back(s.substr(pos, nl - pos));
-        pos = nl + 1;
-    }
-    return out;
-}
-
-/// Report an async command failure the way GcodeDispatch does for a
-/// synchronous CommandError (same pattern as Probe.cpp).
-void reportAsyncCommandError(Printer& printer, GcodeDispatch& gcode,
-                             const std::string& msg)
-{
-    printer.log(msg);
-    const std::string stripped = trimCopy(msg);
-    const auto lines = splitLines(stripped);
-    if (lines.size() > 1) {
-        std::string joined;
-        for (size_t i = 0; i < lines.size(); ++i) {
-            if (i)
-                joined += '\n';
-            joined += lines[i];
-        }
-        gcode.respondInfo(joined, false);
-    }
-    gcode.respondRaw("!! " + (lines.empty() ? std::string() : lines.front()));
-    printer.sendEvent("gcode:command_error");
-}
-
-void reportAsyncInternalError(Printer& printer, GcodeDispatch& gcode,
-                              const std::string& cmdName,
-                              const std::string& msg)
-{
-    const std::string full =
-        "Internal error on command:\"" + cmdName + "\"";
-    printer.log(full);
-    printer.invokeShutdown(full);
-    printer.log(msg);
-    reportAsyncCommandError(printer, gcode, msg);
-}
-
-/// Await @p task inside a fire-and-forget reactor Task, mapping
-/// exceptions onto the synchronous-dispatcher error paths.
-Task<void> runGuarded(Task<void> task, Printer& printer,
-                      GcodeDispatch& gcode, std::string cmdName)
-{
-    try {
-        co_await task;
-        co_return;
-    } catch (const CommandError& e) {
-        reportAsyncCommandError(printer, gcode, e.what());
-        co_return;
-    } catch (const std::exception& e) {
-        reportAsyncInternalError(printer, gcode, cmdName, e.what());
-        co_return;
-    }
 }
 
 } // namespace
@@ -131,15 +62,23 @@ ManualStepper::ManualStepper(ConfigWrapper& config)
     , name_(config.getName())
 {
     // Upstream: stepper_name = self.name.split()[1] — the second
-    // whitespace-delimited token only.
-    const auto sp = name_.find(' ');
-    if (sp == std::string::npos)
+    // whitespace-delimited token (Python split() treats any run of
+    // whitespace as one separator and ignores leading whitespace).
+    const auto isWs = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+               || c == '\v' || c == '\f';
+    };
+    size_t pos = 0;
+    while (pos < name_.size() && !isWs(name_[pos]))
+        ++pos; // skip token 0
+    while (pos < name_.size() && isWs(name_[pos]))
+        ++pos; // skip separator run
+    const size_t start = pos;
+    while (pos < name_.size() && !isWs(name_[pos]))
+        ++pos;
+    if (start == pos)
         throw ConfigError("manual_stepper section requires a name");
-    const auto ep = name_.find(' ', sp + 1);
-    const std::string stepperName =
-        name_.substr(sp + 1, ep == std::string::npos
-                              ? std::string::npos
-                              : ep - sp - 1);
+    const std::string stepperName = name_.substr(start, pos - start);
 
     // Upstream: endstop_pin -> LookupRail (homing capable), else a bare
     // PrinterStepper (single MCUStepper).
@@ -185,13 +124,15 @@ ManualStepper::ManualStepper(ConfigWrapper& config)
     instantCornerV_ = 0.;
     gaxisLimitVelocity_ = gaxisLimitAccel_ = 0.;
 
-    // Register command
+    // Register command — async so STOP_ON_ENDSTOP homing moves block
+    // the g-code stream exactly like upstream's synchronous
+    // do_homing_move (manual_home -> drip_move -> drip_update_time).
     auto* gcode = lookupGcode(printer_);
     if (!gcode)
         throw ConfigError("gcode object not available");
-    gcode->registerMuxCommand(
+    gcode->registerAsyncMuxCommand(
         "MANUAL_STEPPER", "STEPPER", stepperName,
-        [this](GcodeCommand& g) { cmdManualStepper(g); },
+        [this](GcodeCommand& g) { return cmdManualStepper(g); },
         "Command a manually configured stepper");
 }
 
@@ -215,8 +156,7 @@ double ManualStepper::getLastMoveTime()
 
 void ManualStepper::flushStepGeneration()
 {
-    if (auto* th = lookupToolHead(printer_))
-        th->flushStepGeneration();
+    lookupToolHead(printer_)->flushStepGeneration();
 }
 
 Task<void> ManualStepper::dripMove(
@@ -243,10 +183,12 @@ void ManualStepper::setPosition(const Coord& newPos,
 Coord ManualStepper::calcPosition(
     const StepperPositions& stepperPositions) const
 {
-    // Upstream: [stepper_positions[self.rail.get_name()], 0., 0.]
+    // Upstream: [stepper_positions[self.rail.get_name()], 0., 0.] —
+    // a missing key is a KeyError (internal error) upstream.
     auto it = stepperPositions.find(railName_);
-    const double pos = it != stepperPositions.end() ? it->second : 0.;
-    return {pos, 0., 0.};
+    if (it == stepperPositions.end())
+        throw ConfigError("Unable to determine manual stepper position");
+    return {it->second, 0., 0.};
 }
 
 // -- ExtraAxisHandler ---------------------------------------------------------
@@ -306,8 +248,6 @@ StatusValue ManualStepper::getAxisStatus(double /*eventtime*/)
 void ManualStepper::syncPrintTime()
 {
     ToolHead* th = lookupToolHead(printer_);
-    if (!th)
-        throw CommandError("toolhead not available");
     const double printTime = th->getLastMoveTime();
     if (nextCmdTime_ > printTime)
         th->dwell(nextCmdTime_ - printTime);
@@ -320,19 +260,19 @@ void ManualStepper::doEnable(bool enable)
     std::vector<std::string> stepperNames;
     for (MCUStepper* s : steppers_)
         stepperNames.push_back(s->getName());
+    // Upstream lookup_object('stepper_enable') — config_error when
+    // absent (single-arg lookupObject throws ConfigError, mapped to
+    // the same internal-error path by the dispatcher).
     auto se = std::dynamic_pointer_cast<PrinterStepperEnable>(
-        printer_->lookupObject("stepper_enable", nullptr));
+        printer_->lookupObject("stepper_enable"));
     if (!se)
-        throw ConfigError("stepper_enable object not available");
+        throw ConfigError("stepper_enable object has unexpected type");
     se->setMotorsEnable(stepperNames, enable);
 }
 
 void ManualStepper::doSetPosition(double setpos)
 {
-    ToolHead* th = lookupToolHead(printer_);
-    if (!th)
-        throw CommandError("toolhead not available");
-    th->flushStepGeneration();
+    lookupToolHead(printer_)->flushStepGeneration();
     commandedPos_ = setpos;
     if (rail_)
         rail_->setPosition(commandedPos_, 0., 0.);
@@ -371,21 +311,23 @@ Task<void> ManualStepper::doHomingMove(double movepos, double speed,
         throw CommandError("No endstop for this manual stepper");
     homingAccel_ = accel;
     const Coord pos = {movepos, 0., 0., 0.};
+    // Upstream lookup_object('homing') — config_error when absent;
+    // a wrong-typed object is an internal error upstream (AttributeError).
     auto* phoming = dynamic_cast<PrinterHoming*>(
-        printer_->lookupObject("homing", nullptr).get());
+        printer_->lookupObject("homing").get());
     if (!phoming)
-        throw CommandError("homing object not available");
+        throw ConfigError("homing object has unexpected type");
     co_await phoming->manualHome(*this, rail_->getEndstops(), pos, speed,
                                  probePos, triggered, checkTriggered);
     syncPrintTime();
     co_return;
 }
 
-void ManualStepper::cmdManualStepper(GcodeCommand& gcmd)
+Task<void> ManualStepper::cmdManualStepper(GcodeCommand& gcmd)
 {
     if (gcmd.params().find("GCODE_AXIS") != nullptr) {
         commandWithGcodeAxis(gcmd);
-        return;
+        co_return;
     }
     if (!axisGcodeId_.empty())
         throw CommandError("Must unregister from gcode axis first");
@@ -397,6 +339,12 @@ void ManualStepper::cmdManualStepper(GcodeCommand& gcmd)
     // SET_POSITION
     if (gcmd.params().find("SET_POSITION") != nullptr) {
         const double setpos = gcmd.getFloat("SET_POSITION");
+        // Upstream set_position flushes step generation synchronously
+        // before resetting the rail/stepper position; await so queued
+        // moves become steps against the pre-reset position (the
+        // IHomingMoveTarget::setPosition path cannot co_await and keeps
+        // the deferred flushStepGeneration inside doSetPosition).
+        co_await lookupToolHead(printer_)->flushStepGenerationTask();
         doSetPosition(setpos);
     }
     // SPEED / ACCEL (upstream get_float defaults: self.velocity/self.accel)
@@ -434,17 +382,13 @@ void ManualStepper::cmdManualStepper(GcodeCommand& gcmd)
         if ((posMin_.has_value() && movepos < *posMin_)
             || (posMax_.has_value() && movepos > *posMax_))
             throw CommandError("Move out of range");
-        // Upstream blocks inside the gcode coroutine; the homing move
-        // runs as a guarded reactor task (same pattern as G28).  The
-        // command name is copied eagerly — gcmd dies with the handler.
-        auto* gcode = lookupGcode(printer_);
-        if (!gcode)
-            throw ConfigError("gcode object not available");
-        const std::string cmdName = gcmd.command();
-        pendingTasks_.push_back(runGuarded(
-            doHomingMove(movepos, speed, accel, isProbe, !isInverted,
-                         !isTry),
-            *printer_, *gcode, cmdName));
+        // Upstream do_homing_move blocks inside the g-code coroutine
+        // (manual_home -> drip_move -> drip_update_time); co_awaiting
+        // here gives identical stream-stalling semantics and lets
+        // CommandError/non-CommandError propagate through the
+        // dispatcher's standard error paths.
+        co_await doHomingMove(movepos, speed, accel, isProbe, !isInverted,
+                              !isTry);
     } else if (gcmd.params().find("MOVE") != nullptr) {
         const double movepos = gcmd.getFloat("MOVE");
         if ((posMin_.has_value() && movepos < *posMin_)
@@ -455,6 +399,7 @@ void ManualStepper::cmdManualStepper(GcodeCommand& gcmd)
     } else if (gcmd.getInt("SYNC", 0) != 0) {
         syncPrintTime();
     }
+    co_return;
 }
 
 void ManualStepper::commandWithGcodeAxis(GcodeCommand& gcmd)
@@ -462,8 +407,6 @@ void ManualStepper::commandWithGcodeAxis(GcodeCommand& gcmd)
     // Upstream looks up "gcode_move" first (raises if absent).
     printer_->lookupObject("gcode_move");
     ToolHead* th = lookupToolHead(printer_);
-    if (!th)
-        throw CommandError("toolhead not available");
     std::string gcodeAxis = gcmd.get("GCODE_AXIS");
     for (auto& c : gcodeAxis)
         c = static_cast<char>(std::toupper(

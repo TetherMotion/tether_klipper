@@ -36,10 +36,12 @@ ForceMove::ForceMove(ConfigWrapper& config)
     enableForceMove_ =
         config.getBoolOr("enable_force_move", false, true).value_or(false);
     if (enableForceMove_) {
+        // Upstream lookup_object('gcode') — config_error if absent.
         auto gcode = std::dynamic_pointer_cast<GcodeDispatch>(
-            printer_->lookupObject("gcode", nullptr));
-        if (gcode)
-            gcode->registerCommand(
+            printer_->lookupObject("gcode"));
+        if (!gcode)
+            throw ConfigError("gcode object has unexpected type");
+        gcode->registerCommand(
                 "SET_KINEMATIC_POSITION",
                 [this](GcodeCommand& g) { cmdSetKinematicPosition(g); },
                 false, "Force a low-level kinematic position");
@@ -59,19 +61,23 @@ void ForceMove::registerStepper(ConfigWrapper& /*config*/,
 {
     const std::string name = stepper->getName();
     steppers_[name] = stepper;
-    // Reuse mux helper args checks
+    // Reuse mux helper args checks — upstream lookup_object('gcode')
+    // raises config_error when absent.
     auto gcode = std::dynamic_pointer_cast<GcodeDispatch>(
-        printer_->lookupObject("gcode", nullptr));
+        printer_->lookupObject("gcode"));
     if (!gcode)
-        return;
-    gcode->registerMuxCommand(
+        throw ConfigError("gcode object has unexpected type");
+    // Async mux commands: manual_move co_awaits step generation, so
+    // FORCE_MOVE/STEPPER_BUZZ suspend the g-code stream exactly like
+    // upstream's synchronous flush_step_generation.
+    gcode->registerAsyncMuxCommand(
         "STEPPER_BUZZ", "STEPPER", name,
-        [this](GcodeCommand& g) { cmdStepperBuzz(g); },
+        [this](GcodeCommand& g) { return cmdStepperBuzz(g); },
         "Oscillate a given stepper to help id it");
     if (enableForceMove_)
-        gcode->registerMuxCommand(
+        gcode->registerAsyncMuxCommand(
             "FORCE_MOVE", "STEPPER", name,
-            [this](GcodeCommand& g) { cmdForceMove(g); },
+            [this](GcodeCommand& g) { return cmdForceMove(g); },
             "Manually move a stepper; invalidates kinematics");
 }
 
@@ -85,10 +91,13 @@ MCUStepper* ForceMove::lookupStepper(const std::string& name) const
 
 bool ForceMove::forceEnable(MCUStepper* stepper)
 {
+    // Upstream lookup_object('stepper_enable') raises config_error
+    // when absent; single-arg lookupObject throws ConfigError which
+    // the dispatcher maps onto the same internal-error path.
     auto se = std::dynamic_pointer_cast<PrinterStepperEnable>(
-        printer_->lookupObject("stepper_enable", nullptr));
+        printer_->lookupObject("stepper_enable"));
     if (!se)
-        return false;
+        throw ConfigError("stepper_enable object has unexpected type");
     return se->setMotorsEnable({stepper->getName()}, true);
 }
 
@@ -97,9 +106,10 @@ void ForceMove::restoreEnable(MCUStepper* stepper, bool didEnable)
     if (!didEnable)
         return;
     auto se = std::dynamic_pointer_cast<PrinterStepperEnable>(
-        printer_->lookupObject("stepper_enable", nullptr));
-    if (se)
-        se->setMotorsEnable({stepper->getName()}, false);
+        printer_->lookupObject("stepper_enable"));
+    if (!se)
+        throw ConfigError("stepper_enable object has unexpected type");
+    se->setMotorsEnable({stepper->getName()}, false);
 }
 
 std::tuple<double, double, double, double> calcMoveTime(
@@ -125,14 +135,30 @@ std::tuple<double, double, double, double> calcMoveTime(
     return {axisR, accelT, cruiseT, speed};
 }
 
-void ForceMove::manualMove(MCUStepper* stepper, double dist, double speed,
-                           double accel)
+namespace {
+
+/// Upstream lookup_object('toolhead') — config_error when absent, an
+/// internal error (AttributeError) on a wrong-typed object.
+ToolHead* lookupToolHead(Printer* printer)
 {
-    auto th = dynamic_cast<ToolHead*>(
-        printer_->lookupObject("toolhead", nullptr).get());
+    auto* th = dynamic_cast<ToolHead*>(
+        printer->lookupObject("toolhead").get());
     if (!th)
-        throw CommandError("toolhead not available");
-    th->flushStepGeneration();
+        throw ConfigError("toolhead object has unexpected type");
+    return th;
+}
+
+} // namespace
+
+Task<void> ForceMove::manualMove(MCUStepper* stepper, double dist,
+                                 double speed, double accel)
+{
+    ToolHead* th = lookupToolHead(printer_);
+    // Upstream flush_step_generation blocks until pending moves are
+    // turned into steps — must complete before the trapq swap, or the
+    // deferred flush would generate steps against the wrong
+    // kinematics/trapq and the wipe below would drop them.
+    co_await th->flushStepGenerationTask();
     auto prevSk = stepper->setStepperKinematics(stepperKinematics_,
                                                nullptr);
     auto prevTrapq = stepper->setTrapq(trapq_);
@@ -145,58 +171,59 @@ void ForceMove::manualMove(MCUStepper* stepper, double dist, double speed,
     printTime = printTime + accelT + cruiseT + accelT;
     motionQueuing_->noteMcuMovequeueActivity(printTime);
     th->dwell(accelT + cruiseT + accelT);
-    th->flushStepGeneration();
+    co_await th->flushStepGenerationTask();
     stepper->setTrapq(prevTrapq);
     stepper->setStepperKinematics(prevSk.sk, prevSk.freeFn);
     motionQueuing_->wipeTrapq(trapq_);
 }
 
-void ForceMove::cmdStepperBuzz(GcodeCommand& gcmd)
+Task<void> ForceMove::cmdStepperBuzz(GcodeCommand& gcmd)
 {
     MCUStepper* stepper = lookupStepper(gcmd.get("STEPPER"));
     printer_->log("Stepper buzz " + stepper->getName());
     const bool didEnable = forceEnable(stepper);
-    auto th = dynamic_cast<ToolHead*>(
-        printer_->lookupObject("toolhead", nullptr).get());
-    if (!th)
-        throw CommandError("toolhead not available");
+    ToolHead* th = lookupToolHead(printer_);
     double dist = kBuzzDistance, speed = kBuzzVelocity;
     if (stepper->unitsInRadians()) {
         dist = kBuzzRadiansDistance;
         speed = kBuzzRadiansVelocity;
     }
     for (int i = 0; i < 10; ++i) {
-        manualMove(stepper, dist, speed);
+        co_await manualMove(stepper, dist, speed);
         th->dwell(.050);
-        manualMove(stepper, -dist, speed);
+        co_await manualMove(stepper, -dist, speed);
         th->dwell(.450);
     }
     restoreEnable(stepper, didEnable);
+    co_return;
 }
 
-void ForceMove::cmdForceMove(GcodeCommand& gcmd)
+Task<void> ForceMove::cmdForceMove(GcodeCommand& gcmd)
 {
     MCUStepper* stepper = lookupStepper(gcmd.get("STEPPER"));
     const double distance = gcmd.getFloat("DISTANCE");
-    // Upstream get_float('VELOCITY', above=0.) — required.
+    // Upstream get_float('VELOCITY', above=0.) — required param whose
+    // value must be strictly positive (NaN passes upstream's <= check).
+    // GcodeCommand cannot express required+bounds in one call, so the
+    // bound check is inlined with upstream's exact message
+    // (pyNumStr(0.) renders "0.0").
     const double speed = gcmd.getFloat("VELOCITY");
-    if (!(speed > 0.))
-        throw CommandError("Invalid velocity");
+    if (speed <= 0.)
+        throw CommandError("Error on '" + gcmd.commandLine() +
+                           "': VELOCITY must be above 0.0");
     const double accel = gcmd.getFloat("ACCEL", 0., 0., std::nullopt,
                                        std::nullopt, std::nullopt);
     printer_->log(std::format("FORCE_MOVE {} distance={:.3f} "
                               "velocity={:.3f} accel={:.3f}",
                               stepper->getName(), distance, speed, accel));
     forceEnable(stepper);
-    manualMove(stepper, distance, speed, accel);
+    co_await manualMove(stepper, distance, speed, accel);
+    co_return;
 }
 
 void ForceMove::cmdSetKinematicPosition(GcodeCommand& gcmd)
 {
-    auto th = dynamic_cast<ToolHead*>(
-        printer_->lookupObject("toolhead", nullptr).get());
-    if (!th)
-        throw CommandError("toolhead not available");
+    ToolHead* th = lookupToolHead(printer_);
     th->getLastMoveTime();
     const Coord curpos = th->getPosition();
     const double x = gcmd.getFloat("X", curpos.size() > 0 ? curpos[0] : 0.);
@@ -226,8 +253,12 @@ void ForceMove::cmdSetKinematicPosition(GcodeCommand& gcmd)
                               " set_homed={} clear_homed={}",
                               x, y, z, setHomedAxes, clearHomedAxes));
     th->setPosition({x, y, z}, setHomedAxes);
+    // Upstream toolhead.get_kinematics().clear_homing_state(...) —
+    // a missing kinematics object is an internal error upstream.
     if (auto* kin = th->getKinematics())
         kin->clearHomingState(clearHomedAxes);
+    else
+        throw ConfigError("toolhead kinematics not available");
 }
 
 } // namespace tether::klipper::host

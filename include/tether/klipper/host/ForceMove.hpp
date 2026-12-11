@@ -12,6 +12,7 @@
 #include "tether/klipper/host/MCUStepper.hpp"
 #include "tether/klipper/host/PrinterObject.hpp"
 #include "tether/klipper/host/PrinterStepper.hpp" // StepperRegistrar
+#include "tether/klipper/host/ReactorTask.hpp"
 #include "tether/klipper/motion/IterSolve.hpp"
 #include "tether/klipper/motion/TrapQ.hpp"
 
@@ -47,8 +48,12 @@ public:
 
     /// Upstream manual_move — public: angle.py calibration and
     /// ENDSTOP_PHASE-style modules drive steppers through it.
-    void manualMove(MCUStepper* stepper, double dist, double speed,
-                    double accel = 0.);
+    /// Coroutine form: upstream's flush_step_generation blocks the
+    /// caller until queued steps are generated; co_await preserves
+    /// that ordering before the stepper trapq/kinematics swap and
+    /// restore (deferred flushing would drop or corrupt the move).
+    Task<void> manualMove(MCUStepper* stepper, double dist,
+                          double speed, double accel = 0.);
 
 private:
     /// Upstream _force_enable -> did_enable.
@@ -56,8 +61,8 @@ private:
     /// Upstream _restore_enable.
     void restoreEnable(MCUStepper* stepper, bool didEnable);
 
-    void cmdStepperBuzz(GcodeCommand& gcmd);
-    void cmdForceMove(GcodeCommand& gcmd);
+    Task<void> cmdStepperBuzz(GcodeCommand& gcmd);
+    Task<void> cmdForceMove(GcodeCommand& gcmd);
     void cmdSetKinematicPosition(GcodeCommand& gcmd);
 
     Printer* printer_ = nullptr;

@@ -16,6 +16,7 @@
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/HomingMoveTarget.hpp"
 #include "tether/klipper/host/MCUStepper.hpp"
+#include "tether/klipper/host/MotionReport.hpp" // TrapqProvider
 #include "tether/klipper/host/PrinterObject.hpp"
 #include "tether/klipper/host/Rail.hpp"
 #include "tether/klipper/host/ReactorTask.hpp"
@@ -34,7 +35,7 @@ class PrinterHoming;
  *        toolhead.add_extra_axis).
  */
 class ManualStepper : public PrinterObject, public ExtraAxisHandler,
-                       public IHomingMoveTarget {
+                       public IHomingMoveTarget, public TrapqProvider {
 public:
     explicit ManualStepper(ConfigWrapper& config);
     ~ManualStepper() override = default;
@@ -67,6 +68,8 @@ public:
                         size_t axisIndex) const override;
     StatusValue getAxisStatus(double eventtime) override;
     std::string getAxisGcodeId() const override { return axisGcodeId_; }
+    /// Upstream get_trapq — consumed by motion_report dump registration.
+    motion::TrapQ* getTrapq() override { return trapq_; }
 
     // -- Test/inspection ---------------------------------------------------
     double commandedPos() const { return commandedPos_; }
@@ -87,7 +90,10 @@ private:
     Task<void> doHomingMove(double movepos, double speed, double accel,
                            bool probePos, bool triggered,
                            bool checkTriggered);
-    void cmdManualStepper(GcodeCommand& gcmd);
+    /// Registered via registerAsyncMuxCommand; co_awaits the
+    /// STOP_ON_ENDSTOP homing move so the g-code stream blocks exactly
+    /// like upstream's synchronous do_homing_move.
+    Task<void> cmdManualStepper(GcodeCommand& gcmd);
     /// Upstream command_with_gcode_axis.
     void commandWithGcodeAxis(GcodeCommand& gcmd);
 
@@ -119,9 +125,6 @@ private:
     std::string axisGcodeId_;
     double instantCornerV_ = 0.;
     double gaxisLimitVelocity_ = 0., gaxisLimitAccel_ = 0.;
-
-    /// Keep async homing-move tasks alive (same pattern as Probe).
-    std::vector<Task<void>> pendingTasks_;
 };
 
 } // namespace tether::klipper::host
