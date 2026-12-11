@@ -68,7 +68,9 @@ jinja2::Value statusToJinja(const StatusValue& value) {
         }
         return jinja2::Value(std::move(out));
     }
-    return jinja2::Value();
+    // StatusValue's monostate is Klipper's null -> Jinja2 'none'
+    // (defined, falsy), distinct from jinja2cpp's EmptyValue (Undefined).
+    return jinja2::Value(jinja2::NoneValue{});
 }
 
 jinja2::ValuesMap statusFieldsToJinja(const std::map<std::string, StatusValue>& fields) {
@@ -93,7 +95,8 @@ StatusMap jinjaMapToStatus(const jinja2::ValuesMap& map) {
 StatusValue jinjaToStatus(const jinja2::Value& value) {
     const auto& data = value.data();
 
-    if (nonstd::get_if<jinja2::EmptyValue>(&data) != nullptr) {
+    if (nonstd::get_if<jinja2::EmptyValue>(&data) != nullptr ||
+        nonstd::get_if<jinja2::NoneValue>(&data) != nullptr) {
         return statusNull();
     }
     if (const auto* v = nonstd::get_if<bool>(&data)) {
