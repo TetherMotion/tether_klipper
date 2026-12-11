@@ -240,6 +240,13 @@ public:
     void setErrorHandler(ErrorHandler handler);
     /// The exception that stopped the reactor, if any.
     std::exception_ptr lastError() const;
+    /**
+     * Route an exception captured by an uncaught coroutine (Task) to the
+     * reactor error path, matching upstream greenlet exceptions reaching
+     * the reactor run loop. Deferred through the async queue because the
+     * coroutine frame is still unwinding when unhandled_exception runs.
+     */
+    void reportTaskError(std::exception_ptr ep);
 
 private:
     struct Impl;

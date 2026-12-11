@@ -18,6 +18,7 @@
 
 #include <cerrno>
 #include <cmath>
+#include <exception>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -334,9 +335,20 @@ void Mcu::onConnectEvent() { connectQueryConfig(); }
 
 void Mcu::connectQueryConfig()
 {
+    // The reply callbacks run inside the serial pump (outside _connect's
+    // try block upstream), so route failures through the shared connect
+    // error mapping instead of the reactor error handler.
     serial_->sendWithResponseCb(
         "get_config", "config",
-        [this](const ResponseParams& p) { connectConfigReply1(p); }, {}, 5);
+        [this](const ResponseParams& p) {
+            try {
+                connectConfigReply1(p);
+            } catch (...) {
+                reportConnectFailure(*printer_,
+                                     std::current_exception());
+            }
+        },
+        {}, 5);
 }
 
 void Mcu::connectConfigReply1(const ResponseParams& params)
@@ -387,7 +399,15 @@ void Mcu::connectConfigReply1(const ResponseParams& params)
     // Second get_config to confirm.
     serial_->sendWithResponseCb(
         "get_config", "config",
-        [this](const ResponseParams& p) { connectConfigReply2(p); }, {}, 5);
+        [this](const ResponseParams& p) {
+            try {
+                connectConfigReply2(p);
+            } catch (...) {
+                reportConnectFailure(*printer_,
+                                     std::current_exception());
+            }
+        },
+        {}, 5);
 }
 
 void Mcu::sendConfigInitCommands(const std::vector<std::string>& cmds)
@@ -443,6 +463,7 @@ void Mcu::connectConfigReply2(const ResponseParams& params)
         "Configured MCU '" + name_ + "' (" + std::to_string(moveCount) +
         " moves)";
     printer_->setRolloverInfo(name_, logInfo + "\n" + moveMsg, false);
+    configDone_ = true;
 }
 
 void Mcu::finalizeConfig()
@@ -919,7 +940,8 @@ std::shared_ptr<PrinterObject> Mcu::setupPin(
 // add_printer_objects equivalent
 // ---------------------------------------------------------------------------
 
-void addPrinterObjectsMcu(ConfigWrapper& config)
+void addPrinterObjectsMcu(ConfigWrapper& config,
+                          McuTransportFactory transportFactory)
 {
     Printer* printer = config.getPrinter();
     if (!printer)
@@ -931,15 +953,29 @@ void addPrinterObjectsMcu(ConfigWrapper& config)
     // 'serial', matching upstream), 'mcu <name>' -> SecondarySync.
     auto mainsync = std::make_shared<McuClockSync>(reactor);
 
+    auto makeTransport = [&](const std::string& section,
+                             const std::string& mcuName) {
+        if (!transportFactory)
+            return std::shared_ptr<transport::IByteStreamTransport>{};
+        return transportFactory(section, mcuName);
+    };
+
     ConfigWrapper mcuConfig = config.getSection("mcu");
-    printer->addObject("mcu",
-                       std::make_shared<Mcu>(mcuConfig, mainsync));
+    printer->addObject(
+        "mcu",
+        std::make_shared<Mcu>(mcuConfig, mainsync,
+                              makeTransport("mcu", "mcu")));
 
     for (auto& sec : config.getPrefixSections("mcu ")) {
         auto secondary =
             std::make_shared<SecondaryMcuClockSync>(reactor, *mainsync);
-        printer->addObject(sec.getName(),
-                           std::make_shared<Mcu>(sec, secondary));
+        const std::string section = sec.getName();
+        const std::string mcuName =
+            section.rfind("mcu ", 0) == 0 ? section.substr(4) : section;
+        printer->addObject(
+            section,
+            std::make_shared<Mcu>(sec, secondary,
+                                  makeTransport(section, mcuName)));
     }
 }
 

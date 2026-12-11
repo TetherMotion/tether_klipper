@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
+#include <set>
 #include <unistd.h>
 
 #include "tether/klipper/host/Shlex.hpp"
@@ -356,8 +357,8 @@ void GcodeDispatch::registerAsyncMuxCommand(
     }
     MuxEntry& entry = it->second;
     if (entry.key != key)
-        throw ConfigError("mux command " + cmd + " " +
-                          (value ? *value : std::string("None")) + " " + key +
+        throw ConfigError("mux command " + cmd + " " + key + " " +
+                          (value ? *value : std::string("None")) +
                           " may have only one key (" + entry.key + ")");
     for (const auto& [v, f] : entry.values)
         if (v == value)
@@ -641,7 +642,8 @@ Task<void> GcodeDispatch::cmdDefault(GcodeCommand& gcmd)
         // Don't warn about requests to turn off fan when fan not present.
         co_return;
     }
-    respondInfo("Unknown command:\"" + cmd + "\"", false);
+    // Upstream respond_info default log=True file-logs the message.
+    respondInfo("Unknown command:\"" + cmd + "\"");
     co_return;
 }
 
@@ -782,16 +784,21 @@ void GcodeDispatch::cmdHelp(GcodeCommand& gcmd)
     if (!isPrinterReady_)
         lines.push_back("Printer is not ready - not all commands available.");
     lines.push_back("Available extended commands:");
+    // Upstream iterates sorted(self.gcode_handlers); host2 keeps sync and
+    // async handler maps separate, so merge them into one sorted pass.
+    std::set<std::string> cmds;
     for (const auto& [cmd, handler] : *activeHandlers_)
     {
         (void)handler;
-        auto hit = gcodeHelp_.find(cmd);
-        if (hit != gcodeHelp_.end())
-            lines.push_back(pad10(cmd) + ": " + hit->second);
+        cmds.insert(cmd);
     }
     for (const auto& [cmd, handler] : *activeAsyncHandlers_)
     {
         (void)handler;
+        cmds.insert(cmd);
+    }
+    for (const auto& cmd : cmds)
+    {
         auto hit = gcodeHelp_.find(cmd);
         if (hit != gcodeHelp_.end())
             lines.push_back(pad10(cmd) + ": " + hit->second);

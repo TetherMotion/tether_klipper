@@ -13,6 +13,7 @@
 #include "tether/klipper/host/Shlex.hpp"
 
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace tether::klipper::host {
@@ -465,6 +466,210 @@ TEST(GcodeDispatch, ShutdownRevertsToBaseHandlers) {
     // Pre-ready commands still work.
     f.gcode->processCommands({"M110"});
     EXPECT_EQ(f.out.back(), "ok");
+}
+
+TEST(GcodeCommand, RawParamsUpstreamEdges) {
+    // Expected values verified against upstream get_raw_command_parameters
+    // at pinned ce7002bed (Python ground truth).
+    Sink sink;
+    auto raw = [&](const std::string& line) {
+        auto p = parseGcodeLine(line);
+        GcodeCommand c(p.command, p.commandLine, std::move(p.params),
+                       false, &sink);
+        return c.rawParams();
+    };
+    // '*abc' is not a checksum (non-digit suffix) -> kept verbatim, and '*'
+    // itself becomes a param token upstream.
+    EXPECT_EQ(raw("G1 X1*abc"), "X1*abc");
+    // ' * 42' is not a checksum either (' 42' is not all digits).
+    EXPECT_EQ(raw("G1 X1 * 42"), "X1 * 42");
+    // Tab is whitespace for the single-space skip.
+    EXPECT_EQ(raw("M104\tS200"), "S200");
+    // Line number + checksum: params start after 'M104', '*33' stripped.
+    EXPECT_EQ(raw("N7 M104 S200*33"), "S200");
+    // Trailing tab is stripped from the command line already.
+    EXPECT_EQ(raw("G28\t"), "");
+    // Comment-only line: command is empty but commandline keeps ';...'.
+    EXPECT_EQ(raw(";only comment"), ";only comment");
+}
+
+TEST(Shlex, PythonPosixDifferential) {
+    // All expectations verified against python3 shlex.shlex(posix=True)
+    // with whitespace_split=True, commenters='#;'.
+    EXPECT_EQ(shlexTokenize("MACRO A=\"x y\" B=plain"),
+              (std::vector<std::string>{"MACRO", "A=x y", "B=plain"}));
+    EXPECT_EQ(shlexTokenize("X=\"\""),
+              (std::vector<std::string>{"X="}));
+    EXPECT_EQ(shlexTokenize("X='single'"),
+              (std::vector<std::string>{"X=single"}));
+    // '#' mid-token truncates like Python commenters.
+    EXPECT_EQ(shlexTokenize("X=a#b"), (std::vector<std::string>{"X=a"}));
+    EXPECT_EQ(shlexTokenize("X=\"a#b\""),
+              (std::vector<std::string>{"X=a#b"}));
+    EXPECT_EQ(shlexTokenize("X==double"),
+              (std::vector<std::string>{"X==double"}));
+    // Incomplete quote -> ShlexError -> upstream "Malformed command".
+    EXPECT_THROW(shlexTokenize("X=unclosed\"quote"), ShlexError);
+}
+
+TEST(GcodeDispatch, CmdDefaultSpecialCases) {
+    Fixture f;
+    // M105 acks "T:0" even before ready (upstream cmd_default order).
+    f.out.clear();
+    f.gcode->processCommands({"M105"});
+    EXPECT_EQ(f.out.back(), "ok T:0");
+    // M21 is silently accepted.
+    f.out.clear();
+    f.gcode->processCommands({"M21"});
+    EXPECT_EQ(f.out, (std::vector<std::string>{"ok"}));
+
+    f.ready();
+    f.out.clear();
+    // Heater-off and fan-off requests are silently accepted.
+    f.gcode->processCommands({"M140", "M104 S0", "M107", "M106 S0"});
+    for (const auto& l : f.out)
+        EXPECT_EQ(l, "ok");
+    EXPECT_EQ(f.out.size(), 4u);
+    // M106 with default S=1.0 is NOT an off request -> Unknown.
+    f.out.clear();
+    f.gcode->processCommands({"M106"});
+    EXPECT_EQ(f.out[0], "// Unknown command:\"M106\"");
+    // 'FOO BAR' parses to command 'FOO' upstream (letter tokens split);
+    // a spaced command reaching cmd_default needs digit-glued text.
+    f.out.clear();
+    f.gcode->processCommands({"FOO BAR"});
+    EXPECT_EQ(f.out[0], "// Unknown command:\"FOO\"");
+    // 'G1 2 3' keeps its spaces in the command -> Unknown verbatim.
+    f.out.clear();
+    f.gcode->processCommands({"G1 2 3"});
+    EXPECT_EQ(f.out[0], "// Unknown command:\"G1 2 3\"");
+}
+
+TEST(GcodeDispatch, CmdDefaultM117Redispatch) {
+    Fixture f;
+    std::string seenCmd;
+    f.gcode->registerCommand(
+        "M117", [&](GcodeCommand& g) { seenCmd = g.command(); });
+    f.ready();
+    // 'M117 123' parses as a single spaced command; cmd_default must
+    // re-dispatch on the first word like upstream.
+    f.gcode->processCommands({"M117 123"});
+    EXPECT_EQ(seenCmd, "M117");
+    EXPECT_EQ(f.out.back(), "ok");
+}
+
+TEST(GcodeDispatch, CmdDefaultNotReadyError) {
+    Fixture f;
+    f.out.clear();
+    // Not ready: unknown traditional command raises the printer state
+    // message as a command error.
+    f.gcode->processCommands({"G28"});
+    bool sawBang = false;
+    for (const auto& l : f.out)
+        if (l.rfind("!!", 0) == 0)
+            sawBang = true;
+    EXPECT_TRUE(sawBang);
+}
+
+TEST(GcodeDispatch, HelpOutputGloballySorted) {
+    Fixture f;
+    f.gcode->registerCommand("ZZZ_SYNC", [](GcodeCommand&) {}, false,
+                             "z desc");
+    f.gcode->registerAsyncCommand(
+        "AAA_ASYNC",
+        [](GcodeCommand&) -> Task<void> { co_return; },
+        false, "a desc");
+    f.gcode->registerCommand("MMM_SYNC", [](GcodeCommand&) {}, false,
+                             "m desc");
+    f.ready();
+    f.out.clear();
+    f.gcode->processCommands({"HELP"});
+    std::string all;
+    for (const auto& l : f.out)
+        all += l + "\n";
+    // Upstream iterates sorted(gcode_handlers); sync and async maps must
+    // interleave correctly, not sync-block-then-async-block.
+    const size_t a = all.find("AAA_ASYNC");
+    const size_t m = all.find("MMM_SYNC");
+    const size_t z = all.find("ZZZ_SYNC");
+    ASSERT_NE(a, std::string::npos);
+    ASSERT_NE(m, std::string::npos);
+    ASSERT_NE(z, std::string::npos);
+    EXPECT_LT(a, m);
+    EXPECT_LT(m, z);
+}
+
+TEST(GcodeDispatch, MuxRegistrationErrors) {
+    Fixture f;
+    f.gcode->registerMuxCommand("MX_CMD", "KEY", "v1",
+                                [](GcodeCommand&) {});
+    // Different key for the same mux command -> upstream message order
+    // is (cmd, key, value, prev_key).
+    try
+    {
+        f.gcode->registerMuxCommand("MX_CMD", "OTHER_KEY", "v2",
+                                    [](GcodeCommand&) {});
+        FAIL() << "expected ConfigError";
+    }
+    catch (const ConfigError& e)
+    {
+        EXPECT_EQ(std::string(e.what()),
+                  "mux command MX_CMD OTHER_KEY v2 may have only one "
+                  "key (KEY)");
+    }
+    // Duplicate value -> ConfigError.
+    EXPECT_THROW(f.gcode->registerMuxCommand(
+                     "MX_CMD", "KEY", "v1", [](GcodeCommand&) {}),
+                 ConfigError);
+    // Duplicate None endpoint -> ConfigError.
+    f.gcode->registerMuxCommand("MX_NULL", "KEY", std::nullopt,
+                                [](GcodeCommand&) {});
+    EXPECT_THROW(f.gcode->registerMuxCommand(
+                     "MX_NULL", "KEY", std::nullopt,
+                     [](GcodeCommand&) {}),
+                 ConfigError);
+}
+
+TEST(GcodeDispatch, UnregisterSemantics) {
+    Fixture f;
+    // Unregistering a never-registered command returns empty, no throw.
+    auto none = f.gcode->registerCommand("NO_SUCH_CMD", GcodeHandler{});
+    EXPECT_FALSE(static_cast<bool>(none));
+    // Unregister returns the previous handler; the name can re-register.
+    f.gcode->registerCommand("TMP_UNREG", [](GcodeCommand&) {});
+    auto old = f.gcode->registerCommand("TMP_UNREG", GcodeHandler{});
+    EXPECT_TRUE(static_cast<bool>(old));
+    EXPECT_NO_THROW(f.gcode->registerCommand("TMP_UNREG",
+                                             [](GcodeCommand&) {}));
+    // Unregistering a builtin returns its handler (upstream old_cmd).
+    auto builtin = f.gcode->registerCommand("M110", GcodeHandler{});
+    EXPECT_TRUE(static_cast<bool>(builtin));
+}
+
+TEST(GcodeIO, DebuginputEofRequestsExit) {
+    int fds[2];
+    ASSERT_EQ(::pipe(fds), 0);
+    Reactor reactor;
+    StartArgs args;
+    args.debuginput = "test.gcode";
+    args.gcodeFd = fds[0];
+    Printer printer(reactor, args);
+    addEarlyPrinterObjects(printer);
+
+    // Feed one command then EOF (debuginput is file-like input).
+    ASSERT_EQ(::write(fds[1], "M110\n", 5), 5);
+    ::close(fds[1]);
+
+    printer.sendEvent("klippy:ready");
+    // Pump the reactor: the fd callback drains the line, then EOF drives
+    // doDebuginputExit -> 'gcode:debuginput_exit' (no handlers -> all
+    // truthy) -> request_restart('exit'), the tested equivalent of
+    // upstream's blocking reactor.pause loop.
+    reactor.pause(reactor.monotonic() + 0.2);
+
+    ASSERT_TRUE(printer.runResult().has_value());
+    EXPECT_EQ(*printer.runResult(), exit_reason::kExit);
+    ::close(fds[0]);
 }
 
 TEST(GcodeDispatch, StatusCommandsShape) {

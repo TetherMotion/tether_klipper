@@ -23,9 +23,29 @@
 
 namespace tether::klipper::host {
 
+namespace detail {
+
+/// Reactor currently dispatching on this thread. Set by dispatchCycle for
+/// the duration of callback/timer/fd/posted work so coroutine promises can
+/// route uncaught task exceptions to the reactor error path (upstream
+/// greenlet exceptions propagate to the reactor run loop the same way).
+inline thread_local Reactor* t_currentReactor = nullptr;
+
+} // namespace detail
+
 /**
  * One-shot result cell. complete() is safe to call from any thread; waiters
  * are resumed on the reactor thread. Mirrors upstream ReactorCompletion.
+ *
+ * Deliberate mapping vs upstream ReactorCompletion.wait(waketime,
+ * waketime_result): there is no generic timeout await. Upstream's only two
+ * timeout consumers are covered by dedicated mechanisms instead — MCU
+ * command retry deadlines live in McuSerial's ResponseWaiter retry timer
+ * (upstream mcu.py `completion.wait(query_time + RETRY_TIME)`), and the
+ * serial identify deadline is kIdentifyTimeout in McuSerial (upstream
+ * serialhdl.py `completion.wait(now + 5.)`). Callers needing a deadline
+ * race should co_await a Completion against reactorSleep and pick the
+ * first finisher.
  */
 template<typename T>
 class Completion {
@@ -272,6 +292,14 @@ struct Task {
         void unhandled_exception()
         {
             error = std::current_exception();
+            // Detached (unawaited) tasks have no coroutine to propagate
+            // to; route the error to the reactor like an upstream greenlet
+            // throw reaching the run loop. Awaited tasks skip this: the
+            // exception rethrows into the awaiter, which reports here only
+            // if it goes uncaught.
+            if (waiter == nullptr)
+                if (auto* r = detail::t_currentReactor)
+                    r->reportTaskError(error);
             if (std::getenv("HOMING_DEBUG"))
                 std::fprintf(stderr,
                              "[task] unhandled_exception captured\n");
@@ -370,6 +398,9 @@ struct Task<void> {
         void unhandled_exception()
         {
             error = std::current_exception();
+            if (waiter == nullptr)
+                if (auto* r = detail::t_currentReactor)
+                    r->reportTaskError(error);
             if (std::getenv("HOMING_DEBUG"))
                 std::fprintf(stderr,
                              "[task<void>] unhandled_exception captured\n");

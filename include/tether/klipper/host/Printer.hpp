@@ -13,6 +13,7 @@
 #include "Reactor.hpp"
 #include "StatusTypes.hpp"
 
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -161,6 +162,20 @@ public:
     /// Const-ref because EventArgs is move-only; dispatch is synchronous.
     std::vector<StatusValue> sendEvent(const std::string& event,
                                        const EventArgs& args = {});
+    /**
+     * Upstream _connect's guarded dispatch for 'klippy:connect' and
+     * 'klippy:ready': invoke handlers in registration order, stopping when
+     * `continueWhile` reports false (upstream checks state_message between
+     * handlers). Results are discarded, matching upstream `cb()`.
+     */
+    void sendEventWhile(const std::string& event,
+                        const std::function<bool()>& continueWhile,
+                        const EventArgs& args = {});
+
+    /// Upstream _set_state: replace startup/ready state message and apply
+    /// the debuginput error_exit rule. Public for the host composition
+    /// root's connect sequence.
+    void setState(const std::string& msg);
 
     // -- Lifecycle / shutdown ------------------------------------------------------
 
@@ -229,7 +244,6 @@ public:
     }
 
 private:
-    void setState(const std::string& msg);
     /// hasDefault=false mirrors upstream default=sentinel (throw);
     /// hasDefault=true mirrors an explicit default (may be nullptr=None).
     std::shared_ptr<PrinterObject>
@@ -263,5 +277,14 @@ private:
     // limits; we fail cleanly instead of overflowing the stack).
     std::unordered_set<std::string> loading_;
 };
+
+/**
+ * Upstream klippy.py Printer._connect except-chain: map a connect-phase
+ * exception to the printer state message and the klippy:notify_mcu_error
+ * event.  Shared by the composition root's synchronous connect stage and
+ * by async MCU config callbacks whose errors surface outside _connect's
+ * try block (upstream runs the whole exchange synchronously).
+ */
+void reportConnectFailure(Printer& printer, std::exception_ptr ep);
 
 } // namespace tether::klipper::host

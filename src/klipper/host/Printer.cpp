@@ -5,6 +5,7 @@
 
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/ConfigWrapper.hpp"
+#include "tether/klipper/host/McuCommands.hpp"
 
 #include <cctype>
 #include <sstream>
@@ -244,6 +245,22 @@ std::vector<StatusValue> Printer::sendEvent(const std::string& event,
     return results;
 }
 
+void Printer::sendEventWhile(const std::string& event,
+                             const std::function<bool()>& continueWhile,
+                             const EventArgs& args)
+{
+    auto it = eventHandlers_.find(event);
+    if (it == eventHandlers_.end())
+        return;
+    auto handlers = it->second;
+    for (auto& cb : handlers)
+    {
+        if (!continueWhile())
+            return;
+        cb(args);
+    }
+}
+
 // -- Lifecycle / shutdown ---------------------------------------------------------------
 
 void Printer::setState(const std::string& msg)
@@ -329,6 +346,65 @@ void Printer::setRolloverInfo(const std::string& name,
         rolloverInfo_.erase(name);
     if (log && info && logSink_)
         logSink_(*info);
+}
+
+// -- Connect-phase error mapping (upstream Printer._connect except-chain) --------
+
+namespace {
+
+void notifyMcuError(Printer& printer, const std::string& state,
+                    const std::string& error)
+{
+    EventArgs args;
+    args.push_back(statusString(state));
+    StatusMap err;
+    err.items["error"] = statusString(error);
+    args.push_back(statusObject(std::move(err)));
+    printer.sendEvent("klippy:notify_mcu_error", args);
+}
+
+} // namespace
+
+void reportConnectFailure(Printer& printer, std::exception_ptr ep)
+{
+    try
+    {
+        std::rethrow_exception(ep);
+    }
+    catch (const ConfigError& e)
+    {
+        // configfile.error / pins.error
+        printer.log(std::string("Config error: ") + e.what());
+        printer.setState(std::string(e.what()) + "\n" + kMessageRestart);
+    }
+    catch (const McuCommandError& e)
+    {
+        // msgproto.error
+        printer.setState("Protocol error");
+        notifyMcuError(printer, "Protocol error", e.what());
+    }
+    catch (const EnumerationError& e)
+    {
+        printer.setState("Protocol error");
+        notifyMcuError(printer, "Protocol error", e.what());
+    }
+    catch (const McuError& e)
+    {
+        // mcu.error
+        printer.setState("MCU error during connect");
+        notifyMcuError(printer, "MCU error during connect", e.what());
+    }
+    catch (const std::exception& e)
+    {
+        printer.setState("Internal error during connect: " +
+                         std::string(e.what()) + "\n" + kMessageRestart);
+    }
+    catch (...)
+    {
+        printer.setState(std::string("Internal error during connect: "
+                                     "unknown\n") +
+                         kMessageRestart);
+    }
 }
 
 } // namespace tether::klipper::host

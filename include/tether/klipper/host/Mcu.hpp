@@ -71,6 +71,14 @@ public:
 
     // -- MCUConfigHelper API (used by pin objects and other modules) -------------
     bool isConfigFinalized() const { return configFinalized_; }
+    /// True once the data dictionary is installed (identify handshake done).
+    bool isSerialConnected() const
+    {
+        return serial_ && serial_->isConnected();
+    }
+    /// True once the klippy:connect get_config state machine completed
+    /// (upstream _connect returns after the second config reply).
+    bool isConfigDone() const { return configDone_; }
     void verifyNotFinalized() const;
     /// Upstream create_oid: returns the next OID (0-based).
     int createOid();
@@ -207,6 +215,7 @@ private:
 
     // MCUConfigHelper state.
     bool configFinalized_ = false;
+    bool configDone_ = false;
     int oidCount_ = 0;
     int reservedMoveSlots_ = 0;
     std::vector<std::function<void()>> configCallbacks_;
@@ -237,8 +246,17 @@ private:
     double statsSumSqBase_ = 1.;
 };
 
+/// Optional per-MCU transport override used by tests/loopback harnesses.
+/// Arguments are the config section name ('mcu', 'mcu aux') and the MCU
+/// instance name ('mcu', 'aux'). A null return means "build the default
+/// PipeTransport from config".
+using McuTransportFactory = std::function<
+    std::shared_ptr<transport::IByteStreamTransport>(
+        const std::string& sectionName, const std::string& mcuName)>;
+
 /// Upstream mcu.add_printer_objects: create 'mcu' + 'mcu *' objects with
 /// shared primary clock sync. Intended as a phase-0 object provider.
-void addPrinterObjectsMcu(ConfigWrapper& config);
+void addPrinterObjectsMcu(ConfigWrapper& config,
+                          McuTransportFactory transportFactory = {});
 
 } // namespace tether::klipper::host

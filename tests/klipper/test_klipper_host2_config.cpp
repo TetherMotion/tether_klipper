@@ -261,6 +261,30 @@ TEST(ConfigFileReader, IncludeGlobSorted)
     EXPECT_EQ(fc.get("s", "v"), "b");
 }
 
+TEST(ConfigFileReader, DuplicateIncludeMergesLinearly)
+{
+    TempDir td;
+    td.write("a.cfg", "[s]\nv=a\n");
+    td.write("b.cfg", "[s]\nv=b\n");
+    // Upstream buffers lines between includes so ordering stays linear:
+    // a.cfg, then the buffered main lines, then b.cfg.
+    auto main = td.write(
+        "main.cfg",
+        "[include a.cfg]\n[s]\nv=main\n[include b.cfg]\n");
+    ConfigFile fc = ConfigFileReader::buildFileconfigWithIncludes(
+        ConfigFileReader::readConfigFile(main.string()), main.string());
+    EXPECT_EQ(fc.get("s", "v"), "b");
+
+    // Including the same file twice is allowed upstream (visited is
+    // per-resolution-path, not global) and merges idempotently.
+    auto main2 = td.write(
+        "main2.cfg",
+        "[include a.cfg]\n[include a.cfg]\n");
+    ConfigFile fc2 = ConfigFileReader::buildFileconfigWithIncludes(
+        ConfigFileReader::readConfigFile(main2.string()), main2.string());
+    EXPECT_EQ(fc2.get("s", "v"), "a");
+}
+
 TEST(ConfigFileReader, RecursiveIncludeIsError)
 {
     TempDir td;
@@ -733,6 +757,49 @@ TEST(PrinterConfig, SaveConfigStripsDuplicateRegularOptionsAndContinuations) {
     EXPECT_EQ(sec.get("position"), "9");
     EXPECT_EQ(sec.get("multi"), "new\ncont");
     EXPECT_EQ(sec.get("serial"), "/tmp/tty");
+}
+
+TEST(PrinterConfig, SaveConfigTempPathBlockedLeavesEverythingUntouched) {
+    TempDir td;
+    const std::string original = "[mcu]\nserial = /tmp/tty\n";
+    auto f = td.write("p.cfg", original);
+    PrinterConfig pc;
+    pc.readMainConfig(f.string());
+    pc.autosave().set("mcu", "new_opt", "42");
+
+    // Block the temp file: upstream opens <base>_autosave.cfg for writing
+    // before any rename, so a directory at that path fails the write while
+    // leaving the original config and no backup behind.
+    std::filesystem::create_directory(td.str() + "/p_autosave.cfg");
+
+    bool restarted = false;
+    std::string err;
+    EXPECT_FALSE(pc.autosave().saveConfig(
+        f.string(), [&] { restarted = true; }, err));
+    EXPECT_EQ(err, "Unable to write config file during SAVE_CONFIG");
+    EXPECT_FALSE(restarted);
+    EXPECT_EQ(ConfigFileReader::readConfigFile(f.string()), original);
+    EXPECT_FALSE(hasFileMatching(
+        td, std::regex(R"(p-[0-9]{8}_[0-9]{6}\.cfg)")));
+}
+
+TEST(PrinterConfig, SaveConfigMissingOriginalFailsCleanly) {
+    TempDir td;
+    auto f = td.write("p.cfg", "[mcu]\nserial = /tmp/tty\n");
+    PrinterConfig pc;
+    pc.readMainConfig(f.string());
+    pc.autosave().set("mcu", "new_opt", "42");
+
+    bool restarted = false;
+    std::string err;
+    EXPECT_FALSE(pc.autosave().saveConfig(
+        td.str() + "/nonexistent/p.cfg",
+        [&] { restarted = true; }, err));
+    EXPECT_EQ(err, "Unable to read existing config on SAVE_CONFIG");
+    EXPECT_FALSE(restarted);
+    // The real config file is untouched.
+    EXPECT_EQ(ConfigFileReader::readConfigFile(f.string()),
+              "[mcu]\nserial = /tmp/tty\n");
 }
 
 TEST(PrinterConfig, SaveConfigIncludeConflictFailsBeforeReplacingFile) {

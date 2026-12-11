@@ -526,6 +526,101 @@ TEST(ReactorHost2Test, PostExceptionStopsReactor)
     EXPECT_NE(reactor.lastError(), nullptr);
 }
 
+// -- Detached coroutine error reporting -----------------------------------------
+
+/// Throws immediately when the coroutine body first runs (no suspension).
+Task<void> syncThrower()
+{
+    throw std::runtime_error("detached boom");
+    co_return;
+}
+
+/// Suspends on gate, then throws when resumed.
+Task<void> gatedThrower(Completion<void>& gate)
+{
+    co_await gate;
+    throw std::runtime_error("gated boom");
+    co_return;
+}
+
+/// Awaits gatedThrower and catches its exception.
+Task<void> catchingAwaiter(Completion<void>& gate, bool& caught)
+{
+    try
+    {
+        co_await gatedThrower(gate);
+    }
+    catch (const std::exception&)
+    {
+        caught = true;
+    }
+}
+
+TEST(ReactorHost2Test, DetachedTaskExceptionStopsReactorWithError)
+{
+    Reactor reactor;
+    bool handlerCalled = false;
+    reactor.setErrorHandler([&](std::exception_ptr) { handlerCalled = true; });
+
+    bool laterTimerRan = false;
+    reactor.registerCallback([&](double) {
+        // Unawaited task: exception has no coroutine to propagate to, so it
+        // must reach the reactor error path like an upstream greenlet throw.
+        Task<void> detached = syncThrower();
+        (void)detached;
+    });
+    reactor.registerTimer(
+        [&](double) { laterTimerRan = true; return Reactor::NEVER; },
+        reactor.monotonic() + 0.03);
+
+    pump(reactor, 0.1);
+    EXPECT_TRUE(handlerCalled);
+    EXPECT_NE(reactor.lastError(), nullptr);
+    EXPECT_FALSE(laterTimerRan);
+}
+
+TEST(ReactorHost2Test, SuspendedDetachedTaskExceptionStopsReactor)
+{
+    Reactor reactor;
+    bool handlerCalled = false;
+    reactor.setErrorHandler([&](std::exception_ptr) { handlerCalled = true; });
+
+    Completion<void> gate{reactor};
+    reactor.registerCallback([&](double) {
+        Task<void> detached = gatedThrower(gate);
+        detached.detach();  // fire-and-forget, like GCodeHelper scriptTasks_
+        gate.complete();
+    });
+    pump(reactor, 0.05);
+
+    EXPECT_TRUE(handlerCalled);
+    EXPECT_NE(reactor.lastError(), nullptr);
+}
+
+TEST(ReactorHost2Test, AwaitedTaskExceptionCaughtByAwaiterKeepsReactorAlive)
+{
+    Reactor reactor;
+    bool handlerCalled = false;
+    reactor.setErrorHandler([&](std::exception_ptr) { handlerCalled = true; });
+
+    Completion<void> gate{reactor};
+    bool caught = false;
+    Task<void> outer;
+    reactor.registerCallback([&](double) {
+        outer = catchingAwaiter(gate, caught);
+        gate.complete();
+    });
+    bool laterTimerRan = false;
+    reactor.registerTimer(
+        [&](double) { laterTimerRan = true; return Reactor::NEVER; },
+        reactor.monotonic() + 0.03);
+
+    pump(reactor, 0.1);
+    EXPECT_TRUE(caught);
+    EXPECT_FALSE(handlerCalled);
+    EXPECT_TRUE(laterTimerRan);
+}
+
 // -- runScript glue -----------------------------------------------------------------
 
 TEST(ReactorHost2Test, RunScriptWithoutRunnerThrowsCaptured)
