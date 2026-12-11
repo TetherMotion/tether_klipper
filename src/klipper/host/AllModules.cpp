@@ -22,6 +22,7 @@
 #include "tether/klipper/host/ExcludeObject.hpp"
 #include "tether/klipper/host/Fans.hpp"
 #include "tether/klipper/host/FilamentSensors.hpp"
+#include "tether/klipper/host/FirmwareRetraction.hpp"
 #include "tether/klipper/host/GcodeArcs.hpp"
 #include "tether/klipper/host/GcodeMacro.hpp"
 #include "tether/klipper/host/GcodeMove.hpp"
@@ -80,6 +81,7 @@ void registerAllKlipperModules(ModuleRegistry& registry)
     // G-code extensions.
     registerGcodeArcsModule(registry);
     registerGcodeMacroModule(registry);
+    registerFirmwareRetractionModule(registry);
 
     // Print lifecycle.
     registerAioExecutorModule(registry);

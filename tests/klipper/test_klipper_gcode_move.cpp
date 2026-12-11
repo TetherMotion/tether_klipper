@@ -22,6 +22,8 @@
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/Errors.hpp"
 #include "tether/klipper/host/Extruder.hpp"
+#include "tether/klipper/host/FirmwareRetraction.hpp"
+#include "tether/klipper/host/GcodeArcs.hpp"
 #include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/GcodeMove.hpp"
 #include "tether/klipper/host/Heaters.hpp"
@@ -154,6 +156,8 @@ struct GmFixture {
         registerMotionSupportModules(printer->moduleRegistry());
         registerHeaterModules(printer->moduleRegistry());
         registerGcodeMoveModule(printer->moduleRegistry());
+        registerGcodeArcsModule(printer->moduleRegistry());
+        registerFirmwareRetractionModule(printer->moduleRegistry());
 
         fileconfig_ =
             ConfigFileReader::buildFileconfig(config, "test.cfg");
@@ -627,3 +631,219 @@ TEST(GcodeMove, StatusFields)
     EXPECT_DOUBLE_EQ(listAt(*homing, 0), 0.);
 }
 
+
+// ---------------------------------------------------------------------------
+// KLIPPY-047 — gcode_arcs.py port: G2/G3 segmentation + plane handling.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Load the [gcode_arcs] module (requires the section in the config).
+std::shared_ptr<GCodeArcs> loadArcs(GmFixture& f)
+{
+    auto root = f.rootSection();
+    auto obj = f.printer->loadObject(root, "gcode_arcs");
+    auto arcs = std::dynamic_pointer_cast<GCodeArcs>(obj);
+    EXPECT_NE(arcs, nullptr);
+    return arcs;
+}
+
+std::string arcsConfig(const std::string& extra = "")
+{
+    return cartesianConfig() + "\n[gcode_arcs]\nresolution = 0.5\n" +
+           extra;
+}
+
+} // namespace
+
+TEST(GcodeArcs, QuadrantArcReachesTarget)
+{
+    GmFixture f(arcsConfig());
+    ASSERT_NE(loadArcs(f), nullptr);
+    f.ready();
+    f.run({"G1 X10 Y0 F6000"});
+    // Center = current + (I,J) = (20,0); start vector (-10,0), target
+    // vector (0,10) -> 90 degree clockwise arc ending at (20,10).
+    f.run("G2 X20 Y10 I10 J0");
+    EXPECT_NEAR(f.gm_->lastPosition()[0], 20., 1e-9);
+    EXPECT_NEAR(f.gm_->lastPosition()[1], 10., 1e-9);
+    EXPECT_NEAR(f.gm_->lastPosition()[2], 0., 1e-9);
+}
+
+TEST(GcodeArcs, CounterclockwiseArcReachesTarget)
+{
+    GmFixture f(arcsConfig());
+    ASSERT_NE(loadArcs(f), nullptr);
+    f.ready();
+    f.run({"G1 X10 Y20 F6000"});
+    // Center = current + (I,J) = (20,20); 90 degree CCW arc through
+    // (12.9,12.9) ending at (20,10) — inside position_min bounds.
+    f.run("G3 X20 Y10 I10 J0");
+    EXPECT_NEAR(f.gm_->lastPosition()[0], 20., 1e-9);
+    EXPECT_NEAR(f.gm_->lastPosition()[1], 10., 1e-9);
+}
+
+TEST(GcodeArcs, FullCircleReturnsToStart)
+{
+    GmFixture f(arcsConfig());
+    ASSERT_NE(loadArcs(f), nullptr);
+    f.ready();
+    f.run({"G1 X10 Y0 F6000"});
+    // Target == current position with nonzero offset -> full circle
+    // of radius 10 around center (10,10), staying in bounds.
+    f.run("G2 X10 Y0 I0 J10");
+    EXPECT_NEAR(f.gm_->lastPosition()[0], 10., 1e-9);
+    EXPECT_NEAR(f.gm_->lastPosition()[1], 0., 1e-9);
+}
+
+TEST(GcodeArcs, HelicalArcMovesZ)
+{
+    GmFixture f(arcsConfig());
+    ASSERT_NE(loadArcs(f), nullptr);
+    f.ready();
+    f.run({"G1 X10 Y0 F6000"});
+    f.run("G2 X20 Y10 I10 J0 Z5");
+    EXPECT_NEAR(f.gm_->lastPosition()[0], 20., 1e-9);
+    EXPECT_NEAR(f.gm_->lastPosition()[1], 10., 1e-9);
+    EXPECT_NEAR(f.gm_->lastPosition()[2], 5., 1e-9);
+}
+
+TEST(GcodeArcs, XZPlaneUsesIK)
+{
+    GmFixture f(arcsConfig());
+    ASSERT_NE(loadArcs(f), nullptr);
+    f.ready();
+    f.run({"G1 X10 Z0 F6000"});
+    f.run({"G18", "G2 X20 Z10 I10 K0"});
+    EXPECT_NEAR(f.gm_->lastPosition()[0], 20., 1e-9);
+    EXPECT_NEAR(f.gm_->lastPosition()[2], 10., 1e-9);
+}
+
+TEST(GcodeArcs, RelativeModeRejected)
+{
+    GmFixture f(arcsConfig());
+    ASSERT_NE(loadArcs(f), nullptr);
+    f.ready();
+    f.run("G91");
+    f.run("G2 X20 Y10 I10 J0");
+    EXPECT_NE(f.out.find("does not support relative move mode"),
+              std::string::npos);
+}
+
+TEST(GcodeArcs, MissingOffsetsRejected)
+{
+    GmFixture f(arcsConfig());
+    ASSERT_NE(loadArcs(f), nullptr);
+    f.ready();
+    f.run("G2 X20 Y10");
+    EXPECT_NE(f.out.find("requires IJ"), std::string::npos);
+}
+
+TEST(GcodeArcs, RParamRejected)
+{
+    GmFixture f(arcsConfig());
+    ASSERT_NE(loadArcs(f), nullptr);
+    f.ready();
+    f.run("G2 X20 Y10 R15");
+    EXPECT_NE(f.out.find("does not support R moves"), std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// KLIPPY-046 — firmware_retraction.py port: G10/G11 + parameter commands.
+// ---------------------------------------------------------------------------
+
+TEST(FirmwareRetraction, G10G11RetractCycle)
+{
+    GmFixture f(cartesianConfig() +
+               "\n[firmware_retraction]\n"
+               "retract_length = 5\n"
+               "retract_speed = 30\n"
+               "unretract_extra_length = 1\n"
+               "unretract_speed = 15\n");
+    auto root = f.rootSection();
+    auto fr = f.printer->loadObject(root, "firmware_retraction");
+    ASSERT_NE(fr, nullptr);
+    f.ready();
+
+    // G10: relative E-5 (retract_length), is_retracted latches.
+    f.run("G10");
+    EXPECT_NEAR(f.gm_->lastPosition()[3], -5., 1e-9);
+    // Second G10 is a no-op while retracted.
+    f.run("G10");
+    EXPECT_NEAR(f.gm_->lastPosition()[3], -5., 1e-9);
+    // G11: relative E+6 (retract + unretract_extra_length).
+    f.run("G11");
+    EXPECT_NEAR(f.gm_->lastPosition()[3], 1., 1e-9);
+    // G11 again is a no-op.
+    f.run("G11");
+    EXPECT_NEAR(f.gm_->lastPosition()[3], 1., 1e-9);
+}
+
+TEST(FirmwareRetraction, SetAndGetRetraction)
+{
+    GmFixture f(cartesianConfig() +
+               "\n[firmware_retraction]\n"
+               "retract_length = 5\n"
+               "retract_speed = 30\n");
+    auto root = f.rootSection();
+    ASSERT_NE(f.printer->loadObject(root, "firmware_retraction"), nullptr);
+    f.ready();
+
+    f.out.clear();
+    f.run("GET_RETRACTION");
+    EXPECT_NE(f.out.find("RETRACT_LENGTH=5.00000"), std::string::npos);
+    EXPECT_NE(f.out.find("RETRACT_SPEED=30.00000"), std::string::npos);
+    EXPECT_NE(f.out.find("UNRETRACT_EXTRA_LENGTH=0.00000"),
+              std::string::npos);
+    EXPECT_NE(f.out.find("UNRETRACT_SPEED=10.00000"),
+              std::string::npos);
+
+    f.run({"SET_RETRACTION RETRACT_LENGTH=8 UNRETRACT_EXTRA_LENGTH=2 "
+           "RETRACT_SPEED=40 UNRETRACT_SPEED=20"});
+    f.out.clear();
+    f.run("GET_RETRACTION");
+    EXPECT_NE(f.out.find("RETRACT_LENGTH=8.00000"), std::string::npos);
+    EXPECT_NE(f.out.find("RETRACT_SPEED=40.00000"), std::string::npos);
+    EXPECT_NE(f.out.find("UNRETRACT_EXTRA_LENGTH=2.00000"),
+              std::string::npos);
+    EXPECT_NE(f.out.find("UNRETRACT_SPEED=20.00000"),
+              std::string::npos);
+}
+
+TEST(FirmwareRetraction, SetRetractionClearsRetractedState)
+{
+    GmFixture f(cartesianConfig() +
+               "\n[firmware_retraction]\nretract_length = 5\n");
+    auto root = f.rootSection();
+    ASSERT_NE(f.printer->loadObject(root, "firmware_retraction"), nullptr);
+    f.ready();
+
+    f.run("G10");
+    EXPECT_NEAR(f.gm_->lastPosition()[3], -5., 1e-9);
+    // SET_RETRACTION resets is_retracted -> next G10 retracts again.
+    f.run("SET_RETRACTION RETRACT_LENGTH=2");
+    f.run("G10");
+    EXPECT_NEAR(f.gm_->lastPosition()[3], -7., 1e-9);
+}
+
+TEST(FirmwareRetraction, StatusKeys)
+{
+    GmFixture f(cartesianConfig() +
+               "\n[firmware_retraction]\n"
+               "retract_length = 3.5\n"
+               "retract_speed = 25\n"
+               "unretract_extra_length = 0.5\n"
+               "unretract_speed = 12\n");
+    auto root = f.rootSection();
+    auto fr = f.printer->loadObject(root, "firmware_retraction");
+    ASSERT_NE(fr, nullptr);
+    f.ready();
+
+    auto st = fr->getStatus(0.);
+    EXPECT_DOUBLE_EQ(*statusNum(st, "retract_length"), 3.5);
+    EXPECT_DOUBLE_EQ(*statusNum(st, "retract_speed"), 25.);
+    EXPECT_DOUBLE_EQ(*statusNum(st, "unretract_extra_length"), 0.5);
+    EXPECT_DOUBLE_EQ(*statusNum(st, "unretract_speed"), 12.);
+    // Upstream status does not expose unretract_length.
+    EXPECT_EQ(st.items.count("unretract_length"), 0u);
+}
