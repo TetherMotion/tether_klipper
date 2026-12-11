@@ -22,6 +22,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -61,6 +62,16 @@ struct Fixture {
         gcode->registerCommand(
             "TESTLINE",
             [this](GcodeCommand&) { ++sdLines_; }, true);
+        // GATEWAIT suspends until the test releases gate_ — stands in
+        // for M400/heater-wait/macro commands that yield mid-dispatch.
+        gcode->registerAsyncCommand(
+            "GATEWAIT",
+            [this](GcodeCommand&) -> Task<void> {
+                gateEntered_ = true;
+                co_await *gate_;
+                co_return;
+            },
+            true);
 
         const std::string cfg =
             "[gcode_move]\n[gcode_macro]\n[aio_executor]\n"
@@ -75,6 +86,7 @@ struct Fixture {
         {
             printer.loadObject(root, s);
         }
+        gate_.emplace(reactor);
         printer.sendEventWhile("klippy:connect", [] { return true; });
         // GCodeMove::handleReady requires a 'toolhead' object this
         // fixture deliberately does not build (no MCU/kinematics); the
@@ -130,6 +142,8 @@ struct Fixture {
     std::filesystem::path sdDir_;
     std::vector<std::string> out;
     int sdLines_ = 0;
+    std::optional<Completion<void>> gate_;
+    bool gateEntered_ = false;
 };
 
 /// Upstream cmd_M25 blocks in do_pause() until the work handler exits;
@@ -287,6 +301,48 @@ TEST(SdcardPause, SdcardResetFileWaitsForActivePrint)
 
     EXPECT_FALSE(f.vSd->isActive());
     EXPECT_EQ(f.statsState(), "standby"); // print_stats.reset()
+}
+
+/// Pause while the SD handler is suspended inside a yielding command
+/// (M400/heater-wait/macro stand-in).  Upstream do_pause's wait exits
+/// as soon as cmd_from_sd is true — which covers the whole run_script
+/// dispatch — so PAUSE completes immediately (is_paused set,
+/// SAVE_GCODE_STATE run) while the handler is still parked; the handler
+/// itself exits at its loop check once the command finishes.
+TEST(SdcardPause, PauseDuringSuspendedSdCommand)
+{
+    Fixture f;
+    f.writeSdFile("gate.gcode", "GATEWAIT\nTESTLINE\n");
+    f.gcode->processCommands({"M23 gate.gcode"});
+    f.gcode->processCommands({"M24"});
+
+    // Pump until the handler is parked inside GATEWAIT.
+    for (int i = 0; i < 50 && !f.gateEntered_; ++i)
+        pump(f.reactor, 0.02);
+    ASSERT_TRUE(f.gateEntered_);
+    ASSERT_TRUE(f.vSd->isActive());
+
+    f.out.clear();
+    f.gcode->processCommands({"PAUSE"});
+    pump(f.reactor, 0.05);
+
+    // cmd_from_sd escape: PAUSE completed during the suspension —
+    // is_paused is set but the handler has NOT exited yet (upstream:
+    // work_timer still registered, print_stats still "printing").
+    EXPECT_TRUE(f.pauseResume->isPaused());
+    EXPECT_TRUE(f.vSd->isActive());
+    EXPECT_EQ(f.statsState(), "printing");
+
+    // Release the command: handler finishes the line, sees
+    // must_pause_work at the loop check, exits -> note_pause.
+    f.gate_->complete();
+    for (int i = 0; i < 50 && f.vSd->isActive(); ++i)
+        pump(f.reactor, 0.02);
+
+    EXPECT_FALSE(f.vSd->isActive());
+    EXPECT_EQ(f.statsState(), "paused");
+    // The TESTLINE after GATEWAIT was never dispatched.
+    EXPECT_EQ(f.sdLines_, 0);
 }
 
 } // namespace
