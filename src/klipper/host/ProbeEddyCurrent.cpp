@@ -25,6 +25,7 @@
 #include "tether/klipper/host/BulkSensor.hpp"
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/ConfigWrapper.hpp"
+#include "tether/klipper/host/EddyDriftCompensation.hpp"
 #include "tether/klipper/host/Errors.hpp"
 #include "tether/klipper/host/GcodeCommand.hpp"
 #include "tether/klipper/host/GcodeDispatch.hpp"
@@ -172,24 +173,9 @@ std::optional<EddyMatrix> eddyGaussianSolve(EddyMatrix m, EddyMatrix res)
     return eddyMatTransp(rest);
 }
 
-// ---------------------------------------------------------------------------
-// Drift compensation (upstream DummyDriftCompensation +
-// register_drift_compensation hook used by [temperature_probe]).
-// ---------------------------------------------------------------------------
-
-class EddyDriftCompensation {
-public:
-    virtual ~EddyDriftCompensation() = default;
-    virtual double getTemperature() { return 0.; }
-    virtual void noteZCalibrationStart() {}
-    virtual void noteZCalibrationFinish() {}
-    virtual double adjustFreq(double freq, double /*temp*/) {
-        return freq;
-    }
-    virtual double unadjustFreq(double freq) { return freq; }
-};
-
-class EddyDummyDriftCompensation final : public EddyDriftCompensation {};
+// Drift compensation interface moved to
+// include/tether/klipper/host/EddyDriftCompensation.hpp (shared with
+// [temperature_probe]).
 
 // ---------------------------------------------------------------------------
 // EddyCalibration — upstream EddyCalibration (Ldc1612Calibration iface).
@@ -1999,6 +1985,7 @@ private:
 
 class PrinterEddyProbe final : public PrinterObject,
                                public IProbeInterface,
+                               public IEddyDriftProbe,
                                public std::enable_shared_from_this<
                                    PrinterEddyProbe> {
 public:
@@ -2092,13 +2079,13 @@ public:
     }
 
     /// Upstream add_client passthrough.
-    void addClient(BatchBulkHelper::ClientCallback cb)
+    void addClient(BatchBulkHelper::ClientCallback cb) override
     {
         sensor_->addClient(std::move(cb));
     }
     /// Upstream register_drift_compensation.
     void registerDriftCompensation(
-        std::shared_ptr<EddyDriftCompensation> comp)
+        std::shared_ptr<EddyDriftCompensation> comp) override
     {
         calibration_.registerDriftCompensation(std::move(comp));
     }

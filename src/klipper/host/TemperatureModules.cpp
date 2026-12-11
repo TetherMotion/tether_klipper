@@ -27,6 +27,7 @@
 #include "tether/klipper/host/McuSerial.hpp"
 #include "tether/klipper/host/Pins.hpp"
 #include "tether/klipper/host/SpiTemperature.hpp"
+#include "tether/klipper/host/TemperatureProbe.hpp"
 
 namespace tether::klipper::host {
 
@@ -1987,6 +1988,10 @@ void registerTemperatureModules(ModuleRegistry& registry)
     // spi_temperature.load_config — MAX31856/31855/6675/31865
     // thermocouple/RTD sensor factories (KLIPPY-040).
     registerSpiTemperatureModule(registry);
+
+    // temperature_probe.load_config_prefix — probe temperature sensor
+    // and eddy-probe drift compensation (KLIPPY-040).
+    registerTemperatureProbeModule(registry);
 }
 
 } // namespace tether::klipper::host
