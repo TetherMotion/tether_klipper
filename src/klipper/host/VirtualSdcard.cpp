@@ -141,15 +141,23 @@ VirtualSdcard::VirtualSdcard(ConfigWrapper& config)
     gcode_->registerCommand("M21", [this](GcodeCommand& g) { cmdM21(g); });
     gcode_->registerCommand("M23", [this](GcodeCommand& g) { cmdM23(g); });
     gcode_->registerCommand("M24", [this](GcodeCommand& g) { cmdM24(g); });
-    gcode_->registerCommand("M25", [this](GcodeCommand& g) { cmdM25(g); });
+    // M25 blocks in upstream do_pause() until the work handler exits —
+    // async so the wait suspends instead of stalling the reactor.
+    gcode_->registerAsyncCommand(
+        "M25",
+        [this](GcodeCommand& g) -> Task<void> { return cmdM25Task(g); },
+        false, "Pause SD print");
     gcode_->registerCommand("M26", [this](GcodeCommand& g) { cmdM26(g); });
     gcode_->registerCommand("M27", [this](GcodeCommand& g) { cmdM27(g); });
     for (const char* cmd : {"M28", "M29", "M30"})
         gcode_->registerCommand(
             cmd, [this](GcodeCommand& g) { cmdError(g); });
-    gcode_->registerCommand(
+    // SDCARD_RESET_FILE's upstream _reset_file() blocks in do_pause()
+    // while a print streams (no preceding busy check) — async for the
+    // same reason as M25.
+    gcode_->registerAsyncCommand(
         "SDCARD_RESET_FILE",
-        [this](GcodeCommand& g) { cmdSdcardResetFile(g); },
+        [this](GcodeCommand& g) -> Task<void> { return cmdSdcardResetFileTask(g); },
         false, "Clears a loaded SD File. Stops the print if necessary");
     gcode_->registerCommand(
         "SDCARD_PRINT_FILE",
@@ -173,6 +181,9 @@ VirtualSdcard::VirtualSdcard(ConfigWrapper& config)
 
 VirtualSdcard::~VirtualSdcard()
 {
+    // Release pauseTask() waiters so a shutdown mid-print cannot leave
+    // a command coroutine suspended forever.
+    signalPauseWaiters();
     // A suspended workTask_ is destroyed with the frame; pending
     // Completion waiters are skipped safely (dead-waiter handoff).
 }
@@ -301,7 +312,6 @@ void VirtualSdcard::loadFile(GcodeCommand& gcmd, const std::string& filename,
     filePath_ = fullPath;
     filePosition_ = 0;
     fileSize_ = fsize;
-    nextFilePosition_ = 0;
     printStats_->setCurrentFile(filename);
 }
 
@@ -309,16 +319,33 @@ void VirtualSdcard::resetFile(GcodeCommand* gcmd)
 {
     (void)gcmd;
     if (fileOpen_) {
-        // Upstream do_pause() blocks until the work handler exits; our
-        // coroutine exits asynchronously.  Bump the epoch so its stats
-        // note is suppressed — reset() below produces the same final
-        // state as upstream's note-then-reset ordering.
+        // M23/SDCARD_PRINT_FILE reach here only after the isActive()
+        // busy check, so upstream's do_pause() inside _reset_file is a
+        // no-op; the flag+epoch path stays as defense in depth.
         doPause();
         workEpoch_++;
         closeFile();
     }
+    resetFileTail();
+}
+
+Task<void> VirtualSdcard::resetFileTask()
+{
+    if (fileOpen_) {
+        // SDCARD_RESET_FILE has no busy check upstream — _reset_file's
+        // do_pause() genuinely waits for the work handler to exit.
+        co_await pauseTask();
+        closeFile();
+    }
+    resetFileTail();
+    co_return;
+}
+
+void VirtualSdcard::resetFileTail()
+{
+    // Upstream _reset_file tail: file_position/file_size only —
+    // next_file_position is left untouched upstream as well.
     filePosition_ = fileSize_ = 0;
-    nextFilePosition_ = 0;
     printStats_->reset();
     printer_->sendEvent("virtual_sdcard:reset_file");
 }
@@ -357,7 +384,7 @@ void VirtualSdcard::cmdM21(GcodeCommand& gcmd)
 
 void VirtualSdcard::cmdM23(GcodeCommand& gcmd)
 {
-    if (workActive_)
+    if (isActive())
         throw CommandError("SD busy");
     resetFile(&gcmd);
     std::string filename = gcmd.rawParams();
@@ -378,15 +405,16 @@ void VirtualSdcard::cmdM24(GcodeCommand& gcmd)
     doResume();
 }
 
-void VirtualSdcard::cmdM25(GcodeCommand& gcmd)
+Task<void> VirtualSdcard::cmdM25Task(GcodeCommand& gcmd)
 {
     (void)gcmd;
-    doPause();
+    co_await pauseTask();
+    co_return;
 }
 
 void VirtualSdcard::cmdM26(GcodeCommand& gcmd)
 {
-    if (workActive_)
+    if (isActive())
         throw CommandError("SD busy");
     // Upstream gcmd.get_int('S', minval=0): S is required.
     if (gcmd.params().find("S") == nullptr)
@@ -405,17 +433,18 @@ void VirtualSdcard::cmdM27(GcodeCommand& gcmd)
         std::format("SD printing byte {}/{}", filePosition_, fileSize_));
 }
 
-void VirtualSdcard::cmdSdcardResetFile(GcodeCommand& gcmd)
+Task<void> VirtualSdcard::cmdSdcardResetFileTask(GcodeCommand& gcmd)
 {
     if (cmdFromSd_)
         throw CommandError(
             "SDCARD_RESET_FILE cannot be run from the sdcard");
-    resetFile(&gcmd);
+    co_await resetFileTask();
+    co_return;
 }
 
 void VirtualSdcard::cmdSdcardPrintFile(GcodeCommand& gcmd)
 {
-    if (workActive_)
+    if (isActive())
         throw CommandError("SD busy");
     resetFile(&gcmd);
     std::string filename = gcmd.get("FILENAME");
@@ -437,38 +466,66 @@ void VirtualSdcard::doPause()
     }
 }
 
+Task<void> VirtualSdcard::pauseTask()
+{
+    // Upstream do_pause(): no-op when the work timer is gone; the flag
+    // is still set first so a not-yet-dispatched handler exits at its
+    // first loop check (upstream registers work_timer at do_resume).
+    if (!isActive())
+        co_return;
+    mustPauseWork_ = true;
+    if (cmdFromSd_)
+        co_return; // upstream `not cmd_from_sd` wait escape
+    auto done = std::make_shared<Completion<void>>(printer_->reactor());
+    pauseWaiters_.push_back(done);
+    co_await *done;
+    co_return;
+}
+
+void VirtualSdcard::signalPauseWaiters()
+{
+    auto waiters = std::move(pauseWaiters_);
+    pauseWaiters_.clear();
+    for (auto& w : waiters)
+        w->complete();
+}
+
 void VirtualSdcard::doResume()
 {
-    if (workActive_)
+    if (isActive())
         throw CommandError("SD busy");
     mustPauseWork_ = false;
     workTask_ = workHandler();
 }
 
-void VirtualSdcard::doCancel()
+Task<void> VirtualSdcard::cancelTask()
 {
     if (fileOpen_) {
-        // Upstream do_pause() then close + note_cancel.  When the
-        // coroutine is still live its stats note is suppressed via the
-        // epoch bump; replicate upstream's note_pause -> note_cancel
-        // ordering for the stat fields it would have updated.
-        if (workActive_) {
-            doPause();
-            workEpoch_++;
-            printStats_->notePause();
+        if (isActive()) {
+            // Upstream do_cancel -> do_pause(): waits for the work
+            // handler to exit.  Its tail runs note_pause while the file
+            // is still open — preserving upstream's
+            // note_pause -> note_cancel ordering with no epoch hack.
+            co_await pauseTask();
+            // When pauseTask() returned via the cmd_from_sd escape the
+            // handler is still live; leaving the epoch untouched lets
+            // its tail record note_complete after our note_cancel —
+            // the upstream quirk.  Otherwise the tail already ran
+            // note_pause, preserving upstream ordering with no epoch
+            // hack needed.
         }
         closeFile();
         printStats_->noteCancel();
     }
     filePosition_ = fileSize_ = 0;
-    nextFilePosition_ = 0;
+    co_return;
 }
 
 // -- Events / stats ------------------------------------------------------------
 
 void VirtualSdcard::handleAnalyzeShutdown(const EventArgs& /*args*/)
 {
-    if (!workActive_)
+    if (!isActive())
         return;
     const uint64_t filePosition = filePosition_;
     // Upstream schedules log_debug_data on the reactor: dump the g-code
@@ -507,7 +564,7 @@ void VirtualSdcard::handleAnalyzeShutdown(const EventArgs& /*args*/)
 StatusValue VirtualSdcard::handleDebuginputExit(const EventArgs& /*args*/)
 {
     // When in batch debugging mode, wait until sdcard idle before exiting.
-    return statusBool(!workActive_);
+    return statusBool(!isActive());
 }
 
 StatusMap VirtualSdcard::getStatus(double /*eventtime*/)
@@ -520,7 +577,7 @@ StatusMap VirtualSdcard::getStatus(double /*eventtime*/)
                         static_cast<double>(fileSize_)
                   : 0.;
     out.items["progress"] = statusDouble(progress);
-    out.items["is_active"] = statusBool(workActive_);
+    out.items["is_active"] = statusBool(isActive());
     out.items["file_position"] = statusInt(
         static_cast<int64_t>(filePosition_));
     out.items["file_size"] = statusInt(static_cast<int64_t>(fileSize_));
@@ -530,7 +587,7 @@ StatusMap VirtualSdcard::getStatus(double /*eventtime*/)
 std::pair<bool, std::string>
 VirtualSdcard::stats(double /*eventtime*/)
 {
-    if (!workActive_)
+    if (!isActive())
         return {false, ""};
     return {true, std::format("sd_pos={}", filePosition_)};
 }
@@ -582,6 +639,7 @@ Task<void> VirtualSdcard::workHandler()
         // M24 with no file loaded — upstream logs the seek failure.
         printer_->log("virtual_sdcard seek");
         workActive_ = false;
+        signalPauseWaiters();
         co_return;
     }
     file_.clear();
@@ -589,6 +647,7 @@ Task<void> VirtualSdcard::workHandler()
     if (!file_) {
         printer_->log("virtual_sdcard seek");
         workActive_ = false;
+        signalPauseWaiters();
         co_return;
     }
 
@@ -668,6 +727,7 @@ Task<void> VirtualSdcard::workHandler()
             if (!file_) {
                 workActive_ = false;
                 cmdFromSd_ = false;
+                signalPauseWaiters();
                 co_return;
             }
             lines.clear();
@@ -686,6 +746,7 @@ Task<void> VirtualSdcard::workHandler()
             printStats_->noteComplete();
         }
     }
+    signalPauseWaiters();
     co_return;
 }
 

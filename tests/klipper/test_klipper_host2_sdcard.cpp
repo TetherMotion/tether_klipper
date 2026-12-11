@@ -1,0 +1,293 @@
+/**
+ * @file test_klipper_host2_sdcard.cpp
+ * @brief Tests for host2 virtual_sdcard + pause_resume + print_stats:
+ * cooperative pause/cancel semantics matching upstream's blocking
+ * do_pause()/do_cancel() busy-wait (KLIPPY R8).
+ */
+
+#include <gtest/gtest.h>
+
+#include "tether/klipper/host/AioExecutor.hpp"
+#include "tether/klipper/host/ConfigFile.hpp"
+#include "tether/klipper/host/ConfigWrapper.hpp"
+#include "tether/klipper/host/GcodeDispatch.hpp"
+#include "tether/klipper/host/GcodeMacro.hpp"
+#include "tether/klipper/host/GcodeMove.hpp"
+#include "tether/klipper/host/ModuleRegistry.hpp"
+#include "tether/klipper/host/PauseResume.hpp"
+#include "tether/klipper/host/PrintStats.hpp"
+#include "tether/klipper/host/Printer.hpp"
+#include "tether/klipper/host/Reactor.hpp"
+#include "tether/klipper/host/VirtualSdcard.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace tether::klipper::host {
+namespace {
+
+/// Advance the reactor's monotonic clock, dispatching timers and
+/// resuming suspended command/work coroutines.
+void pump(Reactor& reactor, double seconds = 0.05)
+{
+    reactor.pause(reactor.monotonic() + seconds);
+}
+
+struct Fixture {
+    Fixture() : args{}, printer(reactor, args)
+    {
+        sdDir_ = std::filesystem::temp_directory_path() /
+                 ("tether_sd_" + std::to_string(::getpid()));
+        std::filesystem::create_directories(sdDir_);
+
+        addEarlyPrinterObjects(printer);
+        auto& reg = printer.moduleRegistry();
+        registerGcodeMoveModule(reg);
+        registerGcodeMacroModule(reg);
+        registerAioExecutorModule(reg);
+        registerPrintStatsModule(reg);
+        registerVirtualSdcardModule(reg);
+        registerPauseResumeModule(reg);
+        gcode = dynamic_cast<GcodeDispatch*>(
+            printer.lookupObject("gcode", nullptr).get());
+        if (!gcode)
+            throw std::runtime_error("gcode object missing");
+        gcode->registerOutputHandler(
+            [this](const std::string& m) { out.push_back(m); });
+        gcode->registerCommand(
+            "TESTLINE",
+            [this](GcodeCommand&) { ++sdLines_; }, true);
+
+        const std::string cfg =
+            "[gcode_move]\n[gcode_macro]\n[aio_executor]\n"
+            "[print_stats]\n[virtual_sdcard]\npath = " + sdDir_.string() +
+            "\n[pause_resume]\n";
+        ConfigFile fc = ConfigFileReader::buildFileconfig(cfg, "test");
+        auto tracking = std::make_shared<ConfigAccessTracking>();
+        ConfigWrapper root(&printer, &fc, tracking, "");
+        for (const char* s :
+             {"gcode_move", "gcode_macro", "aio_executor", "print_stats",
+              "virtual_sdcard", "pause_resume"})
+        {
+            printer.loadObject(root, s);
+        }
+        printer.sendEventWhile("klippy:connect", [] { return true; });
+        // GCodeMove::handleReady requires a 'toolhead' object this
+        // fixture deliberately does not build (no MCU/kinematics); the
+        // gcode ready flag is set by the earlier-registered gcode
+        // handler, so swallowing the throw leaves SD commands usable.
+        try {
+            printer.sendEventWhile("klippy:ready", [] { return true; });
+        } catch (const std::exception&) {
+        }
+
+        vSd = dynamic_cast<VirtualSdcard*>(
+            printer.lookupObject("virtual_sdcard", nullptr).get());
+        pauseResume = dynamic_cast<PauseResume*>(
+            printer.lookupObject("pause_resume", nullptr).get());
+        stats = dynamic_cast<PrintStats*>(
+            printer.lookupObject("print_stats", nullptr).get());
+        if (!vSd || !pauseResume || !stats)
+            throw std::runtime_error("sd/pause/stats objects missing");
+    }
+
+    ~Fixture()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(sdDir_, ec);
+    }
+
+    void writeSdFile(const std::string& name, const std::string& body)
+    {
+        std::ofstream f(sdDir_ / name, std::ios::binary);
+        f << body;
+    }
+
+    std::string statsField(const char* key) const
+    {
+        auto m = stats->getStatus(0.0);
+        const auto it = m.items.find(key);
+        if (it == m.items.end())
+            return "";
+        if (const auto* s = std::get_if<std::string>(&it->second.data))
+            return *s;
+        return "";
+    }
+    std::string statsState() const { return statsField("state"); }
+    std::string statsMessage() const { return statsField("message"); }
+
+    Reactor reactor;
+    StartArgs args;
+    Printer printer;
+    GcodeDispatch* gcode = nullptr;
+    VirtualSdcard* vSd = nullptr;
+    PauseResume* pauseResume = nullptr;
+    PrintStats* stats = nullptr;
+    std::filesystem::path sdDir_;
+    std::vector<std::string> out;
+    int sdLines_ = 0;
+};
+
+/// Upstream cmd_M25 blocks in do_pause() until the work handler exits;
+/// the async port suspends the command batch the same way — the "ok"
+/// ack and any following commands in the batch must not appear until
+/// the handler has actually stopped.
+TEST(SdcardPause, M25WaitsForWorkHandlerExit)
+{
+    Fixture f;
+    f.writeSdFile("pause.gcode",
+                  "TESTLINE\nTESTLINE\nTESTLINE\nTESTLINE\n");
+    f.gcode->processCommands({"M23 pause.gcode"});
+    f.gcode->processCommands({"M24"});
+    ASSERT_TRUE(f.vSd->isActive());
+
+    f.out.clear();
+    f.gcode->processCommands({"M25", "TESTLINE"});
+
+    // The batch is suspended inside M25's do_pause wait: no acks yet and
+    // the work handler has not been released.
+    EXPECT_TRUE(f.out.empty());
+    EXPECT_TRUE(f.vSd->isActive());
+
+    pump(f.reactor);
+
+    // Handler exited (note_pause recorded while file was open), then the
+    // batch resumed in order.
+    EXPECT_FALSE(f.vSd->isActive());
+    EXPECT_EQ(f.statsState(), "paused");
+    ASSERT_EQ(f.out.size(), 2u);
+    EXPECT_EQ(f.out[0], "ok"); // M25
+    EXPECT_EQ(f.out[1], "ok"); // TESTLINE
+}
+
+/// PAUSE goes through send_pause_command -> do_pause upstream; the async
+/// port must suspend until the sd work handler exits before running
+/// SAVE_GCODE_STATE and setting is_paused.
+TEST(SdcardPause, PauseCommandSuspendsUntilHandlerExits)
+{
+    Fixture f;
+    f.writeSdFile("p.gcode", "TESTLINE\nTESTLINE\nTESTLINE\n");
+    f.gcode->processCommands({"M23 p.gcode"});
+    f.gcode->processCommands({"M24"});
+    ASSERT_TRUE(f.vSd->isActive());
+
+    f.out.clear();
+    f.gcode->processCommands({"PAUSE"});
+
+    // Still suspended: not paused yet, sd still streaming.
+    EXPECT_FALSE(f.pauseResume->isPaused());
+    EXPECT_TRUE(f.vSd->isActive());
+
+    pump(f.reactor);
+
+    EXPECT_TRUE(f.pauseResume->isPaused()) << f.statsMessage();
+    EXPECT_FALSE(f.vSd->isActive());
+    EXPECT_EQ(f.statsState(), "paused") << f.statsMessage();
+    ASSERT_FALSE(f.out.empty());
+    EXPECT_EQ(f.out.back(), "ok");
+}
+
+/// M24 after PAUSE restarts the work handler (upstream do_resume) and
+/// the print runs to completion -> print_stats "complete".  (The full
+/// RESUME command additionally runs RESTORE_GCODE_STATE MOVE=1 which
+/// requires a toolhead — covered by the E2E fixtures.)
+TEST(SdcardPause, ResumeRestartsStreamingToCompletion)
+{
+    Fixture f;
+    f.writeSdFile("r.gcode", "TESTLINE\nTESTLINE\n");
+    f.gcode->processCommands({"M23 r.gcode"});
+    f.gcode->processCommands({"M24"});
+    f.gcode->processCommands({"PAUSE"});
+    pump(f.reactor);
+    ASSERT_TRUE(f.pauseResume->isPaused());
+    ASSERT_EQ(f.statsState(), "paused");
+
+    f.out.clear();
+    f.gcode->processCommands({"M24"});
+    // do_resume is non-blocking upstream — handler restarts immediately.
+    EXPECT_TRUE(f.vSd->isActive());
+
+    for (int i = 0; i < 20 && f.vSd->isActive(); ++i)
+        pump(f.reactor);
+
+    EXPECT_FALSE(f.vSd->isActive());
+    EXPECT_EQ(f.statsState(), "complete");
+}
+
+/// CANCEL_PRINT -> do_cancel waits for the handler, closes the file and
+/// records note_cancel (final print_stats state "cancelled").
+TEST(SdcardPause, CancelPrintAwaitsHandlerAndNotesCancel)
+{
+    Fixture f;
+    f.writeSdFile("c.gcode", "TESTLINE\nTESTLINE\nTESTLINE\n");
+    f.gcode->processCommands({"M23 c.gcode"});
+    f.gcode->processCommands({"M24"});
+    ASSERT_TRUE(f.vSd->isActive());
+
+    f.out.clear();
+    f.gcode->processCommands({"CANCEL_PRINT"});
+    EXPECT_TRUE(f.vSd->isActive()); // still waiting for handler exit
+
+    pump(f.reactor);
+
+    EXPECT_FALSE(f.vSd->isActive());
+    EXPECT_EQ(f.statsState(), "cancelled");
+    // File closed: M27 reports not printing and file_path is null.
+    f.out.clear();
+    f.gcode->processCommands({"M27"});
+    EXPECT_TRUE(std::any_of(
+        f.out.begin(), f.out.end(),
+        [](const std::string& m) {
+            return m.find("Not SD printing") != std::string::npos;
+        }));
+}
+
+/// A PAUSE line inside the sd file itself exercises upstream's
+/// `cmd_from_sd` deadlock escape: do_pause sets the flag but does not
+/// wait, so the handler can exit on its own.  Without the escape the
+/// command would deadlock — the test completing at all proves it.
+TEST(SdcardPause, PauseInsideSdFileDoesNotDeadlock)
+{
+    Fixture f;
+    f.writeSdFile("selfpause.gcode",
+                  "TESTLINE\nPAUSE\nTESTLINE\n");
+    f.gcode->processCommands({"M23 selfpause.gcode"});
+    f.gcode->processCommands({"M24"});
+
+    for (int i = 0; i < 50 && f.vSd->isActive(); ++i)
+        pump(f.reactor, 0.02);
+
+    EXPECT_TRUE(f.pauseResume->isPaused()) << f.statsMessage();
+    EXPECT_FALSE(f.vSd->isActive());
+    EXPECT_EQ(f.statsState(), "paused") << f.statsMessage();
+    // Only the line before PAUSE was dispatched — the handler exited
+    // at the loop check once must_pause_work was set.
+    EXPECT_EQ(f.sdLines_, 1);
+}
+
+/// SDCARD_RESET_FILE has no busy check upstream — its _reset_file ->
+/// do_pause genuinely waits for an active print to stop.
+TEST(SdcardPause, SdcardResetFileWaitsForActivePrint)
+{
+    Fixture f;
+    f.writeSdFile("reset.gcode", "TESTLINE\nTESTLINE\nTESTLINE\n");
+    f.gcode->processCommands({"M23 reset.gcode"});
+    f.gcode->processCommands({"M24"});
+    ASSERT_TRUE(f.vSd->isActive());
+
+    f.out.clear();
+    f.gcode->processCommands({"SDCARD_RESET_FILE"});
+    EXPECT_TRUE(f.vSd->isActive()); // suspended in do_pause wait
+
+    pump(f.reactor);
+
+    EXPECT_FALSE(f.vSd->isActive());
+    EXPECT_EQ(f.statsState(), "standby"); // print_stats.reset()
+}
+
+} // namespace
+} // namespace tether::klipper::host

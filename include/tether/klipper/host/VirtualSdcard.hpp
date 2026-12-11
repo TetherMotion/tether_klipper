@@ -61,14 +61,28 @@ public:
     /// Returns immediately; the coroutine exits on its next yield (see
     /// file header for the synchronous-handler rationale).
     void doPause();
+    /// Upstream do_pause() blocking form for async callers: sets the
+    /// flag and suspends until the work handler has actually exited —
+    /// upstream's `while work_timer is not None and not cmd_from_sd`
+    /// busy-wait.  Returns without waiting when idle or when invoked
+    /// mid-dispatch from the sd card itself (upstream's deadlock
+    /// escape: `cmd_from_sd` short-circuits the wait).
+    Task<void> pauseTask();
     /// Upstream do_resume(): clear the pause flag and (re)start streaming.
     /// Throws CommandError("SD busy") while a print is active.
     void doResume();
-    /// Upstream do_cancel(): stop streaming, close the file, note cancel.
-    void doCancel();
+    /// Upstream do_cancel() blocking form: awaits streaming stop (like
+    /// upstream do_pause inside do_cancel), then closes + note_cancel.
+    /// When invoked mid-dispatch from sd, upstream's do_pause returns
+    /// immediately and the work handler's exit path records
+    /// note_complete after note_cancel — replicated by leaving the
+    /// epoch untouched in that case.
+    Task<void> cancelTask();
 
-    /// Upstream is_active(): a work handler is running.
-    bool isActive() const { return workActive_; }
+    /// Upstream is_active(): a work handler is running or pending
+    /// (upstream checks work_timer is not None — covers the
+    /// resume-requested-but-not-yet-dispatched window too).
+    bool isActive() const { return workActive_ || !workTask_.done(); }
     /// Upstream is_cmd_from_sd().
     bool isCmdFromSd() const { return cmdFromSd_; }
     /// Upstream get_file_position() (next_file_position).
@@ -96,8 +110,15 @@ private:
     /// Upstream _load_file(gcmd, filename, check_subdirs).
     void loadFile(GcodeCommand& gcmd, const std::string& filename,
                   bool checkSubdirs);
-    /// Upstream _reset_file().
+    /// Upstream _reset_file() — synchronous path for M23 /
+    /// SDCARD_PRINT_FILE (upstream's inner do_pause() is a no-op there
+    /// because of the preceding busy check).
     void resetFile(GcodeCommand* gcmd);
+    /// Async _reset_file() for SDCARD_RESET_FILE — awaits the work
+    /// handler like upstream's blocking do_pause().
+    Task<void> resetFileTask();
+    /// Shared _reset_file() tail (positions, stats.reset, event).
+    void resetFileTail();
 
     // -- G-code commands --------------------------------------------------------
     void cmdError(GcodeCommand& gcmd);
@@ -105,10 +126,10 @@ private:
     void cmdM21(GcodeCommand& gcmd);
     void cmdM23(GcodeCommand& gcmd);
     void cmdM24(GcodeCommand& gcmd);
-    void cmdM25(GcodeCommand& gcmd);
+    Task<void> cmdM25Task(GcodeCommand& gcmd);
     void cmdM26(GcodeCommand& gcmd);
     void cmdM27(GcodeCommand& gcmd);
-    void cmdSdcardResetFile(GcodeCommand& gcmd);
+    Task<void> cmdSdcardResetFileTask(GcodeCommand& gcmd);
     void cmdSdcardPrintFile(GcodeCommand& gcmd);
 
     // -- Lifecycle / events -----------------------------------------------------
@@ -146,6 +167,10 @@ private:
     /// Bumped by reset/cancel to suppress the coroutine's stats note.
     uint64_t workEpoch_ = 0;
     Task<void> workTask_;
+    /// pauseTask() waiters, completed by the work handler on exit.
+    std::vector<std::shared_ptr<Completion<void>>> pauseWaiters_;
+    /// Complete and clear all pauseTask() waiters (work-handler exit).
+    void signalPauseWaiters();
 };
 
 /// Register the 'virtual_sdcard' module (load_config singleton).

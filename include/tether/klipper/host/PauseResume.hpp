@@ -15,6 +15,7 @@
 #include <string>
 
 #include "tether/klipper/host/PrinterObject.hpp"
+#include "tether/klipper/host/ReactorTask.hpp"
 #include "tether/klipper/host/StatusTypes.hpp"
 
 namespace tether::klipper::host {
@@ -41,6 +42,9 @@ public:
      * @brief Upstream send_pause_command / send_resume_command — public
      * in C++ because filament sensors and palette2 invoke them from
      * event/timer callbacks exactly like upstream modules do.
+     * Synchronous send_pause_command keeps the flag-only approximation
+     * of upstream's blocking do_pause() (those contexts cannot
+     * co_await); the g-code commands use the async Task variants below.
      */
     void sendPauseCommand();
     void sendResumeCommand();
@@ -50,10 +54,13 @@ private:
     bool isSdActive() const;
     void clearPause(GcodeCommand& gcmd);
 
-    void cmdPause(GcodeCommand& gcmd);
+    /// Async variants used by the g-code commands: upstream's
+    /// do_pause()/do_cancel() busy-wait becomes a cooperative suspend.
+    Task<void> sendPauseCommandTask();
+    Task<void> cmdPauseTask(GcodeCommand& gcmd);
+    Task<void> cmdCancelPrintTask(GcodeCommand& gcmd);
     void cmdResume(GcodeCommand& gcmd);
     void cmdClearPause(GcodeCommand& gcmd);
-    void cmdCancelPrint(GcodeCommand& gcmd);
 
     GcodeDispatch* gcode_ = nullptr;
     Printer* printer_ = nullptr;
