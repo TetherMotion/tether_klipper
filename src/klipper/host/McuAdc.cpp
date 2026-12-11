@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <format>
 
 #include "tether/klipper/host/Errors.hpp"
@@ -144,8 +143,12 @@ void MCUAdc::handleAnalogInState(const ResponseParams& params)
     std::vector<AdcSample> samples;
     samples.reserve(num);
     for (size_t i = 0; i < num; ++i) {
-        uint16_t v = 0;
-        std::memcpy(&v, raw.data() + i * 2, 2); // little-endian host
+        // Upstream struct.Struct('<H').unpack_from — explicit LE u16.
+        const uint16_t v = static_cast<uint16_t>(
+            static_cast<unsigned char>(raw[i * 2]) |
+            (static_cast<uint16_t>(
+                 static_cast<unsigned char>(raw[i * 2 + 1]))
+             << 8));
         const int64_t lastReadClock =
             nextClock - static_cast<int64_t>(num - i) * reportClock_;
         const double readTime = mcu_.clockToPrintTime(lastReadClock);
