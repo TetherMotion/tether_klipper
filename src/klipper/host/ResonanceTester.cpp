@@ -520,7 +520,8 @@ ResonanceTester::ResonanceTester(ConfigWrapper& config)
         std::array<double, 3> pt{};
         for (int k = 0; k < 3; ++k) {
             try {
-                pt[k] = std::stod(row[k]);
+                // Upstream parser=float is strict.
+                pt[k] = ConfigFile::parseFloat(row[k]);
             } catch (const std::exception&) {
                 throw ConfigError("Invalid probe_points parameter");
             }
@@ -639,8 +640,9 @@ Task<void> ResonanceTester::testResonancesRun(
                 "Invalid POINT parameter, must be 'x,y,z'");
         std::array<double, 3> pt{};
         try {
+            // Python float() strictness (see parseAxis).
             for (int i = 0; i < 3; ++i)
-                pt[i] = std::stod(coords[i]);
+                pt[i] = ConfigFile::parseFloat(coords[i]);
         } catch (const std::exception&) {
             throw CommandError(
                 "Invalid POINT parameter, must be 'x,y,z' where x, y "
@@ -988,12 +990,12 @@ std::optional<TestAxis> ResonanceTester::parseAxis(GcodeCommand& gcmd,
                                                    const std::string& rawAxis)
 {
     (void)gcmd;
-    if (rawAxis.empty())
-        return std::nullopt;
+    // Upstream lowercases raw_axis in place — error messages below use
+    // the lowercased form.
     const std::string lower = toLower(rawAxis);
     if (lower == "x" || lower == "y" || lower == "z")
         return TestAxis(lower);
-    // Split on ',' — 2 or 3 components.
+    // Split on ',' — 2 or 3 components ("" splits to a single "").
     std::vector<std::string> dirs;
     size_t pos = 0;
     while (true) {
@@ -1006,14 +1008,16 @@ std::optional<TestAxis> ResonanceTester::parseAxis(GcodeCommand& gcmd,
         pos = comma + 1;
     }
     if (dirs.size() != 2 && dirs.size() != 3)
-        throw CommandError("Invalid format of axis '" + rawAxis + "'");
+        throw CommandError("Invalid format of axis '" + lower + "'");
     std::array<double, 3> dir{};
     try {
-        dir[0] = std::stod(dirs[0]);
-        dir[1] = std::stod(dirs[1]);
-        dir[2] = dirs.size() == 3 ? std::stod(dirs[2]) : 0.;
+        // Python float() is strict — ConfigFile::parseFloat rejects
+        // trailing garbage that std::stod would silently accept.
+        dir[0] = ConfigFile::parseFloat(dirs[0]);
+        dir[1] = ConfigFile::parseFloat(dirs[1]);
+        dir[2] = dirs.size() == 3 ? ConfigFile::parseFloat(dirs[2]) : 0.;
     } catch (const std::exception&) {
-        throw CommandError("Unable to parse axis direction '" + rawAxis +
+        throw CommandError("Unable to parse axis direction '" + lower +
                            "'");
     }
     return TestAxis(dir);
@@ -1067,7 +1071,9 @@ std::pair<double, double> lookupZLimitsImpl(PrinterConfig& configfile)
             printerCfg = statusMap(it->second);
     }
     if (!printerCfg)
-        throw CommandError("Unable to determine printer Z limits");
+        // Upstream sconfig['printer'] -> AttributeError/KeyError:
+        // internal error, not a clean command error.
+        throw ConfigError("Unable to determine printer Z limits");
     double maxZVelocity =
         printerCfg->items.count("max_z_velocity")
             ? statusDouble(*printerCfg, "max_z_velocity",
@@ -1085,7 +1091,7 @@ std::pair<double, double> lookupZLimitsImpl(PrinterConfig& configfile)
         maxZAccel = statusDouble(*printerCfg, "max_accel",
                                  std::numeric_limits<double>::quiet_NaN());
     if (std::isnan(maxZVelocity) || std::isnan(maxZAccel))
-        throw CommandError("Unable to determine printer Z limits");
+        throw ConfigError("Unable to determine printer Z limits");
     return {maxZVelocity, maxZAccel};
 }
 

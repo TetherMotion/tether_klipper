@@ -213,14 +213,23 @@ void AxisInputShaper::enableShaping()
 
 void AxisInputShaper::report(GcodeCommand& gcmd) const
 {
+    // Upstream iterates params.get_status() — an OrderedDict in the
+    // fixed order shaper_type, shaper_freq, damping_ratio.  StatusMap
+    // is a sorted std::map, so emit the upstream order explicitly.
+    static const char* kKeyOrder[] = {"shaper_type", "shaper_freq",
+                                      "damping_ratio"};
     const StatusMap st = params_.getStatus();
     std::string info;
     bool first = true;
-    for (const auto& [key, value] : st.items) {
+    for (const char* key : kKeyOrder) {
+        auto it = st.items.find(key);
+        if (it == st.items.end())
+            continue;
         if (!first)
             info += ' ';
         first = false;
-        info += key + "_" + axis_ + ":" + asStatusString(value);
+        info += std::string(key) + "_" + axis_ + ":" +
+                asStatusString(it->second);
     }
     gcmd.responder()->respondInfo(info);
 }
@@ -261,8 +270,13 @@ InputShaper::InputShaper(ConfigWrapper& config)
 
 void InputShaper::connect()
 {
-    toolhead_ = dynamic_cast<ToolHead*>(
+    // Upstream lookup_object('toolhead') — config_error when absent,
+    // internal error on a wrong-typed object.
+    auto* th = dynamic_cast<ToolHead*>(
         printer_->lookupObject("toolhead").get());
+    if (!th)
+        throw ConfigError("toolhead object has unexpected type");
+    toolhead_ = th;
     // Upstream lookup_object('dual_carriage', None) — no dual_carriage
     // module exists in host2 yet, so the enabled-check block is skipped.
     if (auto dc = printer_->lookupObject("dual_carriage", nullptr)) {
@@ -323,8 +337,11 @@ void InputShaper::updateKinematics()
 
 void InputShaper::updateInputShaping(bool throwCommandError)
 {
+    // Unreachable once klippy:connect succeeded (connect() now raises
+    // ConfigError on a missing toolhead); upstream would AttributeError
+    // here, so keep the internal-error class.
     if (!toolhead_)
-        throw CommandError("input_shaper is not connected to a toolhead");
+        throw ConfigError("input_shaper is not connected to a toolhead");
     toolhead_->flushStepGeneration();
     Kinematics* kin = toolhead_->getKinematics();
     std::vector<AxisInputShaper*> failedShapers;
