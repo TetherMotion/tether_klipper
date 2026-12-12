@@ -20,6 +20,37 @@
 #define TETHER_HAVE_POSIX_TERMIOS 1
 #endif
 
+#if defined(__linux__)
+// Kernel UAPI termios2 layout (stable ABI, asm-generic/termbits.h). The
+// legacy TCSETS termios has no c_ispeed/c_ospeed fields, so arbitrary baud
+// rates can only round-trip through the TCGETS2/TCSETS2 ioctls — this is
+// what pyserial and glibc >= 2.42 use internally for BOTHER rates. Defined
+// locally because <asm/termbits.h> conflicts with glibc's struct termios.
+// The tag name matches the kernel's so the TCGETS2/TCSETS2 ioctl macros
+// (which take sizeof(struct termios2)) resolve to the same 44-byte ABI.
+struct termios2 {
+    tcflag_t c_iflag;
+    tcflag_t c_oflag;
+    tcflag_t c_cflag;
+    tcflag_t c_lflag;
+    cc_t c_line;
+    cc_t c_cc[19];
+    speed_t c_ispeed;
+    speed_t c_ospeed;
+};
+
+#ifndef BOTHER
+// BOTHER selects c_ispeed/c_ospeed for non-standard baud rates. It is a
+// Linux kernel extension defined only in <asm-generic/termbits.h>, which
+// glibc's <termios.h> does not pull in — without this fallback the custom
+// baud path silently could not be expressed. On Linux BOTHER == CBAUDEX.
+#ifndef CBAUDEX
+#define CBAUDEX 000000010000
+#endif
+#define BOTHER CBAUDEX
+#endif
+#endif
+
 namespace tether::klipper::host {
 namespace {
 
@@ -63,9 +94,32 @@ int openUart(const std::string& port, uint32_t baud)
 }
 
 // cfsetispeed/cfsetospeed only know the standard B* rates; arbitrary baud
-// (e.g. 250000) needs BOTHER + c_ispeed/c_ospeed on Linux.
+// (e.g. 250000) needs BOTHER + c_ispeed/c_ospeed. On Linux those fields
+// only exist in the termios2 ABI — the legacy TCSETS termios cannot carry
+// them, which is why glibc did not gain BOTHER support until 2.42.
 bool setBaud(int fd, uint32_t baud)
 {
+#if defined(__linux__) && defined(TCSETS2)
+    struct termios2 t2 {};
+    if (::ioctl(fd, TCGETS2, &t2) == 0) {
+        // Standard rates keep their B* constant in c_cflag (learned via a
+        // scratch glibc termios); unknown rates get BOTHER.
+        tcflag_t baudBits = BOTHER;
+        struct termios gt {};
+        if (::tcgetattr(fd, &gt) == 0 &&
+            ::cfsetispeed(&gt, static_cast<speed_t>(baud)) == 0 &&
+            ::cfsetospeed(&gt, static_cast<speed_t>(baud)) == 0) {
+            baudBits = gt.c_cflag & static_cast<tcflag_t>(CBAUD);
+        }
+        t2.c_ispeed = baud;
+        t2.c_ospeed = baud;
+        t2.c_cflag =
+            (t2.c_cflag & ~static_cast<tcflag_t>(CBAUD)) | baudBits;
+        if (::ioctl(fd, TCSETS2, &t2) == 0)
+            return true;
+        // Old kernels without termios2 fall through to the legacy path.
+    }
+#endif
     struct termios t {};
     if (::tcgetattr(fd, &t) < 0)
         return false;

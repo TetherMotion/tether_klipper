@@ -23,6 +23,23 @@
 #include <unistd.h>
 #include <vector>
 
+#if defined(__linux__)
+// Kernel UAPI termios2 layout — same definition as SerialLineControl.cpp.
+// The legacy TCGETS termios has no ispeed/ospeed fields and glibc < 2.42
+// cannot express BOTHER rates through cfgetospeed(), so the authoritative
+// readback for a custom baud is the TCGETS2 ioctl.
+struct termios2 {
+    tcflag_t c_iflag;
+    tcflag_t c_oflag;
+    tcflag_t c_cflag;
+    tcflag_t c_lflag;
+    cc_t c_line;
+    cc_t c_cc[19];
+    speed_t c_ispeed;
+    speed_t c_ospeed;
+};
+#endif
+
 namespace tether::klipper::host {
 namespace {
 
@@ -81,10 +98,22 @@ TEST(SerialLineControl, Stk500v2LeaveWritesEscapeSequence)
         << [&] { std::string h; for (unsigned char c : wire) { char b[4]; snprintf(b,4,"%02x",c); h+=b; } return h; }();
 
     // Baud restored to origBaud on the pty's termios (persists after the
-    // transient handle closes).
+    // transient handle closes). The legacy TCGETS termios carries no
+    // ispeed/ospeed fields and glibc < 2.42 cfgetospeed() cannot express
+    // BOTHER rates, so read back through TCGETS2 — the same ABI the
+    // implementation uses.
+#if defined(__linux__) && defined(TCGETS2)
+    {
+        struct termios2 t2 {};
+        ASSERT_EQ(::ioctl(pty.slave, TCGETS2, &t2), 0);
+        EXPECT_EQ(t2.c_ospeed, static_cast<speed_t>(250000));
+        EXPECT_EQ(t2.c_ispeed, static_cast<speed_t>(250000));
+    }
+#else
     struct termios tio {};
     ASSERT_EQ(::tcgetattr(pty.slave, &tio), 0);
     EXPECT_EQ(cfgetospeed(&tio), static_cast<speed_t>(250000));
+#endif
 }
 
 TEST(SerialLineControl, ArduinoResetCompletesOnUart)

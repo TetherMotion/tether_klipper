@@ -1,6 +1,7 @@
 #include "tether/klipper/host/GcodeCommand.hpp"
 
 #include <cctype>
+#include <charconv>
 #include <cmath>
 
 #include "tether/klipper/host/ConfigFile.hpp" // ConfigFile::parseInt/parseFloat

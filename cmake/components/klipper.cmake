@@ -45,7 +45,8 @@ file(GLOB_RECURSE TETHER_KLIPPER_SOURCES CONFIGURE_DEPENDS
 # all of Boost from source or rely on Boost package targets that are not present
 # in Debian/Ubuntu's Boost 1.90 packaging.  This keeps the dependency private,
 # header-light, and pinned while still using system Boost/RapidJSON.
-set(TETHER_JINJA2CPP_ROOT "${TETHER_ROOT}/dependencies/jinja2cpp")
+set(TETHER_JINJA2CPP_ROOT "${TETHER_ROOT}/dependencies/jinja2cpp" CACHE PATH
+    "Jinja2Cpp source tree (must match the TetherMotion fork revision pinned by the parent repo)")
 if(NOT EXISTS "${TETHER_JINJA2CPP_ROOT}/include/jinja2cpp/template.h")
     message(FATAL_ERROR
         "dependencies/jinja2cpp submodule is missing or incomplete. "
