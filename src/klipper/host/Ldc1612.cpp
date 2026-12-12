@@ -9,8 +9,8 @@
 //   - DriveCurrentCalibrate is folded into Ldc1612 (driveCur_ member +
 //     mux command registration in the ctor), matching upstream's
 //     per-sensor LDC_CALIBRATE_DRIVE_CURRENT CHIP <name> command.
-//   - The mux endpoint (ldc1612/dump_ldc1612) is skipped — webhooks mux
-//     endpoints are not ported (same omission as Hx71xLoadCell.cpp).
+//   - The mux endpoint (ldc1612/dump_ldc1612) mirrors upstream's
+//     batch_bulk.add_mux_endpoint registration.
 
 #include <cmath>
 #include <cstdint>
@@ -196,6 +196,17 @@ Ldc1612::Ldc1612(ConfigWrapper& config, Ldc1612Calibration* calibration)
             },
             "Calibrate LDC1612 DRIVE_CURRENT register");
     }
+
+    // Upstream: batch_bulk.add_mux_endpoint("ldc1612/dump_ldc1612",
+    // "sensor", self.name, {'header': hdr}).
+    StatusList header;
+    header.items.push_back(statusString("time"));
+    header.items.push_back(statusString("frequency"));
+    header.items.push_back(statusString("z"));
+    StatusMap apiResp;
+    apiResp.items["header"] = statusArray(std::move(header));
+    batchBulk_.addMuxEndpoint("ldc1612/dump_ldc1612", "sensor", name_,
+                              std::move(apiResp));
 }
 
 void Ldc1612::setupTriggerAnalog(int triggerAnalogOid)

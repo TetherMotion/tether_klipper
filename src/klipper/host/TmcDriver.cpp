@@ -886,13 +886,22 @@ TmcStallguardDump::TmcStallguardDump(ConfigWrapper& config,
     // (sg2_supp is a bool); the helper stays active with sg_result=-1
     // samples, matching upstream behavior.
     active_ = true;
-    // Bulk API (the webhooks mux endpoint is not ported — same gap as
-    // BulkSensor.hpp documents).
+    // Bulk API
     batchBulk_ = std::make_unique<BatchBulkHelper>(
         *printer_,
         [this](double et) { return dumpTask(et); },
         [this]() { return start(); },
         [this]() { return stop(); });
+    // Upstream: add_mux_endpoint("tmc/stallguard_dump", "name",
+    // self.stepper_name, {'header': ('time','sg_result','cs_actual')}).
+    StatusList header;
+    header.items.push_back(statusString("time"));
+    header.items.push_back(statusString("sg_result"));
+    header.items.push_back(statusString("cs_actual"));
+    StatusMap apiResp;
+    apiResp.items["header"] = statusArray(std::move(header));
+    batchBulk_->addMuxEndpoint("tmc/stallguard_dump", "name",
+                               stepperName_, std::move(apiResp));
 }
 
 Task<void> TmcStallguardDump::start()

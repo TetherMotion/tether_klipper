@@ -13,9 +13,8 @@
  *   - numpy lstsq in load_calibration is replaced by normal-equations
  *     Gaussian elimination (the design matrix has exactly two nonzeros
  *     per row; full_steps >= calibration_count in practice).
- *   - The webhooks mux endpoint (angle/dump_angle) is not ported — the
- *     host2 webhooks object does not exist yet (same gap as
- *     bulk_sensor/LDC1612).
+ *   - The webhooks mux endpoint (angle/dump_angle) mirrors upstream's
+ *     batch_bulk.add_mux_endpoint registration.
  *   - G-code handlers that touch the MCU are reactor Tasks scheduled
  *     through the guarded-command pattern (GcodeHandler is synchronous).
  */
@@ -1597,8 +1596,13 @@ public:
             [this] { return finishMeasurements(); }, kBatchUpdates);
         name_ = angleSecondWord(config.getName());
         calibration_.setBatchBulk(batchBulk_.get());
-        // Upstream batch_bulk.add_mux_endpoint("angle/dump_angle", ...)
-        // is not ported (no webhooks object).
+        StatusList header;
+        header.items.push_back(statusString("time"));
+        header.items.push_back(statusString("angle"));
+        StatusMap apiResp;
+        apiResp.items["header"] = statusArray(std::move(header));
+        batchBulk_->addMuxEndpoint("angle/dump_angle", "sensor", name_,
+                                   std::move(apiResp));
     }
 
     bool hasGetStatus() const override { return true; }

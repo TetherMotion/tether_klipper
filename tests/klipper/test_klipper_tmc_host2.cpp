@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -17,11 +18,16 @@
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/Errors.hpp"
+#include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/ModuleRegistry.hpp"
 #include "tether/klipper/host/Mcu.hpp"
+#include "tether/klipper/host/Printer.hpp"
+#include "tether/klipper/host/Reactor.hpp"
+#include "tether/klipper/host/StatusTypes.hpp"
 #include "tether/klipper/host/TmcComm.hpp"
 #include "tether/klipper/host/TmcDriver.hpp"
 #include "tether/klipper/host/TmcField.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 
 namespace tether::klipper::host {
 namespace {
@@ -267,6 +273,85 @@ TEST(TmcCurrentHelperTest, Tmc2660RequiresSenseResistor) {
     EXPECT_NEAR(info.maxCur, 2.4, 1e-9);
     EXPECT_FALSE(info.hold.has_value());
     EXPECT_FALSE(info.reqHold.has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Stallguard bulk dump endpoint (tmc/stallguard_dump)
+// ---------------------------------------------------------------------------
+
+/// Field tables with DRV_STATUS — required for the stallguard dump to
+/// activate (upstream returns early without it).
+AllFields stallguardFields()
+{
+    AllFields f = fakeFields();
+    f["DRV_STATUS"] = {{"sg_result", 0x3ff}, {"cs_actual", 0x1f << 16}};
+    return f;
+}
+
+TEST(TmcStallguardDumpTest, RegistersStallguardDumpEndpoint) {
+    Reactor reactor;
+    StartArgs args;
+    Printer printer(reactor, args);
+    addEarlyPrinterObjects(printer);
+    addEarlyPrinterObjectsWebhooks(printer);
+
+    ConfigFile fc = ConfigFileReader::buildFileconfig(
+        "[tmc2209 stepper_x]\n", "test");
+    auto tracking = std::make_shared<ConfigAccessTracking>();
+    ConfigWrapper cfg(&printer, &fc, tracking, "tmc2209 stepper_x");
+    FakeTmcDevice dev(stallguardFields());
+
+    TmcStallguardDump dump(cfg, dev);
+    EXPECT_TRUE(dump.active());
+
+    auto* wh = dynamic_cast<Webhooks*>(
+        printer.lookupObject("webhooks", nullptr).get());
+    ASSERT_NE(wh, nullptr);
+    const auto names = wh->endpointNames();
+    EXPECT_NE(std::find(names.begin(), names.end(), "tmc/stallguard_dump"),
+              names.end());
+    EXPECT_NO_THROW(wh->getCallback("tmc/stallguard_dump"));
+
+    // The mux key is the stepper name: a different name must raise
+    // WebRequestError (upstream mux endpoint miss).
+    StatusMap params;
+    params.items["name"] = statusString("stepper_y");
+    auto resp = wh->handleRequest(nullptr, "tmc/stallguard_dump",
+                                  std::move(params), statusInt(1));
+    ASSERT_TRUE(resp.has_value());
+    ASSERT_TRUE(resp->items.count("error"));
+    const auto* err =
+        std::get_if<std::unique_ptr<StatusMap>>(&resp->items.at("error").data);
+    ASSERT_NE(err, nullptr);
+    ASSERT_TRUE((*err)->items.count("error"));
+    const auto* kind = std::get_if<std::string>(
+        &(*err)->items.at("error").data);
+    ASSERT_NE(kind, nullptr);
+    EXPECT_EQ(*kind, "WebRequestError");
+}
+
+TEST(TmcStallguardDumpTest, NoEndpointWithoutDrvStatus) {
+    Reactor reactor;
+    StartArgs args;
+    Printer printer(reactor, args);
+    addEarlyPrinterObjects(printer);
+    addEarlyPrinterObjectsWebhooks(printer);
+
+    ConfigFile fc = ConfigFileReader::buildFileconfig(
+        "[tmc2209 stepper_x]\n", "test");
+    auto tracking = std::make_shared<ConfigAccessTracking>();
+    ConfigWrapper cfg(&printer, &fc, tracking, "tmc2209 stepper_x");
+    FakeTmcDevice dev(fakeFields());
+
+    TmcStallguardDump dump(cfg, dev);
+    EXPECT_FALSE(dump.active());
+
+    auto* wh = dynamic_cast<Webhooks*>(
+        printer.lookupObject("webhooks", nullptr).get());
+    ASSERT_NE(wh, nullptr);
+    const auto names = wh->endpointNames();
+    EXPECT_EQ(std::find(names.begin(), names.end(), "tmc/stallguard_dump"),
+              names.end());
 }
 
 // ---------------------------------------------------------------------------

@@ -10,8 +10,25 @@
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/PrinterObject.hpp"
 #include "tether/klipper/host/VirtualSdcard.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 
 namespace tether::klipper::host {
+
+namespace {
+
+/// Fire-and-forget gcode.run_script (upstream run_script call sites).
+Task<void> spawnRunScript(GcodeDispatch* gcode, std::string script)
+{
+    co_await gcode->runScript(script);
+}
+
+void spawnScript(GcodeDispatch* gcode, const std::string& script)
+{
+    auto task = spawnRunScript(gcode, script);
+    task.detach();
+}
+
+} // namespace
 
 PauseResume::PauseResume(ConfigWrapper& config)
     : PrinterObject(config.getPrinter())
@@ -50,9 +67,21 @@ PauseResume::PauseResume(ConfigWrapper& config)
         false, "Cancel the current print");
 
     // Upstream registers webhooks endpoints pause_resume/{pause,resume,
-    // cancel}; the host2 webhooks object is not yet ported, so the
-    // endpoints are omitted (the commands remain available to macros
-    // and the HTTP layer can invoke them via gcode).
+    // cancel}; each runs the corresponding gcode script.
+    auto whObj = printer_->lookupObject("webhooks", nullptr);
+    auto* wh = dynamic_cast<Webhooks*>(whObj.get());
+    if (!wh)
+        throw ConfigError(
+            "pause_resume requires a 'webhooks' printer object");
+    wh->registerEndpoint("pause_resume/pause", [this](WebRequest&) {
+        spawnScript(gcode_, "PAUSE");
+    });
+    wh->registerEndpoint("pause_resume/resume", [this](WebRequest&) {
+        spawnScript(gcode_, "RESUME");
+    });
+    wh->registerEndpoint("pause_resume/cancel", [this](WebRequest&) {
+        spawnScript(gcode_, "CANCEL_PRINT");
+    });
 }
 
 void PauseResume::handleConnect()

@@ -58,6 +58,23 @@ uint8_t respByte(const ResponseParams& params, size_t idx)
     return idx < r.size() ? static_cast<uint8_t>(r[idx]) : 0;
 }
 
+/// Upstream per-driver bulk dump endpoint:
+/// batch_bulk.add_mux_endpoint(path, "sensor", self.name, {'header': hdr})
+/// with hdr = ('time', 'x_acceleration', 'y_acceleration',
+/// 'z_acceleration').
+void addAccelDumpEndpoint(AccelChipBase& base, const std::string& path)
+{
+    StatusList header;
+    header.items.push_back(statusString("time"));
+    header.items.push_back(statusString("x_acceleration"));
+    header.items.push_back(statusString("y_acceleration"));
+    header.items.push_back(statusString("z_acceleration"));
+    StatusMap apiResp;
+    apiResp.items["header"] = statusArray(std::move(header));
+    base.batchBulk->addMuxEndpoint(path, "sensor", base.name,
+                                   std::move(apiResp));
+}
+
 /// Python round(x, n) — round-half-even via nearbyint.
 double pyRound(double v, int digits)
 {
@@ -652,6 +669,7 @@ Adxl345::Adxl345(ConfigWrapper& config)
         [this] { return startMeasurements(); },
         [this] { return finishMeasurements(); }, kAccelBatchUpdates);
     base_.chipLabel = "ADXL345";
+    addAccelDumpEndpoint(base_, "adxl345/dump_adxl345");
 }
 
 std::shared_ptr<AccelQueryHelper> Adxl345::startInternalClient()
@@ -823,6 +841,7 @@ Bmi160::Bmi160(ConfigWrapper& config)
         [this] { return startMeasurements(); },
         [this] { return finishMeasurements(); }, kAccelBatchUpdates);
     base_.chipLabel = "BMI160";
+    addAccelDumpEndpoint(base_, "bmi160/dump_bmi160");
 }
 
 std::shared_ptr<AccelQueryHelper> Bmi160::startInternalClient()
@@ -1005,6 +1024,7 @@ Icm20948::Icm20948(ConfigWrapper& config)
         [this] { return startMeasurements(); },
         [this] { return finishMeasurements(); }, kAccelBatchUpdates);
     base_.chipLabel = "ICM20948";
+    addAccelDumpEndpoint(base_, "icm20948/dump_icm20948");
 }
 
 std::shared_ptr<AccelQueryHelper> Icm20948::startInternalClient()
@@ -1168,6 +1188,7 @@ Lis2dw::Lis2dw(ConfigWrapper& config, const std::string& lisType)
         [this] { return startMeasurements(); },
         [this] { return finishMeasurements(); }, kAccelBatchUpdates);
     base_.chipLabel = lisType_;
+    addAccelDumpEndpoint(base_, "lis2dw/dump_lis2dw");
 }
 
 std::shared_ptr<AccelQueryHelper> Lis2dw::startInternalClient()
@@ -1367,6 +1388,7 @@ Mpu9250::Mpu9250(ConfigWrapper& config)
         [this] { return startMeasurements(); },
         [this] { return finishMeasurements(); }, kAccelBatchUpdates);
     base_.chipLabel = "MPU9250";
+    addAccelDumpEndpoint(base_, "mpu9250/dump_mpu9250");
 }
 
 std::shared_ptr<AccelQueryHelper> Mpu9250::startInternalClient()

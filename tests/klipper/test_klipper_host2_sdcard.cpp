@@ -10,6 +10,7 @@
 #include "tether/klipper/host/AioExecutor.hpp"
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/ConfigWrapper.hpp"
+#include "tether/klipper/host/Errors.hpp"
 #include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/GcodeMacro.hpp"
 #include "tether/klipper/host/GcodeMove.hpp"
@@ -19,6 +20,7 @@
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/Reactor.hpp"
 #include "tether/klipper/host/VirtualSdcard.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -46,6 +48,7 @@ struct Fixture {
         std::filesystem::create_directories(sdDir_);
 
         addEarlyPrinterObjects(printer);
+        addEarlyPrinterObjectsWebhooks(printer);
         auto& reg = printer.moduleRegistry();
         registerGcodeMoveModule(reg);
         registerGcodeMacroModule(reg);
@@ -101,9 +104,11 @@ struct Fixture {
             printer.lookupObject("virtual_sdcard", nullptr).get());
         pauseResume = dynamic_cast<PauseResume*>(
             printer.lookupObject("pause_resume", nullptr).get());
+        webhooks = dynamic_cast<Webhooks*>(
+            printer.lookupObject("webhooks", nullptr).get());
         stats = dynamic_cast<PrintStats*>(
             printer.lookupObject("print_stats", nullptr).get());
-        if (!vSd || !pauseResume || !stats)
+        if (!vSd || !pauseResume || !stats || !webhooks)
             throw std::runtime_error("sd/pause/stats objects missing");
     }
 
@@ -138,6 +143,7 @@ struct Fixture {
     GcodeDispatch* gcode = nullptr;
     VirtualSdcard* vSd = nullptr;
     PauseResume* pauseResume = nullptr;
+    Webhooks* webhooks = nullptr;
     PrintStats* stats = nullptr;
     std::filesystem::path sdDir_;
     std::vector<std::string> out;
@@ -343,6 +349,110 @@ TEST(SdcardPause, PauseDuringSuspendedSdCommand)
     EXPECT_EQ(f.statsState(), "paused");
     // The TESTLINE after GATEWAIT was never dispatched.
     EXPECT_EQ(f.sdLines_, 0);
+}
+
+/// Upstream pause_resume.py registers pause_resume/{pause,resume,cancel}
+/// webhooks endpoints; the host2 port registers all three.
+TEST(PauseResumeEndpoints, EndpointsRegistered)
+{
+    Fixture f;
+    const auto names = f.webhooks->endpointNames();
+    for (const char* p : {"pause_resume/pause", "pause_resume/resume",
+                          "pause_resume/cancel"})
+        EXPECT_NE(std::find(names.begin(), names.end(), p), names.end())
+            << p;
+    // Unknown paths still raise WebRequestError.
+    EXPECT_THROW(f.webhooks->getCallback("pause_resume/bogus"),
+                 WebRequestError);
+}
+
+/// Upstream _handle_pause_request runs gcode.run_script("PAUSE").
+/// Without an active print PAUSE records "action:paused" and sets the
+/// paused flag (no SD handler to wait for).
+TEST(PauseResumeEndpoints, PauseRunsPauseScript)
+{
+    Fixture f;
+    ASSERT_FALSE(f.pauseResume->isPaused());
+    f.out.clear();
+
+    auto resp = f.webhooks->handleRequest(
+        nullptr, "pause_resume/pause", {}, StatusValue{int64_t{1}});
+    pump(f.reactor);
+
+    ASSERT_TRUE(resp.has_value());
+    EXPECT_TRUE(resp->items.count("result")) << "endpoint returned an error";
+    EXPECT_TRUE(f.pauseResume->isPaused());
+    EXPECT_TRUE(std::any_of(
+        f.out.begin(), f.out.end(),
+        [](const std::string& m) {
+            return m.find("action:paused") != std::string::npos;
+        })) << "PAUSE script did not run";
+}
+
+/// Upstream _handle_resume_request runs gcode.run_script("RESUME").
+/// With no paused print RESUME responds "Print is not paused, resume
+/// aborted" — proof the script reached the command handler.
+TEST(PauseResumeEndpoints, ResumeRunsResumeScript)
+{
+    Fixture f;
+    ASSERT_FALSE(f.pauseResume->isPaused());
+    f.out.clear();
+
+    f.webhooks->handleRequest(nullptr, "pause_resume/resume", {},
+                              StatusValue{int64_t{1}});
+    pump(f.reactor);
+
+    EXPECT_FALSE(f.pauseResume->isPaused());
+    EXPECT_TRUE(std::any_of(
+        f.out.begin(), f.out.end(),
+        [](const std::string& m) {
+            return m.find("resume aborted") != std::string::npos;
+        })) << "RESUME script did not run";
+}
+
+/// Upstream _handle_cancel_request runs gcode.run_script("CANCEL_PRINT").
+/// During an active print that is the full do_cancel path: the handler
+/// stops and print_stats records "cancelled".
+TEST(PauseResumeEndpoints, CancelRunsCancelPrintScript)
+{
+    Fixture f;
+    f.writeSdFile("ep.gcode", "TESTLINE\nTESTLINE\nTESTLINE\n");
+    f.gcode->processCommands({"M23 ep.gcode"});
+    f.gcode->processCommands({"M24"});
+    ASSERT_TRUE(f.vSd->isActive());
+
+    f.webhooks->handleRequest(nullptr, "pause_resume/cancel", {},
+                              StatusValue{int64_t{1}});
+    pump(f.reactor);
+
+    EXPECT_FALSE(f.vSd->isActive());
+    EXPECT_EQ(f.statsState(), "cancelled");
+}
+
+/// A webhooks endpoint running gcode must serialize with commands
+/// already in flight: the endpoint's run_script takes the gcode mutex,
+/// so a PAUSE issued mid-print pauses only after the current line.
+TEST(PauseResumeEndpoints, EndpointScriptRunsUnderGcodeMutex)
+{
+    Fixture f;
+    f.writeSdFile("mx.gcode", "GATEWAIT\nTESTLINE\n");
+    f.gcode->processCommands({"M23 mx.gcode"});
+    f.gcode->processCommands({"M24"});
+    for (int i = 0; i < 50 && !f.gateEntered_; ++i)
+        pump(f.reactor, 0.02);
+    ASSERT_TRUE(f.gateEntered_);
+
+    f.webhooks->handleRequest(nullptr, "pause_resume/pause", {},
+                              StatusValue{int64_t{1}});
+    pump(f.reactor, 0.05);
+
+    // The script is queued behind the in-flight GATEWAIT: nothing ran.
+    EXPECT_FALSE(f.pauseResume->isPaused());
+
+    f.gate_->complete();
+    for (int i = 0; i < 50 && !f.pauseResume->isPaused(); ++i)
+        pump(f.reactor, 0.02);
+    EXPECT_TRUE(f.pauseResume->isPaused()) << f.statsMessage();
 }
 
 } // namespace

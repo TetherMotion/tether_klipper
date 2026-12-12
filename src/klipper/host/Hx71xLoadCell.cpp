@@ -4,11 +4,9 @@
 // ce7002bedf37e938bb483572949f3703ac6476cb).
 //
 // Deviations from upstream:
-//   - ApiClientHelper's webhooks mux endpoints are not ported (host2 has
-//     no webhooks object — same gap as BulkSensor/BedMesh).  The
-//     client_cbs add_client/send path used by LoadCellSampleCollector
-//     and _track_force is preserved (same for load_cell_probe's tap
-//     broadcast).
+//   - ApiClientHelper's webhooks mux endpoints (load_cell/dump_force,
+//     load_cell_probe/dump_taps) mirror upstream's add_mux_endpoint
+//     registrations; the client_cbs add_client/send path is unchanged.
 //   - LoadCellSampleCollector's reactor.pause() blocking loop is a
 //     coroutine (reactorSleep) like the rest of host2.
 //   - load_cell_probe.py is ported in this file as well (it needs the
@@ -51,6 +49,7 @@
 #include "tether/klipper/host/StatusTypes.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
 #include "tether/klipper/host/TriggerAnalog.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 
 namespace tether::klipper::host {
 namespace {
@@ -505,10 +504,12 @@ namespace {
 constexpr double kLcRetryDelay = 0.05; // 20Hz
 constexpr double kLcMinCountsPerGram = 1.;
 
-/// Minimal ApiClientHelper: client callbacks only (webhooks mux
-/// endpoints are not ported — see file header).
+/// Upstream load_cell.ApiClientHelper: webhooks mux endpoint registration
+/// plus the client callback fan-out.
 class LcClientHelper {
 public:
+    explicit LcClientHelper(Printer& printer) : printer_(&printer) {}
+
     void addClient(BatchBulkHelper::ClientCallback cb)
     {
         clientCbs_.push_back(std::move(cb));
@@ -522,8 +523,44 @@ public:
                 it = clientCbs_.erase(it);
         }
     }
+    /// Upstream add_mux_endpoint: register the endpoint and remember the
+    /// header sent to each new client.
+    void addMuxEndpoint(const std::string& path, const std::string& key,
+                        const std::optional<std::string>& value,
+                        StatusMap webhooksStartResp)
+    {
+        webhooksStartResp_ = std::move(webhooksStartResp);
+        auto whObj = printer_->lookupObject("webhooks");
+        auto* wh = dynamic_cast<Webhooks*>(whObj.get());
+        if (!wh)
+            throw ConfigError("webhooks object has unexpected type");
+        wh->registerMuxEndpoint(path, key, value,
+                                [this](WebRequest& req) {
+                                    addWebhooksClient(req);
+                                });
+    }
 
 private:
+    /// Upstream _add_webhooks_client (BatchWebhooksClient).
+    void addWebhooksClient(WebRequest& req)
+    {
+        auto client = req.client();
+        static const StatusMap kEmptyTemplate;
+        auto templ = std::make_shared<StatusMap>(
+            cloneStatusMap(req.getDict("response_template", &kEmptyTemplate)));
+        addClient([client, templ](const StatusMap& msg) {
+            if (client->isClosed())
+                return false;
+            StatusMap tmp = cloneStatusMap(*templ);
+            tmp.items["params"] = statusObject(cloneStatusMap(msg));
+            client->send(tmp);
+            return true;
+        });
+        req.send(statusObject(cloneStatusMap(webhooksStartResp_)));
+    }
+
+    Printer* printer_ = nullptr;
+    StatusMap webhooksStartResp_;
     std::vector<BatchBulkHelper::ClientCallback> clientCbs_;
 };
 
@@ -774,7 +811,8 @@ LoadCell::LoadCell(ConfigWrapper& config,
                    std::shared_ptr<LoadCellSensorIface> sensor)
     : PrinterObject(config.getPrinter()),
       configName_(config.getName()),
-      name_(lcLastWord(config.getName())), sensor_(std::move(sensor))
+      name_(lcLastWord(config.getName())), sensor_(std::move(sensor)),
+      clients_(*config.getPrinter())
 {
     const int bufferSize = static_cast<int>(
         sensor_->getSamplesPerSecond() / 2);
@@ -793,7 +831,17 @@ LoadCell::LoadCell(ConfigWrapper& config,
                   .value_or(1.);
 
     registerLoadCellCommands(config, *this);
-    // upstream add_mux_endpoint skipped (no webhooks object).
+    // Upstream: self.clients.add_mux_endpoint("load_cell/dump_force",
+    // "load_cell", self.name, header).
+    StatusList header;
+    header.items.push_back(statusString("time"));
+    header.items.push_back(statusString("force (g)"));
+    header.items.push_back(statusString("counts"));
+    header.items.push_back(statusString("tare_counts"));
+    StatusMap apiResp;
+    apiResp.items["header"] = statusArray(std::move(header));
+    clients_.addMuxEndpoint("load_cell/dump_force", "load_cell", name_,
+                            std::move(apiResp));
 
     printer_->registerEventHandler("klippy:ready", [this](const EventArgs&) {
         handleReady();
@@ -2353,11 +2401,19 @@ public:
     LcTappingMove(ConfigWrapper& config, LcProbingMove& probingMove,
                   LcProbeConfigHelper& configHelper)
         : printer_(config.getPrinter()), probingMove_(&probingMove),
-          configHelper_(&configHelper), bestFit_(*config.getPrinter())
+          configHelper_(&configHelper), bestFit_(*config.getPrinter()),
+          clients_(*printer_)
     {
-        // webhooks mux endpoint "load_cell_probe/dump_taps" is not
-        // ported (host2 has no webhooks object); the client send path
-        // is preserved via LcClientHelper.
+        // Upstream: self._clients.add_mux_endpoint(
+        //   "load_cell_probe/dump_taps", "load_cell_probe", name, header)
+        // with name = config.get_name() and header {"probe_tap_event"}.
+        StatusList header;
+        header.items.push_back(statusString("probe_tap_event"));
+        StatusMap apiResp;
+        apiResp.items["header"] = statusArray(std::move(header));
+        clients_.addMuxEndpoint("load_cell_probe/dump_taps",
+                                "load_cell_probe", config.getName(),
+                                std::move(apiResp));
     }
 
     /// Upstream run_tap.
@@ -2410,8 +2466,7 @@ public:
 
         // Analyze the tap data
         LcTapAnalysis ppa(samples);
-        // broadcast tap event data (no webhooks clients in host2 —
-        // send() is a no-op until a client registers):
+        // broadcast tap event data to registered webhooks clients:
         StatusMap msg;
         msg.items["tap"] = statusObject(ppa.toDict());
         clients_.send(msg);

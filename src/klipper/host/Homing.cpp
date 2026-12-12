@@ -145,6 +145,7 @@ void StepperPosition::noteHomeEnd(double triggerTime)
     haltPos = stepper->getMcuPosition();
     trigPos = stepper->getPastMcuPosition(triggerTime);
     if (getenv("HOMING_DEBUG"))
+    {
         std::fprintf(stderr,
                      "[homing] %s tt=%.6f start=%lld halt=%lld trig=%lld"
                      " cmd=%.4f\n",
@@ -155,6 +156,7 @@ void StepperPosition::noteHomeEnd(double triggerTime)
         std::fprintf(stderr, "    off=%.4f stepdist=%.5f\n",
                      stepper->mcuPositionOffset(),
                      stepper->getStepDist());
+    }
 }
 
 void StepperPosition::verifyNoProbeSkew()
