@@ -436,20 +436,31 @@ std::vector<AxisStepSequence> MotionTranslator<Dim, T>::translate(
                 for (int i = 0; i <= numSamples; ++i)
                     rawPosMm[i] = static_cast<double>(axisSteps[eAxis][i]) / spm;
 
-                // Smooth velocity (mm/s) with a centered moving average.
+                // Smooth velocity (mm/s) with the upstream Klipper
+                // triangular kernel:
+                //   v_smooth(t) = ∫ v(x)·(hst − |t−x|) dx / hst²,
+                //   hst = smoothTime/2
+                // evaluated as a Riemann sum over the step-generation
+                // samples.  Samples outside the loaded trajectory
+                // contribute zero velocity with no renormalization,
+                // matching upstream's null-move boundary semantics.
                 std::vector<double> smoothedVelMm(numSamples + 1, 0.0);
                 if (paConfig_.smoothTime > 0.0) {
-                    int halfWindow = std::max(1,
-                        static_cast<int>(paConfig_.smoothTime / sampleIntervalSec / 2.0));
+                    const double hst = 0.5 * paConfig_.smoothTime;
+                    const double dt = sampleIntervalSec;
+                    const int halfWindow = std::max(1,
+                        static_cast<int>(std::ceil(hst / dt)));
+                    const double invHst2 = 1.0 / (hst * hst);
                     for (int i = 0; i <= numSamples; ++i) {
-                        double sum = 0.0;
-                        int count = 0;
-                        for (int j = std::max(0, i - halfWindow);
-                             j <= std::min(numSamples, i + halfWindow); ++j) {
-                            sum += axisVel[eAxis][j] / spm; // steps/sec → mm/s
-                            ++count;
+                        double acc = 0.0;
+                        for (int k = -halfWindow; k <= halfWindow; ++k) {
+                            const double w = hst - std::abs(k) * dt;
+                            if (w <= 0.0) continue;
+                            const int j = i + k;
+                            if (j < 0 || j > numSamples) continue; // v=0 outside
+                            acc += (axisVel[eAxis][j] / spm) * w; // steps/sec → mm/s
                         }
-                        smoothedVelMm[i] = (count > 0) ? sum / count : 0.0;
+                        smoothedVelMm[i] = acc * dt * invHst2;
                     }
                 } else {
                     for (int i = 0; i <= numSamples; ++i)
