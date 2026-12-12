@@ -151,6 +151,12 @@ struct TrsyncEmu {
         int motionSoid = -1;      // stepper that started the motion
         int64_t motionStartPos = 0; // executed pos at motion start
         int64_t triggerSteps = 0; // >0: fire after N steps of travel
+        /// Set when the bound trsync's expire clock has been reached
+        /// during this tick: the move is over by definition, so the
+        /// "switch sits at the move target" model may fire without
+        /// waiting for the quiet period (which a starved pump can
+        /// otherwise miss).
+        bool atDeadline = false;
         // Physical switch location per bound stepper: the executed
         // position at the first trigger plus the direction of travel
         // that hit it.  Re-arms fire when the executed position
@@ -439,6 +445,21 @@ struct TrsyncEmu {
         const uint64_t now = dev.clock().ticks64();
         for (auto& [oid, st] : steppers_)
             advance(dev, oid);
+        // Let endstops fire at the trsync deadline: a starved pump can
+        // step past the quiet period the move-end model needs, and the
+        // expire path would then report "no trigger" for a switch that
+        // is simply sitting at the move target.
+        for (auto& [eoid, e] : endstops_) {
+            e.atDeadline = false;
+            if (!e.armed || e.hit)
+                continue;
+            auto tit = trsyncs_.find(e.trsyncOid);
+            if (tit == trsyncs_.end())
+                continue;
+            e.atDeadline = tit->second.canTrigger &&
+                           tit->second.hasExpire &&
+                           now >= tit->second.expireClock;
+        }
         maybeTrigger(dev);
         for (auto& [oid, t] : trsyncs_) {
             if (!t.active)
@@ -573,7 +594,8 @@ struct TrsyncEmu {
                                      st.needReset ? 1 : 0, st.sched32);
                 } else {
                     fire = !st.active && st.pending.empty() &&
-                           now - st.lastActive64 >= kEndstopQuietTicks;
+                           (e.atDeadline ||
+                            now - st.lastActive64 >= kEndstopQuietTicks);
                 }
             }
             if (!fire)
