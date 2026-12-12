@@ -734,6 +734,19 @@ public:
                 settings_.jerk, settings_.jerk};
             dcfg.limits.path.maxPathJerk = settings_.jerk;
         }
+        // Real extruder hardware limits on the E axis. Upstream Klipper
+        // applies max_extrude_only_* only to extrusion-only moves and
+        // leaves printing moves unconstrained on the extruder axis; the
+        // stepper hardware limit physically applies on every move, so
+        // Tether wires these as genuine per-axis limits. They bind when a
+        // per-axis-aware (coupling-aware) profiler is active — see the
+        // profiler selection below.
+        if (settings_.maxFeedrate.count("e") && settings_.maxFeedrate.at("e") > 0.0) {
+            dcfg.limits.axis.maxVelocity[3] = settings_.maxFeedrate.at("e");
+        }
+        if (settings_.extruderMaxAccel > 0.0) {
+            dcfg.limits.axis.maxAcceleration[3] = settings_.extruderMaxAccel;
+        }
         // Use the fast jerk-limited S-curve profiler instead of the more
         // expensive Pareto time-energy planner, matching Klipper's trapezoidal
         // step queues and keeping step generation latency low.
@@ -743,6 +756,15 @@ public:
         dcfg.pressureAdvance.pressureAdvance = mb.pressureAdvance;
         dcfg.pressureAdvance.smoothTime = mb.smoothTime;
         dcfg.pressureAdvance.filamentDiameterMm = settings_.filamentDiameter;
+        // The dispatcher's setPressureAdvanceConfig centralizes the
+        // planner-side coupling sync: while PA is active the extruder
+        // axis carries the PA coefficient as a velocity-feedforward
+        // coupling and moves are planned with the coupling-aware Pareto
+        // analytical planner — constraining the *physical* extruder
+        // demand (v + PA·a, a + PA·j) rather than the nominal kinematics.
+        // It applies both here at construction and to runtime
+        // SET_PRESSURE_ADVANCE updates, restoring the SCurve profiler
+        // when PA disengages.
         if (mb.extrusionCompensationModel == "power_law") {
             dcfg.pressureAdvance.model = motion::ExtrusionCompensationModel::PowerLaw;
             dcfg.pressureAdvance.powerLawBaseGain = mb.paConsistency;

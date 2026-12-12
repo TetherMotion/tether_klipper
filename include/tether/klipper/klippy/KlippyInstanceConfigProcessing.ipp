@@ -474,6 +474,9 @@
                 if (section.has("max_extrude_only_velocity")) {
                     try { settings_.maxFeedrate["e"] = section.getDouble("max_extrude_only_velocity"); } catch (...) {}
                 }
+                if (section.has("max_extrude_only_accel")) {
+                    try { settings_.extruderMaxAccel = section.getDouble("max_extrude_only_accel"); } catch (...) {}
+                }
 #if TETHER_ENABLE_PRESSURE_ADVANCE
                 if (section.has("pressure_advance")) {
                     try { settings_.extruderPressureAdvance = section.getDouble("pressure_advance"); } catch (...) {}

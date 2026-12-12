@@ -97,8 +97,9 @@ public:
         std::ranges::replace_if(config_.limits.axis.maxJerk,         [](auto v) { return v <= 0; }, 20000.0);
         if (config_.limits.path.maxPathVelocity <= 0)      config_.limits.path.maxPathVelocity = 200.0;
         if (config_.limits.path.maxPathAcceleration <= 0)  config_.limits.path.maxPathAcceleration = 2000.0;
+        configuredProfilerType_ = config_.profilerType;
 #if TETHER_ENABLE_PRESSURE_ADVANCE
-        translator_.setPressureAdvanceConfig(config_.pressureAdvance);
+        setPressureAdvanceConfig(config_.pressureAdvance);
 #endif
     }
 
@@ -129,10 +130,50 @@ public:
      * @brief Update pressure advance config at runtime.
      * Allows G-code (M900 / SET_PRESSURE_ADVANCE) to enable/disable
      * and tune PA without recreating the dispatcher.
+     *
+     * Beyond the application-side offset (translator), this synchronizes
+     * the planner-side feedforward coupling: while linear PA is active,
+     * the extruder axis carries the PA coefficient as a velocity-
+     * feedforward coupling and moves are planned with the coupling-aware
+     * Pareto analytical planner, so the *physical* extruder demand —
+     * nominal kinematics amplified by the PA derivative chain — is what
+     * the per-axis limits constrain. The caller-configured profiler is
+     * restored when PA is disabled or zeroed. The classic PA gate
+     * applies (`feedforwardRequiresOtherAxes`): no coupling on
+     * extrusion-only motion, matching the application side which never
+     * offsets retractions. Non-linear compensation models use the linear
+     * coefficient as linearization anchor (documented in
+     * docs/extrusion/PressureAdvance.md).
+     *
+     * Since every move builds its MotionPlanBuilder from the live
+     * config_, the sync takes effect on the next move — no dispatcher
+     * recreation needed.
+     *
      * @param pa  New config (enable flag, coefficient, smoothing).
      */
     void setPressureAdvanceConfig(const PressureAdvanceConfig& pa) {
         translator_.setPressureAdvanceConfig(pa);
+        const bool couple = pa.enabled && pa.pressureAdvance > 0.0;
+        auto& ff = config_.limits.axis.velocityFeedforward;
+        auto& gate = config_.limits.axis.feedforwardRequiresOtherAxes;
+        if (couple) {
+            if (ff.size() > 3) {
+                ff[3] = pa.pressureAdvance;
+                gate[3] = true;
+            }
+            // Only the Pareto analytical planner evaluates per-axis and
+            // feedforward-coupled constraints; path-level profilers
+            // (SCurve) would silently ignore the coupling. Limit
+            // correctness takes precedence over step-generation latency.
+            config_.profilerType =
+                MotionPlanner::ProfilerType::ParetoTimeEnergy;
+        } else {
+            if (ff.size() > 3) {
+                ff[3] = 0.0;
+                gate[3] = false;
+            }
+            config_.profilerType = configuredProfilerType_;
+        }
     }
 
     /**
@@ -144,6 +185,19 @@ public:
         return translator_.pressureAdvanceConfig();
     }
 #endif
+
+    /**@return The profiler type moves are currently planned with.
+     * May differ from the caller-configured type while PA coupling is
+     * active (see setPressureAdvanceConfig). */
+    MotionPlanner::ProfilerType activeProfilerType() const {
+        return config_.profilerType;
+    }
+
+    /**@return The kinematic limits moves are currently planned with,
+     * including any active feedforward-coupling coefficients. */
+    const MotionPlanner::KinematicLimits<4, double>& activeLimits() const {
+        return config_.limits;
+    }
 
     /**
      * @brief Set/override the current position (mm). Used after homing/G92.
@@ -233,6 +287,9 @@ private:
     ClockProvider clock_;
     std::array<double, 4> current_{0, 0, 0, 0};
     std::shared_ptr<ExtrusionFlowTracker> flowTracker_;
+    /**< Caller-configured profiler, restored when PA coupling disengages. */
+    MotionPlanner::ProfilerType configuredProfilerType_ =
+        MotionPlanner::ProfilerType::ParetoTimeEnergy;
 };
 
 } // namespace tether::klipper::motion

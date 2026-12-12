@@ -158,6 +158,14 @@ struct KlippySettings {
 
     // Extruder
     double nozzleDiameter = 0.4;
+    /**< max_extrude_only_accel (mm/s^2 of filament). 0 = unset: fall back
+         to the Cartesian maxAccel copy. Unlike upstream Klipper — which
+         applies extrude-only limits solely to extrusion-only moves and
+         leaves printing moves entirely unconstrained on the extruder
+         axis — Tether wires this as the extruder axis acceleration limit
+         in coupling-aware planning, since the stepper hardware limit
+         physically applies on every move. */
+    double extruderMaxAccel = 0.0;
 #if TETHER_ENABLE_PRESSURE_ADVANCE
     double extruderPressureAdvance = 0.0;
     double extruderSmoothTime = 0.040;

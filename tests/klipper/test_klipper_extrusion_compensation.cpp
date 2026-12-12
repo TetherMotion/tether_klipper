@@ -615,4 +615,101 @@ TEST_F(KlippyExtrusionInstanceTest, DeconvolutionObjectDefaultIsNone) {
     EXPECT_FALSE(status.at("enabled").asBool());
 }
 
+// ============================================================================
+// MotionDispatcher: planner-side feedforward coupling sync
+// ============================================================================
+
+TEST(KlipperDispatcherCoupling, RuntimeEnableSyncsCouplingAndProfiler) {
+    motion::MotionDispatcher::Config dcfg;
+    dcfg.profilerType = MotionPlanner::ProfilerType::SCurve;
+    dcfg.pressureAdvance.enabled = false;
+    motion::MotionDispatcher disp(dcfg);
+
+    // Initially: no coupling, caller-configured profiler.
+    EXPECT_EQ(disp.activeProfilerType(), MotionPlanner::ProfilerType::SCurve);
+    EXPECT_DOUBLE_EQ(disp.activeLimits().axis.velocityFeedforward[3], 0.0);
+
+    // Runtime enable (the SET_PRESSURE_ADVANCE path): coupling engages and
+    // the profiler switches to the coupling-aware Pareto planner.
+    motion::PressureAdvanceConfig pa;
+    pa.enabled = true;
+    pa.pressureAdvance = 0.08;
+    pa.smoothTime = 0.04;
+    disp.setPressureAdvanceConfig(pa);
+    EXPECT_EQ(disp.activeProfilerType(),
+              MotionPlanner::ProfilerType::ParetoTimeEnergy);
+    EXPECT_DOUBLE_EQ(disp.activeLimits().axis.velocityFeedforward[3], 0.08);
+    EXPECT_TRUE(disp.activeLimits().axis.feedforwardRequiresOtherAxes[3]);
+
+    // Coefficient updates follow runtime re-tuning.
+    pa.pressureAdvance = 0.05;
+    disp.setPressureAdvanceConfig(pa);
+    EXPECT_DOUBLE_EQ(disp.activeLimits().axis.velocityFeedforward[3], 0.05);
+
+    // Disabling restores the caller-configured profiler and clears coupling.
+    pa.enabled = false;
+    disp.setPressureAdvanceConfig(pa);
+    EXPECT_EQ(disp.activeProfilerType(), MotionPlanner::ProfilerType::SCurve);
+    EXPECT_DOUBLE_EQ(disp.activeLimits().axis.velocityFeedforward[3], 0.0);
+    EXPECT_FALSE(disp.activeLimits().axis.feedforwardRequiresOtherAxes[3]);
+
+    // Zero coefficient with the enable flag still set does not couple.
+    pa.enabled = true;
+    pa.pressureAdvance = 0.0;
+    disp.setPressureAdvanceConfig(pa);
+    EXPECT_EQ(disp.activeProfilerType(), MotionPlanner::ProfilerType::SCurve);
+    EXPECT_DOUBLE_EQ(disp.activeLimits().axis.velocityFeedforward[3], 0.0);
+}
+
+TEST(KlipperDispatcherCoupling, ConstructionTimeEnableSyncsImmediately) {
+    motion::MotionDispatcher::Config dcfg;
+    dcfg.profilerType = MotionPlanner::ProfilerType::SCurve;
+    dcfg.pressureAdvance.enabled = true;
+    dcfg.pressureAdvance.pressureAdvance = 0.06;
+    dcfg.pressureAdvance.smoothTime = 0.04;
+    motion::MotionDispatcher disp(dcfg);
+    EXPECT_EQ(disp.activeProfilerType(),
+              MotionPlanner::ProfilerType::ParetoTimeEnergy);
+    EXPECT_DOUBLE_EQ(disp.activeLimits().axis.velocityFeedforward[3], 0.06);
+}
+
+TEST(KlipperDispatcherCoupling, CoupledMovesStillDispatch) {
+    motion::MotionDispatcher::Config dcfg;
+    dcfg.profilerType = MotionPlanner::ProfilerType::SCurve;
+    for (int i = 0; i < 4; ++i) {
+        dcfg.limits.axis.maxVelocity[i] = 200.0;
+        dcfg.limits.axis.maxAcceleration[i] = 3000.0;
+        dcfg.limits.axis.maxJerk[i] = 15000.0;
+    }
+    // Real extruder hardware limits (tight enough for coupling to bind).
+    dcfg.limits.axis.maxVelocity[3] = 24.0;
+    dcfg.limits.axis.maxAcceleration[3] = 120.0;
+    dcfg.limits.axis.maxJerk[3] = 500.0;
+    dcfg.limits.path.maxPathVelocity = 200.0;
+    dcfg.limits.path.maxPathAcceleration = 3000.0;
+    dcfg.limits.path.maxPathJerk = 15000.0;
+    dcfg.pressureAdvance.enabled = true;
+    dcfg.pressureAdvance.pressureAdvance = 0.08;
+    dcfg.pressureAdvance.smoothTime = 0.04;
+
+    motion::MotionDispatcher disp(dcfg);
+    size_t sequences = 0;
+    disp.setSendCallback(
+        [&](const std::vector<motion::AxisStepSequence>& seqs) {
+            sequences += seqs.size();
+            return seqs.size();
+        });
+    disp.setClockProvider([]() { return 0u; });
+
+    // Print move (X+E): gate open, coupling enforced — must still plan.
+    EXPECT_GT(disp.move(50, 0, 0, 5, 100), 0u);
+    const size_t afterPrint = sequences;
+    EXPECT_GT(afterPrint, 0u);
+    // Retraction (E only): gate closed, real per-axis E limits bind.
+    EXPECT_GT(disp.move(50, 0, 0, 2, 100), 0u);
+    // Travel move (X only): no extrusion at all.
+    EXPECT_GT(disp.move(80, 0, 0, 2, 100), 0u);
+    EXPECT_GT(sequences, afterPrint);
+}
+
 #endif // TETHER_ENABLE_PRESSURE_ADVANCE

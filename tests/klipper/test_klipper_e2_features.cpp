@@ -110,6 +110,7 @@ microsteps = 16
 nozzle_diameter = 0.4
 filament_diameter = 1.75
 max_extrude_only_velocity = 25
+max_extrude_only_accel = 800
 )"
 #if TETHER_ENABLE_PRESSURE_ADVANCE
 R"(
@@ -131,6 +132,7 @@ pid_Kd = 100.0
     EXPECT_NEAR(settings.nozzleDiameter, 0.4, 1e-9);
     EXPECT_NEAR(settings.filamentDiameter, 1.75, 1e-9);
     EXPECT_NEAR(settings.maxFeedrate["e"], 25.0, 1e-9);
+    EXPECT_NEAR(settings.extruderMaxAccel, 800.0, 1e-9);
 #if TETHER_ENABLE_PRESSURE_ADVANCE
     EXPECT_NEAR(settings.extruderPressureAdvance, 0.045, 1e-9);
     EXPECT_NEAR(settings.extruderSmoothTime, 0.02, 1e-9);
