@@ -542,7 +542,32 @@ struct TrsyncEmu {
                         break;
                     }
                 }
-                continue;
+                // A move fully enqueued before the arm lands exactly on
+                // armEnq and stops there, so the crossing above fires on
+                // one single tick.  If the pump skips that tick (starved
+                // reactor) the motion start is never observed and the
+                // deadline fallback below would be unreachable.  At the
+                // deadline the move is over by definition, so accept a
+                // drained stepper's position as the motion start.
+                bool startedAtDeadline = false;
+                if (e.motionStart == 0 && e.atDeadline) {
+                    for (int soid : bit->second) {
+                        StepperState& st = steppers_[soid];
+                        if (st.active || !st.pending.empty())
+                            continue;
+                        auto pit = e.armEnq.find(soid);
+                        if (pit == e.armEnq.end())
+                            continue;
+                        e.motionStart = now;
+                        e.motionSoid = soid;
+                        e.motionStartPos = pit->second;
+                        e.evalPos[soid] = pit->second;
+                        startedAtDeadline = true;
+                        break;
+                    }
+                }
+                if (!startedAtDeadline)
+                    continue;
             }
             StepperState& st = steppers_[e.motionSoid];
             // Physical switch model: once the switch position is known
