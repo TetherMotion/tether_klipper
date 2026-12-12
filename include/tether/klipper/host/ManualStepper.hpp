@@ -53,6 +53,7 @@ public:
     HomingKinematicsView getHomingKinematics() override;
     double getLastMoveTime() override;
     void flushStepGeneration() override;
+    Task<void> flushStepGenerationTask() override;
     void dwell(double delay) override { nextCmdTime_ += std::max(0., delay); }
     Task<void> dripMove(const Coord& newPos, double speed,
                         motion::DripCompletion& completion) override;

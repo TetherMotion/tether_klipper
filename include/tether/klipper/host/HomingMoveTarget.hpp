@@ -49,6 +49,13 @@ public:
     virtual double getLastMoveTime() = 0;
     /// Upstream toolhead.flush_step_generation.
     virtual void flushStepGeneration() = 0;
+    /**
+     * @brief Coroutine form: upstream flush_step_generation blocks via
+     *        reactor.pause inside motion_queuing.flush_all_steps, so
+     *        callers that immediately read stepper commanded/MCU
+     *        positions must observe completed step generation.
+     */
+    virtual Task<void> flushStepGenerationTask() = 0;
     /// Upstream toolhead.dwell(delay).
     virtual void dwell(double delay) = 0;
     /// Upstream toolhead.drip_move(newpos, speed, drip_completion).

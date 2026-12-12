@@ -83,6 +83,11 @@ public:
 
     double getLastMoveTime() override { return th_->getLastMoveTime(); }
     void flushStepGeneration() override { th_->flushStepGeneration(); }
+    Task<void> flushStepGenerationTask() override
+    {
+        co_await th_->flushStepGenerationTask();
+        co_return;
+    }
     void dwell(double delay) override { th_->dwell(delay); }
 
     Task<void> dripMove(const Coord& newPos, double speed,
@@ -333,7 +338,7 @@ Task<Coord> HomingMove::homingMove(const Coord& movepos, double speed,
     moveBeginArgs.push_back(statusNull());
     printer_->sendEvent("homing:homing_move_begin", moveBeginArgs);
     // Note start location
-    target_->flushStepGeneration();
+    co_await target_->flushStepGenerationTask();
     const auto kinView = target_->getHomingKinematics();
     StepperPositions kinSpos;
     for (MCUStepper* s : kinView.steppers)
@@ -405,7 +410,7 @@ Task<Coord> HomingMove::homingMove(const Coord& movepos, double speed,
     if (getenv("HOMING_DEBUG"))
         std::fprintf(stderr, "[homing] homingMove: watchersDone done\n");
     // Determine stepper halt positions
-    target_->flushStepGeneration();
+    co_await target_->flushStepGenerationTask();
     if (getenv("HOMING_DEBUG")) {
         std::fprintf(stderr,
                      "[homing] moveEnd=%.6f triggers:", moveEndPrintTime);
@@ -698,7 +703,7 @@ Task<void> Homing::doHomeRails(
     if (getenv("HOMING_DEBUG"))
         std::fprintf(stderr, "[homing] doHomeRails: pre-flush\n");
     // Signal home operation complete
-    toolhead_->flushStepGeneration();
+    co_await toolhead_->flushStepGenerationTask();
     // Upstream assigns a fresh dict each home_rails call.
     triggerMcuPos_.clear();
     for (const auto& sp : hmove->stepperPositions())

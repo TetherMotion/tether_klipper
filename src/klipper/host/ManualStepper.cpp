@@ -159,6 +159,12 @@ void ManualStepper::flushStepGeneration()
     lookupToolHead(printer_)->flushStepGeneration();
 }
 
+Task<void> ManualStepper::flushStepGenerationTask()
+{
+    co_await lookupToolHead(printer_)->flushStepGenerationTask();
+    co_return;
+}
+
 Task<void> ManualStepper::dripMove(
     const Coord& newPos, double speed, motion::DripCompletion& completion)
 {
