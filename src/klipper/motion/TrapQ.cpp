@@ -5,12 +5,18 @@ namespace tether::klipper::motion {
 TrapQ::TrapQ()
 {
     // Head sentinel (print_time = -1) and tail sentinel (print_time =
-    // kNeverTime once checked, 0 marking "stale").
+    // kNeverTime once checked, 0 marking "stale").  The tail sentinel's
+    // moveT is kNeverTime — upstream trapq_alloc sets
+    // tail_sentinel->move_t = NEVER_TIME so the sentinel acts as an
+    // infinite null move holding the final position: the pressure-
+    // advance and input-shaper cross-move integration windows terminate
+    // there instead of walking past the end of motion.
     TrapqMove head;
     head.printTime = -1.;
     moves_.push_back(head);
     TrapqMove tail;
     tail.printTime = kNeverTime;
+    tail.moveT = kNeverTime;
     moves_.push_back(tail);
 }
 

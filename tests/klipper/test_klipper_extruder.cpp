@@ -456,6 +456,44 @@ TEST(ExtruderKinematics, SmoothTimeAveragesPA)
     extruderStepperFree(es);
 }
 
+TEST(ExtruderKinematics, PressureAdvancePositionsSettleAtEndOfMotion)
+{
+    // Regression: upstream trapq_alloc sets the tail sentinel's move_t to
+    // NEVER_TIME so it acts as an infinite null move holding the final
+    // position.  With moveT == 0 the pa_range_integrate forward walk ran
+    // off the end of motion (wrapping through the emulated circular list)
+    // and smoothed positions collapsed backwards within half the smooth
+    // window of the end of the queue — e.g. 11mm of nominal filament
+    // "ended" near 5.5mm, breaking filament conservation at the end of
+    // every drained extrusion sequence.
+    TrapQ tq;
+    auto* es = extruderStepperAlloc();
+    es->tq = &tq;
+    // 0.1s accel to 10mm/s, 1s cruise, 0.1s decel: nominal 11mm total.
+    tq.append(0.1, 0.1, 1.0, 0.1, 0., 0., 0., 1., 1., 0., 0., 10., 100.);
+    tq.checkSentinels();
+    extruderSetPressureAdvance(es, 0.1, 0.05, 0.04);
+
+    // Locate the decel move (last real move: printTime 1.2, moveT 0.1).
+    const TrapqMove* decel = nullptr;
+    for (const auto& mv : tq.moves())
+        if (mv.printTime == 1.2 && mv.moveT == 0.1)
+            decel = &mv;
+    ASSERT_NE(decel, nullptr);
+
+    // Inside the smoothing window at the end of motion positions must
+    // settle toward the nominal 11mm, not collapse backwards.
+    const double posNearEnd = es->calcPositionCb(es, *decel, 0.095);
+    const double posAtEnd = es->calcPositionCb(es, *decel, 0.1);
+    EXPECT_GT(posNearEnd, 10.9);
+    EXPECT_GT(posAtEnd, 10.9);
+    EXPECT_LT(posAtEnd, 11.2);
+    // And the position at the exact end must not regress below earlier
+    // positions inside the window.
+    EXPECT_LE(posAtEnd, posNearEnd + 0.15);
+    extruderStepperFree(es);
+}
+
 // ---------------------------------------------------------------------------
 // G-code commands
 // ---------------------------------------------------------------------------
