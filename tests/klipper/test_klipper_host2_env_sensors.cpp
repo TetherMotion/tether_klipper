@@ -786,3 +786,207 @@ TEST(EnvSensorBme280, Bmp388StatusGatedSampling)
     EXPECT_TRUE(sawWrite({0x1B, 0x33})) << "PWR_CTRL init write missing";
     EXPECT_TRUE(sawWrite({0x1D, 0x02})) << "ORD init write missing";
 }
+
+// ---------------------------------------------------------------------------
+// SPI thermocouple/RTD sensors (spi_temperature.py) — not I2C: the MCU
+// firmware owns the SPI bus and streams thermocouple_result frames,
+// exactly like DS18B20's 1-wire path.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct SpiTempFixture {
+    /// @param sensorType MAX31855/MAX31856/MAX31865/MAX6675
+    /// @param preConnect runs before connectPrinter (capture oids)
+    SpiTempFixture(const std::string& sensorType,
+                   std::function<void(HomingFixture&, FakeI2cDevice&)>
+                       preConnect = {})
+        : f(std::string("[mcu]\nserial = /tmp/klipper_homing_test\n\n") +
+                "[spi_temperature]\n"
+                "[temperature_sensor tctest]\n"
+                "sensor_type = " +
+                sensorType +
+                "\nsensor_pin = mcu:PC5\n",
+            [](ModuleRegistry& reg) {
+                registerHeaterModules(reg);
+                registerTemperatureModules(reg);
+                registerEnvSensorModules(reg);
+            })
+    {
+        i2c.attach(*f.dev_);
+        ConfigWrapper root = f.rootSection();
+        try {
+            f.printer->loadObject(root, "heaters");
+            f.printer->loadObject(root, "spi_temperature");
+            sensorObj_ = f.printer->loadObject(root, "temperature_sensor tctest");
+        } catch (const std::exception& e) {
+            ADD_FAILURE() << "object load failed: " << e.what();
+            return;
+        }
+        sensor_ = dynamic_cast<PrinterSensorGeneric*>(sensorObj_.get());
+        if (!sensor_)
+            ADD_FAILURE() << "temperature_sensor is not a "
+                             "PrinterSensorGeneric";
+        f.printer->setLogSink([this](const std::string& msg) {
+            logs_.push_back(msg);
+        });
+        if (preConnect)
+            preConnect(f, i2c);
+        f.connectPrinter();
+    }
+
+    void emitResult(int32_t oid, uint32_t value, uint32_t fault = 0)
+    {
+        f.dev_->sendResponse(
+            "thermocouple_result oid=%c next_clock=%u value=%u fault=%c",
+            {intParam(oid), intParam(0x40000000u), intParam(value),
+             intParam(fault)});
+    }
+
+    bool pumpUntil(std::function<bool()> pred, int iters = 20000)
+    {
+        return f.pumpUntil(pred, iters);
+    }
+
+    double temperature() const
+    {
+        StatusMap st = sensor_->getStatus(f.reactor.monotonic());
+        const auto it = st.items.find("temperature");
+        if (it == st.items.end())
+            return -999.;
+        if (const auto* d = std::get_if<double>(&it->second.data))
+            return *d;
+        return -999.;
+    }
+
+    std::vector<std::string> logs_;
+    HomingFixture f;
+    FakeI2cDevice i2c;
+    std::shared_ptr<PrinterObject> sensorObj_;
+    PrinterSensorGeneric* sensor_ = nullptr;
+};
+
+} // namespace
+
+TEST(SpiTempSensor, Max31855DecodesQuarterDegreeAdc)
+{
+    // MAX31855: temp = 0.25 * (value >> 18) with sign at bit 17.
+    // 25 C -> adc field 100 -> value = 100 << 18.
+    int32_t tcOid = -1;
+    SpiTempFixture fx("MAX31855",
+        [&tcOid](HomingFixture& f, FakeI2cDevice&) {
+            f.dev_->onCommand(
+                "config_thermocouple oid=%c spi_oid=%c"
+                " thermocouple_type=%c",
+                [&tcOid](const std::vector<protocol::ParamValue>& p) {
+                    if (p.size() >= 3)
+                        tcOid = p[0].integer;
+                });
+        });
+    ASSERT_NE(fx.sensor_, nullptr);
+    ASSERT_GE(tcOid, 0) << "config_thermocouple never reached the device";
+
+    fx.emitResult(tcOid, 100u << 18);
+    ASSERT_TRUE(fx.pumpUntil([&] { return fx.temperature() > 20.; }));
+    EXPECT_NEAR(fx.temperature(), 25.0, 0.01);
+}
+
+TEST(SpiTempSensor, Max31856DecodesScaledAdc)
+{
+    // MAX31856: temp = 0.0078125 * (value >> 5), sign at bit 17.
+    // 25 C -> adc field 3200 -> value = 3200 << 5.
+    int32_t tcOid = -1;
+    SpiTempFixture fx("MAX31856",
+        [&tcOid](HomingFixture& f, FakeI2cDevice&) {
+            f.dev_->onCommand(
+                "config_thermocouple oid=%c spi_oid=%c"
+                " thermocouple_type=%c",
+                [&tcOid](const std::vector<protocol::ParamValue>& p) {
+                    if (p.size() >= 3)
+                        tcOid = p[0].integer;
+                });
+        });
+    ASSERT_NE(fx.sensor_, nullptr);
+    ASSERT_GE(tcOid, 0);
+
+    fx.emitResult(tcOid, 3200u << 5);
+    ASSERT_TRUE(fx.pumpUntil([&] { return fx.temperature() > 20.; }));
+    EXPECT_NEAR(fx.temperature(), 25.0, 0.01);
+}
+
+TEST(SpiTempSensor, Max6675DecodesQuarterDegreeAdc)
+{
+    // MAX6675: same 0.25 C/bit scale as MAX31855 but >>3 and a
+    // device-id/fault bit layout.  25 C -> value = 100 << 3.
+    int32_t tcOid = -1;
+    SpiTempFixture fx("MAX6675",
+        [&tcOid](HomingFixture& f, FakeI2cDevice&) {
+            f.dev_->onCommand(
+                "config_thermocouple oid=%c spi_oid=%c"
+                " thermocouple_type=%c",
+                [&tcOid](const std::vector<protocol::ParamValue>& p) {
+                    if (p.size() >= 3)
+                        tcOid = p[0].integer;
+                });
+        });
+    ASSERT_NE(fx.sensor_, nullptr);
+    ASSERT_GE(tcOid, 0);
+
+    fx.emitResult(tcOid, 100u << 3);
+    ASSERT_TRUE(fx.pumpUntil([&] { return fx.temperature() > 20.; }));
+    EXPECT_NEAR(fx.temperature(), 25.0, 0.01);
+}
+
+TEST(SpiTempSensor, Max31865DecodesRtdViaCallendarVanDusen)
+{
+    // MAX31865 RTD: value bit0 is the fault flag; adc = value >> 1
+    // feeds Callendar-Van Dusen.  value 16724 -> ~24.99 C with the
+    // default rtd_nominal_r=100 / rtd_reference_r=430.
+    int32_t tcOid = -1;
+    SpiTempFixture fx("MAX31865",
+        [&tcOid](HomingFixture& f, FakeI2cDevice&) {
+            f.dev_->onCommand(
+                "config_thermocouple oid=%c spi_oid=%c"
+                " thermocouple_type=%c",
+                [&tcOid](const std::vector<protocol::ParamValue>& p) {
+                    if (p.size() >= 3)
+                        tcOid = p[0].integer;
+                });
+        });
+    ASSERT_NE(fx.sensor_, nullptr);
+    ASSERT_GE(tcOid, 0);
+
+    fx.emitResult(tcOid, 16724u);
+    ASSERT_TRUE(fx.pumpUntil([&] { return fx.temperature() > 20.; }));
+    EXPECT_NEAR(fx.temperature(), 24.99, 0.05);
+}
+
+TEST(SpiTempSensor, FaultFrameInvokesChipFaultHandler)
+{
+    // fault != 0 routes to handleFault instead of calcTemp: MAX31855
+    // bit0 is "Open Circuit" -> reportFault -> printer log warning.
+    int32_t tcOid = -1;
+    SpiTempFixture fx("MAX31855",
+        [&tcOid](HomingFixture& f, FakeI2cDevice&) {
+            f.dev_->onCommand(
+                "config_thermocouple oid=%c spi_oid=%c"
+                " thermocouple_type=%c",
+                [&tcOid](const std::vector<protocol::ParamValue>& p) {
+                    if (p.size() >= 3)
+                        tcOid = p[0].integer;
+                });
+        });
+    ASSERT_NE(fx.sensor_, nullptr);
+    ASSERT_GE(tcOid, 0);
+
+    fx.emitResult(tcOid, 0, 1);
+    ASSERT_TRUE(fx.pumpUntil([&] {
+        for (const auto& l : fx.logs_)
+            if (l.find("Open Circuit") != std::string::npos)
+                return true;
+        return false;
+    }));
+    // No sample ever landed, so temperature stays at its initial 0.
+    EXPECT_EQ(fx.temperature(), 0.)
+        << "fault frames must not update temperature";
+}

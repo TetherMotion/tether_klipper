@@ -120,6 +120,20 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
           .addResponse("ds18b20_result oid=%c next_clock=%u value=%i"
                        " fault=%u");
 
+    // SPI thermocouple/RTD temperature sensors — upstream firmware
+    // src/thermocouple.c (dict ids 70/71/144); the MCU performs the
+    // SPI transactions and streams thermocouple_result frames.
+    config.addCommand("config_thermocouple oid=%c spi_oid=%c"
+                      " thermocouple_type=%c")
+          .addCommand("query_thermocouple oid=%c clock=%u rest_ticks=%u"
+                      " min_value=%u max_value=%u max_invalid_count=%c")
+          .addResponse("thermocouple_result oid=%c next_clock=%u"
+                       " value=%u fault=%c");
+    config.addEnumValue("thermocouple_type", "MAX31855", 0);
+    config.addEnumValue("thermocouple_type", "MAX31856", 1);
+    config.addEnumValue("thermocouple_type", "MAX31865", 2);
+    config.addEnumValue("thermocouple_type", "MAX6675", 3);
+
     // Analog in
     config.addCommand("config_analog_in oid=%c pin=%u")
           .addCommand("query_analog_in oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u bytes_per_report=%c min_value=%hu max_value=%hu range_check_count=%c")
