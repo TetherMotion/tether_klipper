@@ -60,7 +60,10 @@ std::string secondWord(const std::string& name)
     const auto first = name.find_first_not_of(" \t");
     if (first == std::string::npos)
         return "";
-    const auto second = name.find_first_not_of(" \t", first);
+    const auto firstEnd = name.find_first_of(" \t", first);
+    if (firstEnd == std::string::npos)
+        return "";
+    const auto second = name.find_first_not_of(" \t", firstEnd);
     if (second == std::string::npos)
         return "";
     const auto end = name.find_first_of(" \t", second);

@@ -867,8 +867,10 @@ std::string cartesianConfig()
 struct HomingFixture {
     explicit HomingFixture(
         const std::string& config = cartesianConfig(),
-        std::function<void(ModuleRegistry&)> extraModules = {})
+        std::function<void(ModuleRegistry&)> extraModules = {},
+        StartArgs startArgs = {})
     {
+        args = startArgs;
         printer = std::make_unique<Printer>(reactor, args);
         printer->addObject("pins", std::make_shared<PrinterPins>());
         printer->addObject("gcode",

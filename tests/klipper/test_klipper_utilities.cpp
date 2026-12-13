@@ -27,6 +27,7 @@
 #include "tether/klipper/host/MotionSupport.hpp"
 #include "tether/klipper/host/Pins.hpp"
 #include "tether/klipper/host/PrintStats.hpp"
+#include "tether/klipper/host/Statistics.hpp"
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/Reactor.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
@@ -696,4 +697,67 @@ TEST(GarbageCollection, ObjectLoadsAndSurvivesReady) {
     f.pump(0.05);
     // No commands/status upstream — the object simply exists.
     EXPECT_FALSE(obj->hasGetStatus());
+}
+
+// ===========================================================================
+// statistics / system_stats (KLIPPY-067)
+// ===========================================================================
+
+namespace {
+
+/// Minimal stats-capable object for aggregation tests.
+class StubStatsObject : public PrinterObject {
+public:
+    explicit StubStatsObject(Printer* printer) : PrinterObject(printer) {}
+    std::pair<bool, std::string> stats(double) override
+    {
+        return {true, "stubmarker=1"};
+    }
+};
+
+} // namespace
+
+TEST(Statistics, RegistersSystemStatsAndStatisticsObjects) {
+    LightFixture f;
+    f.printer->moduleRegistry(); // ensure registry exists
+    registerStatisticsModule(f.printer->moduleRegistry());
+    auto statsObj = f.loadSection("[statistics]\n", "statistics");
+    ASSERT_NE(statsObj, nullptr);
+    EXPECT_TRUE(f.printer->lookupObject("system_stats", nullptr) !=
+                nullptr);
+    EXPECT_TRUE(f.printer->lookupObject("statistics", nullptr) != nullptr);
+}
+
+TEST(SystemStatsObject, StatusAndStatsFields) {
+    LightFixture f;
+    registerStatisticsModule(f.printer->moduleRegistry());
+    f.loadSection("[statistics]\n", "statistics");
+    auto sysstats = f.printer->lookupObject("system_stats", nullptr);
+    ASSERT_NE(sysstats, nullptr);
+    auto st = sysstats->getStatus(0.);
+    EXPECT_NE(statusField(st, "sysload"), nullptr);
+    EXPECT_NE(statusField(st, "cputime"), nullptr);
+    EXPECT_NE(statusField(st, "memavail"), nullptr);
+    auto [available, msg] = sysstats->stats(0.);
+    EXPECT_FALSE(available);
+    EXPECT_NE(msg.find("sysload="), std::string::npos);
+    EXPECT_NE(msg.find("cputime="), std::string::npos);
+}
+
+TEST(Statistics, AggregatesObjectStatsOnReady) {
+    LightFixture f;
+    registerStatisticsModule(f.printer->moduleRegistry());
+    f.loadSection("[statistics]\n", "statistics");
+    std::vector<std::string> logs;
+    f.printer->setLogSink([&](const std::string& m) { logs.push_back(m); });
+    f.printer->addObject("stub_stats",
+                         std::make_shared<StubStatsObject>(f.printer.get()));
+    f.ready();
+    f.pump(1.4); // stats timer fires at 1 Hz
+    bool sawStats = false;
+    for (const auto& l : logs)
+        if (l.find("Stats") != std::string::npos &&
+            l.find("stubmarker=1") != std::string::npos)
+            sawStats = true;
+    EXPECT_TRUE(sawStats) << "stats aggregator did not emit object stats";
 }
