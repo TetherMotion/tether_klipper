@@ -631,6 +631,7 @@ PrinterADCtoTemperature::PrinterADCtoTemperature(
     if (!ppins)
         throw ConfigError("pins object not available");
     auto pinObj = ppins->setupPin("adc", config.get("sensor_pin"));
+    adcPinObj_ = pinObj;
     mcuAdc_ = dynamic_cast<AdcPin*>(pinObj.get());
     if (!mcuAdc_)
         throw ConfigError("sensor_pin did not produce an adc object");
@@ -1122,6 +1123,7 @@ PrinterTemperatureMCU::PrinterTemperatureMCU(ConfigWrapper& config)
         throw ConfigError("pins object not available");
     auto pinObj = ppins->setupPin(
         "adc", mcuName_ + ":ADC_TEMPERATURE");
+    adcPinObj_ = pinObj;
     mcuAdc_ = dynamic_cast<AdcPin*>(pinObj.get());
     if (!mcuAdc_)
         throw ConfigError("ADC_TEMPERATURE pin did not produce an adc "

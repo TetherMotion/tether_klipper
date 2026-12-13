@@ -208,6 +208,9 @@ public:
 private:
     std::shared_ptr<AdcConverter> adcConvert_;
     AdcPin* mcuAdc_ = nullptr;
+    /// Retains the pin object — upstream the MCU owns it; dropping the
+    /// shared_ptr here would dangle mcuAdc_.
+    std::shared_ptr<PrinterObject> adcPinObj_;
     std::function<void(double, double)> temperatureCallback_;
     /// Owns the diagnostics helper (upstream attribute).
     std::unique_ptr<class HelperTemperatureDiagnostics> diagHelper_;
@@ -371,6 +374,9 @@ private:
     double minTemp_ = 0., maxTemp_ = 0.;
     std::string mcuName_;
     AdcPin* mcuAdc_ = nullptr;
+    /// Retains the pin object — upstream the MCU owns it; dropping the
+    /// shared_ptr here would dangle mcuAdc_.
+    std::shared_ptr<PrinterObject> adcPinObj_;
     std::unique_ptr<HelperTemperatureDiagnostics> diagHelper_;
     std::function<void(double, double)> temperatureCallback_;
     std::string mcuType_;

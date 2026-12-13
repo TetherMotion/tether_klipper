@@ -201,6 +201,9 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
 
     // Constants
     config.addConstant("CLOCK_FREQ", static_cast<int64_t>(clockFreqHz));
+    // src/*/adc.c DECL_CONSTANT — 12-bit ADC full scale (the common
+    // case; hc32f460 derives it from ADC1_PRECISION).
+    config.addConstant("ADC_MAX", 4095);
     // Float constants travel as strings (ConstantValue has no double).
     config.addConstantString("STATS_SUMSQ_BASE", "0.000256");
     config.addConstant("STEPPER_BOTH_EDGE", 1);
