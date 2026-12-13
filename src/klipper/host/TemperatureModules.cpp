@@ -1060,7 +1060,7 @@ PrinterSensorGeneric::PrinterSensorGeneric(ConfigWrapper& config)
             .value_or(kKelvinToCelsius);
     const double maxTemp =
         config.getFloatOr("max_temp", 99999999.9, std::nullopt,
-                          minTemp)
+                          std::nullopt, minTemp)
             .value_or(99999999.9);
     sensor_->setupMinMax(minTemp, maxTemp);
     sensor_->setupCallback(

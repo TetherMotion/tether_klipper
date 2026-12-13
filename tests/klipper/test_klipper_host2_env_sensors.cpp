@@ -274,6 +274,29 @@ TEST(EnvSensorLm75, BusErrorInvokesShutdown)
     ASSERT_TRUE(fx.pumpUntil([&] { return fx.f.printer->isShutdown(); }));
 }
 
+TEST(EnvSensorLm75, OutsideMinMaxInvokesShutdown)
+{
+    // temperature_sensor min_temp/max_temp feed
+    // EnvSensorBase::setupMinMax; sampleOnce shuts the printer down
+    // when the decoded value leaves the range.
+    SensorFixture fx("lm75", "temperature_sensor lm75test",
+                     "[temperature_sensor lm75test]\n"
+                     "sensor_type = LM75\nlm75_report_time = 0.5\n"
+                     "min_temp = 10\nmax_temp = 40\n",
+                     "lm75");
+    ASSERT_NE(fx.sensor_, nullptr);
+    fx.i2c.regs[0x07] = {0x00};
+    fx.i2c.regs[0x00] = {0x32, 0x00}; // 50.0 C
+
+    ASSERT_TRUE(fx.pumpUntil([&] { return fx.f.printer->isShutdown(); }));
+    bool sawRangeMsg = false;
+    for (const auto& l : fx.logs_)
+        if (l.find("LM75 temperature 50.0 outside range") !=
+            std::string::npos)
+            sawRangeMsg = true;
+    EXPECT_TRUE(sawRangeMsg) << "shutdown reason missing range message";
+}
+
 TEST(EnvSensorAht, Aht3xMeasuresTemperatureAndHumidity)
 {
     // AHT3X: no init command (auto-calibration wait only), then each
