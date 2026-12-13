@@ -141,8 +141,9 @@ public:
      * restored when PA is disabled or zeroed. The classic PA gate
      * applies (`feedforwardRequiresOtherAxes`): no coupling on
      * extrusion-only motion, matching the application side which never
-     * offsets retractions. Non-linear compensation models use the linear
-     * coefficient as linearization anchor (documented in
+     * offsets retractions. Non-linear compensation models couple through
+     * their exact law objects — power-law algebraically, Cross-WLF via
+     * a spline of the exact pressure inversion (documented in
      * docs/extrusion/PressureAdvance.md).
      *
      * Since every move builds its MotionPlanBuilder from the live
@@ -153,14 +154,37 @@ public:
      */
     void setPressureAdvanceConfig(const PressureAdvanceConfig& pa) {
         translator_.setPressureAdvanceConfig(pa);
-        const bool couple = pa.enabled && pa.pressureAdvance > 0.0;
+        // The translator's copy is the effective configuration: for the
+        // CrossWlf model it lazily builds the {Q,T}→P LUT from the
+        // rheology parameters when the caller supplied none, and both
+        // sides must share that one instance.
+        const PressureAdvanceConfig& effPa = translator_.pressureAdvanceConfig();
         auto& ff = config_.limits.axis.velocityFeedforward;
         auto& gate = config_.limits.axis.feedforwardRequiresOtherAxes;
-        if (couple) {
-            if (ff.size() > 3) {
-                ff[3] = pa.pressureAdvance;
-                gate[3] = true;
-            }
+        auto& laws = config_.limits.axis.feedforwardLaws;
+        const size_t eAxis = effPa.extruderAxis;
+
+        // Build the planner-side coupling: scalar coefficient for the
+        // linear model, exact nonlinear law object for power-law and
+        // Cross-WLF (see buildFeedforwardLaw). The mathematical form
+        // the planner constrains is the same demand chain the
+        // translator applies when generating steps.
+        MotionPlanner::FeedforwardLawPtr law = buildFeedforwardLaw(effPa);
+        double linearCoeff = 0.0;
+        bool couple = false;
+        if (effPa.enabled &&
+            effPa.model == ExtrusionCompensationModel::Linear &&
+            effPa.pressureAdvance > 0.0) {
+            linearCoeff = effPa.pressureAdvance;
+            couple = true;
+        } else if (law) {
+            couple = true;
+        }
+
+        if (couple && eAxis < ff.size()) {
+            ff[eAxis] = linearCoeff;
+            gate[eAxis] = true;
+            laws[eAxis] = law;
             // Only the Pareto analytical planner evaluates per-axis and
             // feedforward-coupled constraints; path-level profilers
             // (SCurve) would silently ignore the coupling. Limit
@@ -168,9 +192,10 @@ public:
             config_.profilerType =
                 MotionPlanner::ProfilerType::ParetoTimeEnergy;
         } else {
-            if (ff.size() > 3) {
-                ff[3] = 0.0;
-                gate[3] = false;
+            if (eAxis < ff.size()) {
+                ff[eAxis] = 0.0;
+                gate[eAxis] = false;
+                laws[eAxis].reset();
             }
             config_.profilerType = configuredProfilerType_;
         }

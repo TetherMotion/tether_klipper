@@ -104,7 +104,18 @@
                     paCfg.model = motion::ExtrusionCompensationModel::CrossWlf;
                     paCfg.crossWlfCompressibilityOverArea =
                         settings_.crossWlfCompressibilityOverArea;
-                    // LUT is built lazily on first use if not already set.
+                    paCfg.meltTempC = settings_.crossWlfMeltTempC;
+                    // Rheology for the translator's lazy LUT build (the
+                    // caller may still install a prebuilt table on the
+                    // dispatcher afterwards — it takes precedence).
+                    paCfg.crossWlfRheology.zeroShearViscosityRef =
+                        settings_.crossWlfZeroShearViscosityRef;
+                    paCfg.crossWlfRheology.tauStar = settings_.crossWlfTauStar;
+                    paCfg.crossWlfRheology.flowIndex = settings_.crossWlfFlowIndex;
+                    paCfg.crossWlfRheology.wlfC1 = settings_.crossWlfC1;
+                    paCfg.crossWlfRheology.wlfC2 = settings_.crossWlfC2;
+                    paCfg.crossWlfRheology.refTempC = settings_.crossWlfRefTempC;
+                    paCfg.nozzleDiameterMm = settings_.nozzleDiameter;
                 } else {
                     paCfg.model = motion::ExtrusionCompensationModel::Linear;
                     paCfg.pressureAdvance = settings_.extruderPressureAdvance;
@@ -509,6 +520,9 @@
                 }
                 if (section.has("cross_wlf_c2")) {
                     try { settings_.crossWlfC2 = section.getDouble("cross_wlf_c2"); } catch (...) {}
+                }
+                if (section.has("cross_wlf_melt_temp")) {
+                    try { settings_.crossWlfMeltTempC = section.getDouble("cross_wlf_melt_temp"); } catch (...) {}
                 }
                 if (section.has("cross_wlf_ref_temp")) {
                     try { settings_.crossWlfRefTempC = section.getDouble("cross_wlf_ref_temp"); } catch (...) {}

@@ -217,6 +217,52 @@ TEST(KlipperExtrusionCompensation, CrossWlfModelUsesLut) {
     EXPECT_GT(totalEAbsSteps(seqs), 0);
 }
 
+TEST(KlipperExtrusionCompensation, CrossWlfLazyLutBuild) {
+    std::array<motion::AxisConfig, 4> configs = {{
+        {80.0, false}, {80.0, false}, {80.0, false}, {500.0, false}
+    }};
+    std::array<uint8_t, 4> oids = {0, 1, 2, 3};
+    motion::MotionTranslator<4, double> translator(configs, oids);
+
+    // No LUT supplied — the translator must build one from the rheology
+    // parameters, and both the application side and the planner-side
+    // law factory must work off it.
+    motion::PressureAdvanceConfig cfg;
+    cfg.enabled = true;
+    cfg.model = motion::ExtrusionCompensationModel::CrossWlf;
+    cfg.crossWlfCompressibilityOverArea = 1e-5;
+    cfg.meltTempC = 220.0;
+    cfg.smoothTime = 0.0;
+    cfg.extruderAxis = 3;
+    cfg.maxCompensation = 100.0;
+    ASSERT_FALSE(cfg.lut);
+    translator.setPressureAdvanceConfig(cfg);
+
+    const auto& eff = translator.pressureAdvanceConfig();
+    ASSERT_TRUE(eff.lut);
+    ASSERT_FALSE(eff.lut->empty());
+    // Grid coverage: the flow axis must extend beyond realistic hotend
+    // flow rates so out-of-range clamping is consistent.
+    EXPECT_GE(eff.lut->flowAxis().back(), 50.0);
+    // Pressure response is monotone in flow and positive.
+    EXPECT_GT(eff.lut->pressure(10.0, 220.0), 0.0);
+    EXPECT_GT(eff.lut->pressure(20.0, 220.0),
+              eff.lut->pressure(10.0, 220.0));
+
+    // Planner-side law factory succeeds on the completed config.
+    auto law = motion::buildFeedforwardLaw(eff);
+    ASSERT_TRUE(law);
+    const auto jet = law->evaluate(5.0);
+    EXPECT_TRUE(std::isfinite(jet.f1));
+    EXPECT_TRUE(std::isfinite(jet.f2));
+
+    // Application side produces compensation steps with the built LUT.
+    auto plan = buildExtrusionPlan(0.0, 10.0, 300.0, defaultLimits());
+    ASSERT_GT(plan.totalDuration(), 0.0);
+    auto seqs = translator.translate(plan, 180000000, 0.0001, 0);
+    EXPECT_GT(totalEAbsSteps(seqs), 0);
+}
+
 TEST(KlipperExtrusionCompensation, DisabledModelProducesNoOffset) {
     std::array<motion::AxisConfig, 4> configs = {{
         {80.0, false}, {80.0, false}, {80.0, false}, {500.0, false}

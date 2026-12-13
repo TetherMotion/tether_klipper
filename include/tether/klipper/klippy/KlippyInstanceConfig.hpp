@@ -182,6 +182,7 @@ struct KlippySettings {
     double crossWlfRefTempC = 200.0; /**< T_ref [°C] */
     double crossWlfZeroShearViscosityRef = 1000.0; /**< η_ref [Pa·s] */
     double crossWlfCompressibilityOverArea = 0.0; /**< βV_m/A_f [mm/Pa] */
+    double crossWlfMeltTempC = 210.0; /**< melt-temperature estimate [°C] */
     std::string crossWlfLutPath; /**< optional serialized LUT path */
     // Flow-adaptive heater compensation (three-state thermal model)
     bool heaterFlowPreEmphasis = false; /**< enable flow-adaptive heater ctrl */

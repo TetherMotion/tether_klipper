@@ -31,6 +31,7 @@
 #include "tether/klipper/objects/Stepper.hpp"
 #include "tether/kinematics/KinematicsTransform.hpp"
 #include "tether/motion_planner/MotionPlan.hpp"
+#include "tether/motion_planner/FeedforwardLaw.hpp"
 
 #if TETHER_ENABLE_PRESSURE_ADVANCE
 #include "tether/klipper/klippy/PressureAdvance.hpp"
@@ -112,9 +113,176 @@ struct PressureAdvanceConfig {
     double crossWlfCompressibilityOverArea = 0.0;
     /**@brief Melt-temperature estimate [°C] for the LUT lookup. */
     double meltTempC = 210.0;
-    /**@brief Shared {Q,T}→P lookup table (must be built before use). */
+    /**@brief Shared {Q,T}→P lookup table. When null at
+     * setPressureAdvanceConfig time and the CrossWlf model is active,
+     * a table is built from the rheology parameters below — see
+     * setPressureAdvanceConfig. */
     std::shared_ptr<tether::control::extrusion::PressureFlowLut> lut;
+
+    // --- CrossWlf rheology (used for the lazy LUT build) ---
+    /**@brief Cross-WLF rheology parameters (η_ref, τ*, n, C1, C2, T_ref). */
+    tether::control::extrusion::CrossWlfParams crossWlfRheology;
+    /**@brief Nozzle bore diameter [mm] for the LUT build. */
+    double nozzleDiameterMm = 0.4;
+    /**@brief Nozzle/melt-zone length [mm] for the LUT build. */
+    double nozzleLengthMm = 10.0;
 };
+
+/**
+ * @brief Build the planner-side feedforward law for a PA configuration.
+ *
+ * Converts the application-side compensation model into the exact
+ * mathematical object the velocity planner's coupled-constraint
+ * algebra consumes (see `MotionPlanner::FeedforwardLaw`):
+ *
+ * - `Linear` → no law object; the caller uses the scalar
+ *   `velocityFeedforward` coefficient directly (the degenerate linear
+ *   law — the classical algebra applies bit-exactly).
+ * - `PowerLaw` → `PowerLawFeedforward` with the application's exact
+ *   offset law δe = K_base·(v_e·A_f)ⁿ, one-sided (zero for reverse
+ *   flow) and clamped at `maxCompensation`, with the low-end
+ *   linearization that caps the divergent shear-thinning gain.
+ * - `CrossWlf` → `SplineFeedforwardLaw` sampling the LUT's pressure
+ *   response at the LUT's own flow knots (plus interval midpoints and
+ *   the physical origin (0,0)), evaluated at the configured melt
+ *   temperature, scaled by βV_m/A_f and clamped exactly as the
+ *   application does. The spline is continuously differentiable — the
+ *   planner-side model of the same physical curve the application
+ *   samples bilinearly (the bilinear LUT's derivative jumps are
+ *   discretization artifacts, not physics; see
+ *   docs/extrusion/PressureAdvance.md).
+ *
+ * @param pa Pressure-advance configuration.
+ * @return Law object, or nullptr when the configuration yields no
+ *         coupling (disabled, zero gain, missing LUT).
+ */
+inline MotionPlanner::FeedforwardLawPtr buildFeedforwardLaw(
+    const PressureAdvanceConfig& pa) {
+    if (!pa.enabled) return nullptr;
+    const double filamentArea =
+        M_PI * pa.filamentDiameterMm * pa.filamentDiameterMm / 4.0;
+    switch (pa.model) {
+    case ExtrusionCompensationModel::Linear:
+        // Scalar coefficient path — no law object.
+        return nullptr;
+    case ExtrusionCompensationModel::PowerLaw: {
+        // maxCompensation <= 0 clamps every offset to zero application-
+        // side — compensation disabled, hence no law and no coupling
+        // (the law class itself treats a zero clamp as "unclamped",
+        // so it must never be constructed for that configuration).
+        if (pa.powerLawBaseGain <= 0.0 || pa.flowIndex <= 0.0 ||
+            pa.maxCompensation <= 0.0) {
+            return nullptr;
+        }
+        return std::make_shared<MotionPlanner::PowerLawFeedforward>(
+            pa.powerLawBaseGain, pa.flowIndex, filamentArea,
+            pa.maxCompensation);
+    }
+    case ExtrusionCompensationModel::CrossWlf: {
+        if (pa.crossWlfCompressibilityOverArea <= 0.0 ||
+            pa.maxCompensation <= 0.0 ||
+            !pa.lut || pa.lut->empty() ||
+            pa.lut->flowAxis().size() < 2 || filamentArea <= 0.0) {
+            return nullptr;
+        }
+        // Velocity grid: physical origin plus the LUT's flow knots
+        // converted to filament velocity, with one midpoint per
+        // interval for spline fidelity. Offsets replicate the
+        // application exactly: βV_m/A_f · P_LUT(Q, T_melt), clamped.
+        std::vector<double> qs;
+        const auto& fa = pa.lut->flowAxis();
+        qs.reserve(fa.size() * 2);
+        for (const double q : fa) {
+            if (q > 0.0) qs.push_back(q);
+        }
+        if (qs.size() < 2) return nullptr;
+        std::vector<double> gridQ;
+        gridQ.push_back(0.0);
+        for (size_t i = 0; i < qs.size(); ++i) {
+            gridQ.push_back(qs[i]);
+            if (i + 1 < qs.size()) {
+                gridQ.push_back(0.5 * (qs[i] + qs[i + 1]));
+            }
+        }
+        std::sort(gridQ.begin(), gridQ.end());
+        gridQ.erase(std::unique(gridQ.begin(), gridQ.end(),
+                                [](double a, double b) {
+                                    return b - a < 1e-12;
+                                }),
+                    gridQ.end());
+        std::vector<double> velocities, offsets;
+        velocities.reserve(gridQ.size());
+        offsets.reserve(gridQ.size());
+        for (const double q : gridQ) {
+            const double v = q / filamentArea;
+            double off = 0.0;
+            if (q > 0.0) {
+                const double P = pa.lut->pressure(q, pa.meltTempC);
+                off = pa.crossWlfCompressibilityOverArea * P;
+                off = std::clamp(off, -pa.maxCompensation,
+                                 pa.maxCompensation);
+            }
+            velocities.push_back(v);
+            offsets.push_back(off);
+        }
+        // Clamp-region truncation: the application's offset is exactly
+        // constant beyond the compensation clamp, so the law's
+        // derivatives vanish there. Fitting the spline through the flat
+        // clamped knots would ring at the knee — a phantom curvature
+        // that neither the application nor the physics has, and which
+        // the quadratic demand term h·a² would amplify into spurious
+        // constraint tightening (or, sign-dependent, masking). Truncate
+        // the grid at the exact clamp-entry velocity instead: the
+        // spline interpolates only the smooth unclamped response and
+        // the law's constant extrapolation reproduces the clamp exactly.
+        if (pa.maxCompensation > 0.0) {
+            for (size_t i = 1; i < offsets.size(); ++i) {
+                if (std::abs(offsets[i]) >= pa.maxCompensation - 1e-15) {
+                    // Exact clamp entry by linear interpolation of the
+                    // offset curve between the last unclamped knot and
+                    // the first clamped one.
+                    const double o0 = std::abs(offsets[i - 1]);
+                    const double o1 = std::abs(offsets[i]);
+                    double vEntry = velocities[i];
+                    if (o1 > o0) {
+                        const double w =
+                            (pa.maxCompensation - o0) / (o1 - o0);
+                        vEntry = velocities[i - 1] +
+                                 w * (velocities[i] - velocities[i - 1]);
+                    }
+                    velocities.resize(i);
+                    offsets.resize(i);
+                    if (vEntry > velocities.back() + 1e-12) {
+                        velocities.push_back(vEntry);
+                        offsets.push_back(std::copysign(
+                            pa.maxCompensation, offsets.back()));
+                    }
+                    break;
+                }
+            }
+        }
+        // Grid must be strictly increasing in v for the spline.
+        for (size_t i = 1; i < velocities.size(); ++i) {
+            if (!(velocities[i] > velocities[i - 1])) return nullptr;
+        }
+        return std::make_shared<MotionPlanner::SplineFeedforwardLaw>(
+            std::move(velocities), std::move(offsets));
+    }
+    }
+    return nullptr;
+}
+
+/**
+ * @brief True when the configuration produces any coupling at all —
+ * linear coefficient or nonlinear law — for planning purposes.
+ */
+inline bool feedforwardCouplingActive(const PressureAdvanceConfig& pa) {
+    if (!pa.enabled) return false;
+    if (pa.model == ExtrusionCompensationModel::Linear) {
+        return pa.pressureAdvance > 0.0;
+    }
+    return buildFeedforwardLaw(pa) != nullptr;
+}
 #endif
 
 /**@brief A translated step sequence for one axis. */
@@ -214,7 +382,46 @@ public:
      * @brief Set pressure advance configuration for extruder step generation.
      * @param pa  PA config (coefficient, smoothing) copied in.
      */
-    void setPressureAdvanceConfig(const PressureAdvanceConfig& pa) { paConfig_ = pa; }
+    void setPressureAdvanceConfig(const PressureAdvanceConfig& pa) {
+        paConfig_ = pa;
+        // Lazy LUT provisioning: the CrossWlf model is meaningless
+        // without a {Q,T}→P table — both the application side (below,
+        // in translate) and the planner-side coupling law
+        // (buildFeedforwardLaw) read it. When the caller did not
+        // supply one, build it once here from the rheology parameters
+        // and keep it in the live config so every consumer shares the
+        // same instance. The flow axis spans 0–60 mm³/s (beyond any
+        // realistic hotend; out-of-range lookups clamp to the endpoint
+        // in both application and law, consistently) with geometric
+        // growth for low-flow resolution where the shear-thinning
+        // response is steepest; the temperature axis brackets the
+        // melt-temperature estimate — evaluation always happens at a
+        // fixed temperature, so few points suffice.
+        if (paConfig_.enabled &&
+            paConfig_.model == ExtrusionCompensationModel::CrossWlf &&
+            paConfig_.crossWlfCompressibilityOverArea > 0.0 &&
+            (!paConfig_.lut || paConfig_.lut->empty()) &&
+            paConfig_.nozzleDiameterMm > 0.0) {
+            auto built = std::make_shared<
+                tether::control::extrusion::PressureFlowLut>();
+            tether::control::extrusion::NozzleGeometry geom;
+            geom.radiusMm = paConfig_.nozzleDiameterMm / 2.0;
+            geom.lengthMm = paConfig_.nozzleLengthMm;
+            std::vector<double> flowAxis;
+            flowAxis.push_back(0.5);
+            for (int i = 0; i < 39; ++i) {
+                flowAxis.push_back(
+                    0.5 * std::pow(60.0 / 0.5, (i + 1) / 39.0));
+            }
+            std::vector<double> tempAxis;
+            for (int i = 0; i <= 9; ++i) {
+                tempAxis.push_back(170.0 + i * 10.0);
+            }
+            built->build(paConfig_.crossWlfRheology, geom,
+                         std::move(flowAxis), std::move(tempAxis));
+            paConfig_.lut = std::move(built);
+        }
+    }
 
     /**
      * @brief Get the current pressure advance configuration.
