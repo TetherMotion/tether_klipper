@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -59,8 +60,14 @@ struct FakeI2cDevice {
                 writes.push_back(w);
                 std::string resp;
                 if (w.empty()) {
-                    resp.assign(emptyWriteResp.begin(),
-                                emptyWriteResp.end());
+                    if (!emptyWriteQueue.empty()) {
+                        const auto& q = emptyWriteQueue.front();
+                        resp.assign(q.begin(), q.end());
+                        emptyWriteQueue.pop_front();
+                    } else {
+                        resp.assign(emptyWriteResp.begin(),
+                                    emptyWriteResp.end());
+                    }
                 } else {
                     auto it = regs.find(w[0]);
                     if (it != regs.end())
@@ -80,6 +87,9 @@ struct FakeI2cDevice {
     std::map<uint8_t, std::vector<uint8_t>> regs;
     /// Response for reads issued with an empty write field (AHT10).
     std::vector<uint8_t> emptyWriteResp;
+    /// FIFO of responses for consecutive empty-write reads (HTU21D
+    /// issues a temperature then a humidity read per sample).
+    std::deque<std::vector<uint8_t>> emptyWriteQueue;
     std::vector<std::vector<uint8_t>> writes;
     int32_t status = 0; // I2C_BUS_SUCCESS
 };
@@ -328,4 +338,77 @@ TEST(EnvSensorSht3x, InitSequenceAndPeriodicFetchWithCrc)
     EXPECT_TRUE(sawWrite({0xE0, 0x00})) << "missing measurement fetch";
     EXPECT_NEAR(fx.temperature(), 25.0, 0.05);
     EXPECT_NEAR(fx.humidity(), 50.0, 0.2);
+}
+
+namespace {
+
+/// HTU21D family CRC — mirrors htu21d::checkCrc8 (16-bit LFSR,
+/// poly 0x13100, result >> 8).
+uint32_t htu21dCrc8(uint32_t data)
+{
+    for (int bit = 0; bit < 16; ++bit) {
+        if (data & 0x8000)
+            data = (data << 1) ^ 0x13100;
+        else
+            data <<= 1;
+    }
+    return data >> 8;
+}
+
+} // namespace
+
+TEST(EnvSensorHtu21d, SamplesTemperatureAndHumidityWithDeviceIdCheck)
+{
+    // HTU21D (no hold-master -> _NH commands): init does RESET (the
+    // first pre-config write, dropped by the upstream _to_write race),
+    // serial read {0xFC,0xC9}->3B device id, register read {0xE7}->1B,
+    // then per sample: write {0xF3} + empty read 3B (temp), write
+    // {0xF5} + empty read 3B (humidity), each with checkCrc8.
+    SensorFixture fx("htu21d", "temperature_sensor htutest",
+                     "[temperature_sensor htutest]\n"
+                     "sensor_type = HTU21D\nhtu21d_report_time = 5\n",
+                     "htu21d");
+    ASSERT_NE(fx.sensor_, nullptr);
+
+    // Serial bytes: device id 0x32 (HTU21D) + checkCrc8.
+    fx.i2c.regs[0xFC] = {0x32, 0x00,
+                         static_cast<uint8_t>(htu21dCrc8(0x3200))};
+    // Register read: 0x00 -> resolution bits select TEMP12_HUM08.
+    fx.i2c.regs[0xE7] = {0x00};
+
+    // rtemp=0x6167 -> temp = 0.002681*24935-46.85 ~= 20.0 C.
+    const uint16_t rtemp = 0x6167;
+    // rhumid raw=0x72D4 -> ^0x02 -> 0x72D6=29366 -> hum ~= 50.0,
+    // then HTU21D temp compensation (25-temp)*-0.15 ~= -0.75.
+    const uint16_t rhumid = 0x72D4;
+    const std::vector<uint8_t> tempResp = {
+        static_cast<uint8_t>(rtemp >> 8),
+        static_cast<uint8_t>(rtemp & 0xFF),
+        static_cast<uint8_t>(htu21dCrc8(rtemp))};
+    const std::vector<uint8_t> humidResp = {
+        static_cast<uint8_t>(rhumid >> 8),
+        static_cast<uint8_t>(rhumid & 0xFF),
+        static_cast<uint8_t>(htu21dCrc8(rhumid))};
+    for (int i = 0; i < 30; ++i) {
+        fx.i2c.emptyWriteQueue.push_back(tempResp);
+        fx.i2c.emptyWriteQueue.push_back(humidResp);
+    }
+
+    ASSERT_TRUE(fx.pumpUntil([&] { return fx.temperature() > 15.; }));
+
+    auto sawWrite = [&](std::initializer_list<uint8_t> seq) {
+        const std::vector<uint8_t> v(seq);
+        for (const auto& w : fx.i2c.writes)
+            if (w == v)
+                return true;
+        return false;
+    };
+    // RESET {0xFE} is the dropped first write (upstream _to_write
+    // race) — everything after the 150 ms post-reset sleep lands.
+    EXPECT_TRUE(sawWrite({0xE6})) << "missing resolution write";
+    EXPECT_TRUE(sawWrite({0xF3})) << "missing temp measure command";
+    EXPECT_TRUE(sawWrite({0xF5})) << "missing humid measure command";
+    EXPECT_NEAR(fx.temperature(), 20.0, 0.05);
+    // 50.0 raw minus ~0.75 temp compensation.
+    EXPECT_NEAR(fx.humidity(), 49.25, 0.3);
 }
