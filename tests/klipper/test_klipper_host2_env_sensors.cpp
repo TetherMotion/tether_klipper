@@ -34,12 +34,6 @@ using namespace tether::klipper::host;
 
 namespace {
 
-std::string sensorConfig(const std::string& extra = "")
-{
-    return std::string("[mcu]\nserial = /tmp/klipper_homing_test\n\n") +
-           "[lm75]\n" + extra;
-}
-
 protocol::ParamValue bytesParam(const std::string& data)
 {
     protocol::ParamValue p;
@@ -64,15 +58,18 @@ struct FakeI2cDevice {
                     static_cast<uint32_t>(p[2].integer);
                 writes.push_back(w);
                 std::string resp;
-                if (readLen > 0) {
-                    auto it = regs.find(w.empty() ? 0 : w[0]);
+                if (w.empty()) {
+                    resp.assign(emptyWriteResp.begin(),
+                                emptyWriteResp.end());
+                } else {
+                    auto it = regs.find(w[0]);
                     if (it != regs.end())
                         resp.assign(it->second.begin(),
                                     it->second.end());
-                    if (resp.size() < readLen)
-                        resp.append(readLen - resp.size(), '\0');
-                    resp.resize(readLen);
                 }
+                if (resp.size() < readLen)
+                    resp.append(readLen - resp.size(), '\0');
+                resp.resize(readLen);
                 dev.sendResponse(
                     "i2c_response oid=%c i2c_bus_status=%c"
                     " response=%*s",
@@ -81,14 +78,23 @@ struct FakeI2cDevice {
     }
 
     std::map<uint8_t, std::vector<uint8_t>> regs;
+    /// Response for reads issued with an empty write field (AHT10).
+    std::vector<uint8_t> emptyWriteResp;
     std::vector<std::vector<uint8_t>> writes;
     int32_t status = 0; // I2C_BUS_SUCCESS
 };
 
 struct SensorFixture {
-    SensorFixture(const std::string& section,
-                  const std::string& sectionCfg)
-        : f(sensorConfig() + sectionCfg,
+    /// @param moduleName singleton module to load ("lm75", "aht10", ...)
+    /// @param sensorName full object name ("temperature_sensor x")
+    /// @param sensorCfg the sensor's config section text
+    /// @param envPrefix EnvSensorBase object prefix ("lm75", "aht10", ...)
+    SensorFixture(const std::string& moduleName,
+                  const std::string& sensorName,
+                  const std::string& sensorCfg,
+                  const std::string& envPrefix)
+        : f(std::string("[mcu]\nserial = /tmp/klipper_homing_test\n\n") +
+                "[" + moduleName + "]\n" + sensorCfg,
             [](ModuleRegistry& reg) {
                 registerHeaterModules(reg);
                 registerTemperatureModules(reg);
@@ -99,8 +105,8 @@ struct SensorFixture {
         ConfigWrapper root = f.rootSection();
         try {
             f.printer->loadObject(root, "heaters");
-            f.printer->loadObject(root, "lm75");
-            sensorObj_ = f.printer->loadObject(root, section);
+            f.printer->loadObject(root, moduleName);
+            sensorObj_ = f.printer->loadObject(root, sensorName);
         } catch (const std::exception& e) {
             ADD_FAILURE() << "object load failed: " << e.what();
             return;
@@ -109,8 +115,22 @@ struct SensorFixture {
         if (!sensor_)
             ADD_FAILURE() << "temperature_sensor is not a "
                              "PrinterSensorGeneric";
+        // The EnvSensorBase registers "<prefix> <sensor>" carrying the
+        // full status (humidity etc.); PrinterSensorGeneric only
+        // exposes temperature.
+        const auto sp = sensorName.rfind(' ');
+        const std::string shortName =
+            sp == std::string::npos ? sensorName : sensorName.substr(sp + 1);
+        auto envObj = f.printer->lookupObject(
+            envPrefix + " " + shortName, nullptr);
+        envSensor_ = envObj.get();
+        f.printer->setLogSink([this](const std::string& msg) {
+            logs_.push_back(msg);
+        });
         f.connectPrinter();
     }
+
+    std::vector<std::string> logs_;
 
     bool pumpUntil(std::function<bool()> pred, int iters = 20000)
     {
@@ -128,10 +148,26 @@ struct SensorFixture {
         return -999.;
     }
 
+    double humidity() const
+    {
+        if (!envSensor_)
+            return -999.;
+        StatusMap st = envSensor_->getStatus(f.reactor.monotonic());
+        const auto it = st.items.find("humidity");
+        if (it == st.items.end())
+            return -999.;
+        if (const auto* d = std::get_if<double>(&it->second.data))
+            return *d;
+        if (const auto* i = std::get_if<int64_t>(&it->second.data))
+            return static_cast<double>(*i);
+        return -999.;
+    }
+
     HomingFixture f;
     FakeI2cDevice i2c;
     std::shared_ptr<PrinterObject> sensorObj_;
     PrinterSensorGeneric* sensor_ = nullptr;
+    PrinterObject* envSensor_ = nullptr;
 };
 
 } // namespace
@@ -140,9 +176,10 @@ TEST(EnvSensorLm75, SamplesTemperatureOverI2cTransfer)
 {
     // LM75 TEMP register 0x00: {integer, lsb<<7} -> degC at 0.5 resolution.
     // 0x19,0x80 -> 25 + 1*0.5 = 25.5 C.
-    SensorFixture fx("temperature_sensor lm75test",
+    SensorFixture fx("lm75", "temperature_sensor lm75test",
                      "[temperature_sensor lm75test]\n"
-                     "sensor_type = LM75\nlm75_report_time = 0.5\n");
+                     "sensor_type = LM75\nlm75_report_time = 0.5\n",
+                     "lm75");
     ASSERT_NE(fx.sensor_, nullptr);
     fx.i2c.regs[0x07] = {0x00};       // PRODID (init probe)
     fx.i2c.regs[0x00] = {0x19, 0x80}; // TEMP -> 25.5 C
@@ -174,13 +211,121 @@ TEST(EnvSensorLm75, BusErrorInvokesShutdown)
     // i2c_bus_status=NACK must surface as the upstream "NACK" string
     // (enum reverse-mapping) and trigger invoke_shutdown — the bug
     // this suite pins: raw ints never equalled "SUCCESS".
-    SensorFixture fx("temperature_sensor lm75test",
+    SensorFixture fx("lm75", "temperature_sensor lm75test",
                      "[temperature_sensor lm75test]\n"
-                     "sensor_type = LM75\nlm75_report_time = 0.5\n");
+                     "sensor_type = LM75\nlm75_report_time = 0.5\n",
+                     "lm75");
     ASSERT_NE(fx.sensor_, nullptr);
     fx.i2c.status = 1; // I2C_BUS_NACK
     fx.i2c.regs[0x07] = {0x00};
     fx.i2c.regs[0x00] = {0x19, 0x80};
 
     ASSERT_TRUE(fx.pumpUntil([&] { return fx.f.printer->isShutdown(); }));
+}
+
+TEST(EnvSensorAht, Aht3xMeasuresTemperatureAndHumidity)
+{
+    // AHT3X: no init command (auto-calibration wait only), then each
+    // measurement writes {0xAC,0x33,0x00} and reads 6 bytes with an
+    // EMPTY write field.  Status byte bit7=busy, bit3=calibrated.
+    // Payload {0x08,0x80,0x00,0x06,0x00,0x00} decodes to 25.0 C / 50%.
+    SensorFixture fx("aht10", "temperature_sensor ahttest",
+                     "[temperature_sensor ahttest]\n"
+                     "sensor_type = AHT3X\naht10_report_time = 5\n",
+                     "aht10");
+    ASSERT_NE(fx.sensor_, nullptr);
+    fx.i2c.emptyWriteResp = {0x08, 0x80, 0x00, 0x06, 0x00, 0x00};
+
+    if (!fx.pumpUntil([&] {
+            return fx.temperature() > 20. && fx.humidity() > 40.;
+        })) {
+        std::string dump;
+        for (const auto& l : fx.logs_)
+            dump += "\n  log: " + l;
+        for (const auto& w : fx.i2c.writes) {
+            dump += " [";
+            for (uint8_t b : w) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "%02x ", b);
+                dump += buf;
+            }
+            dump += "]";
+        }
+        ADD_FAILURE() << "AHT3X never reported;" << dump;
+    }
+
+    bool sawMeasure = false;
+    for (const auto& w : fx.i2c.writes)
+        if (w == std::vector<uint8_t>{0xAC, 0x33, 0x00})
+            sawMeasure = true;
+    EXPECT_TRUE(sawMeasure) << "AHT3X never issued measure command";
+    EXPECT_NEAR(fx.temperature(), 25.0, 0.05);
+    EXPECT_NEAR(fx.humidity(), 50.0, 0.6);
+}
+
+namespace {
+
+/// SHT3X CRC-8 (poly 0x31, init 0xFF) over a 16-bit value — mirrors
+/// Sht3xSensor::crc8.
+uint8_t sht3xCrc8(uint16_t data)
+{
+    uint8_t crc = 0xFF;
+    const uint8_t bytes[2] = {static_cast<uint8_t>(data >> 8),
+                              static_cast<uint8_t>(data & 0xFF)};
+    for (uint8_t byte : bytes) {
+        crc ^= byte;
+        for (int i = 0; i < 8; ++i)
+            crc = (crc & 0x80) ? static_cast<uint8_t>((crc << 1) ^ 0x31)
+                               : static_cast<uint8_t>(crc << 1);
+    }
+    return crc & 0xFF;
+}
+
+} // namespace
+
+TEST(EnvSensorSht3x, InitSequenceAndPeriodicFetchWithCrc)
+{
+    // SHT3X init: break {0x30,0x93}, soft reset {0x30,0xA2}, status
+    // read {0xF3,0x2D}->3B, periodic mode {0x22,0x36}; each sample
+    // fetches {0xE0,0x00}->6B with per-field CRC-8.
+    SensorFixture fx("sht3x", "temperature_sensor shttest",
+                     "[temperature_sensor shttest]\n"
+                     "sensor_type = SHT3X\nsht3x_report_time = 1\n",
+                     "sht3x");
+    ASSERT_NE(fx.sensor_, nullptr);
+
+    // Status read: 2 status bytes + CRC (value 0 -> valid).
+    fx.i2c.regs[0xF3] = {0x00, 0x00, sht3xCrc8(0x0000)};
+    // Fetch: temp 25 C -> rtemp = (25+45)/175*65535 = 26214 (0x6666),
+    // humidity 50 % -> rhumid = 0x8000.
+    const uint16_t rtemp = 26214, rhumid = 0x8000;
+    fx.i2c.regs[0xE0] = {static_cast<uint8_t>(rtemp >> 8),
+                         static_cast<uint8_t>(rtemp & 0xFF),
+                         sht3xCrc8(rtemp),
+                         static_cast<uint8_t>(rhumid >> 8),
+                         static_cast<uint8_t>(rhumid & 0xFF),
+                         sht3xCrc8(rhumid)};
+
+    ASSERT_TRUE(fx.pumpUntil([&] { return fx.temperature() > 20.; }));
+
+    auto sawWrite = [&](std::initializer_list<uint8_t> seq) {
+        const std::vector<uint8_t> v(seq);
+        for (const auto& w : fx.i2c.writes)
+            if (w == v)
+                return true;
+        return false;
+    };
+    // Upstream ordering quirk (faithfully ported): writes issued by a
+    // sensor's klippy:connect handler before MCU_i2c.build_config flips
+    // _configured land in _to_write, but _handle_connect already ran —
+    // the FIRST pre-config write (the break pulse {0x30,0x93}) is
+    // silently dropped upstream as well.  Everything after the first
+    // reactor sleep (which lets the config handshake finish) reaches
+    // the bus.
+    EXPECT_TRUE(sawWrite({0x30, 0xA2})) << "missing soft reset";
+    EXPECT_TRUE(sawWrite({0xF3, 0x2D})) << "missing status read";
+    EXPECT_TRUE(sawWrite({0x22, 0x36})) << "missing periodic-mode set";
+    EXPECT_TRUE(sawWrite({0xE0, 0x00})) << "missing measurement fetch";
+    EXPECT_NEAR(fx.temperature(), 25.0, 0.05);
+    EXPECT_NEAR(fx.humidity(), 50.0, 0.2);
 }
