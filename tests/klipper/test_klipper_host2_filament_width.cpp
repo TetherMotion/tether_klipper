@@ -402,15 +402,25 @@ TEST(HallWidthSensor, RunoutWhenDiameterOutOfRange)
         adc1->inject(0.35); // 3500
         adc2->inject(0.35); // 3500 -> sum 7000 -> dia 0.75
     }
-    // Timer ticks every 1s; the runout edge fires M117 RUNOUT.
-    EXPECT_TRUE(f.runUntil([&] {
-        st = sensor->getStatus(f.base_->reactor.monotonic());
-        return !std::get<bool>(st.items.at("filament_detected").data);
-    }, 400));
-
+    // Timer ticks every 1s; the runout edge fires M117 RUNOUT through a
+    // detached script task, which needs several more reactor cycles
+    // (callback dispatch, gcode mutex, script commands) after the
+    // detected flag flips — wait for the message itself.
     auto* ds = dynamic_cast<PrinterObject*>(
         f.printer->lookupObject("display_status", nullptr).get());
     ASSERT_NE(ds, nullptr);
+    EXPECT_TRUE(f.runUntil([&] {
+        st = sensor->getStatus(f.base_->reactor.monotonic());
+        if (std::get<bool>(st.items.at("filament_detected").data))
+            return false;
+        StatusMap dst = ds->getStatus(0.);
+        auto it = dst.items.find("message");
+        if (it == dst.items.end())
+            return false;
+        const auto* m = std::get_if<std::string>(&it->second.data);
+        return m && *m == "RUNOUT";
+    }, 400));
+
     StatusMap dst = ds->getStatus(0.);
     auto it = dst.items.find("message");
     ASSERT_NE(it, dst.items.end());
