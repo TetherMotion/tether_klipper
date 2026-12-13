@@ -22,6 +22,8 @@
 
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/GcodeDispatch.hpp"
+#include "tether/klipper/host/Homing.hpp"
+#include "tether/klipper/host/kinematics/IDEXModes.hpp"
 #include "tether/klipper/host/Kinematics.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
 #include "tether/klipper/motion/Move.hpp"
@@ -75,6 +77,39 @@ struct KinFixture {
     std::vector<double> calc(const StepperPositions& sp)
     {
         return kin->calcPosition(sp);
+    }
+
+    GcodeDispatch* gcode()
+    {
+        return dynamic_cast<GcodeDispatch*>(
+            f.printer->lookupObject("gcode", nullptr).get());
+    }
+
+    PrinterHoming* homing()
+    {
+        return dynamic_cast<PrinterHoming*>(
+            f.printer->lookupObject("homing", nullptr).get());
+    }
+
+    /// Run G28 (all axes) and wait for the homing task to finish.
+    void homeAll()
+    {
+        f.printer->sendEvent("klippy:ready");
+        f.pump(0.01);
+        gcode()->processCommands({"G28"}, false);
+        f.runUntil([&] {
+            auto* ph = homing();
+            return ph == nullptr || !ph->homingBusy();
+        });
+        f.pump(0.02);
+    }
+
+    std::string homedAxes()
+    {
+        StatusMap st = kin->getStatus(0.);
+        const auto* s =
+            std::get_if<std::string>(&st.items.at("homed_axes").data);
+        return s ? *s : std::string("<missing>");
     }
 
     HomingFixture f;
@@ -301,7 +336,10 @@ TEST(KinematicsHost2, DeltaForwardAtCenter)
         "kinematics = delta\n"
         "max_velocity = 200\n"
         "max_accel = 2000\n"
-        "delta_radius = 100\n" +
+        "delta_radius = 100\n"
+        // The delta retract after homing targets home_z - retract_dist;
+        // the default minimum_z_position of 0 rejects it.
+        "minimum_z_position = -20\n" +
         tower('a', 0) + tower('b', 2) + tower('c', 4);
 
     KinFixture fx(cfg);
@@ -532,6 +570,308 @@ TEST(KinematicsHost2, CartesianCheckMoveEnforcesHomedAxesAndRange)
     // Beyond position_max (100): upstream "Move out of range".
     motion::Move tooFar(ctx, {50., 50., 50., 0.}, {150., 50., 50., 0.}, 50.);
     EXPECT_THROW(fx.kin->checkMove(tooFar), std::exception);
+}
+
+// ---------------------------------------------------------------------------
+// Per-kinematics homing sequences
+// ---------------------------------------------------------------------------
+
+TEST(KinematicsHost2, DeltaHomeHomesAllTowersTogether)
+{
+    // Upstream delta home() homes every axis at once (set_axes({0,1,2}))
+    // and forces a Z move so the effector is pushed against all towers.
+    auto tower = [](char t, int stepPin) {
+        return std::string("[stepper_") + t + "]\n" +
+               "step_pin = mcu:PC" + std::to_string(stepPin) + "\n" +
+               "dir_pin = mcu:PC" + std::to_string(stepPin + 1) + "\n" +
+               "rotation_distance = 40\n"
+               "microsteps = 16\n"
+               "full_steps_per_rotation = 200\n"
+               "position_min = 0\n"
+               "position_max = 400\n"
+               "endstop_pin = mcu:PC" + std::to_string(stepPin + 8) + "\n"
+               "position_endstop = 380\n"
+               "arm_length = 300\n"
+               "homing_speed = 50\n"
+               "homing_retract_dist = 5\n";
+    };
+    std::string cfg =
+        "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
+        "[toolhead]\n"
+        "kinematics = delta\n"
+        "max_velocity = 200\n"
+        "max_accel = 2000\n"
+        "delta_radius = 100\n"
+        // The delta retract after homing targets home_z - retract_dist;
+        // the default minimum_z_position of 0 rejects it.
+        "minimum_z_position = -20\n" +
+        tower('a', 0) + tower('b', 2) + tower('c', 4);
+
+    KinFixture fx(cfg);
+    fx.f.emu_->defaultTriggerSteps = 800;
+    fx.homeAll();
+
+    EXPECT_EQ(fx.homedAxes(), "xyz");
+    // All three towers report the same endstop position -> centered.
+    const auto p = fx.toolhead->getPosition();
+    ASSERT_GE(p.size(), 3u);
+    EXPECT_NEAR(p[0], 0., 1e-6);
+    EXPECT_NEAR(p[1], 0., 1e-6);
+}
+
+TEST(KinematicsHost2, WinchHomeSetsHomedPositionWithoutMoving)
+{
+    // Upstream winch home() is unimplemented: it marks all axes homed at
+    // (0,0,0) via set_homed_position and performs no moves.
+    auto winch = [](char t, int stepPin, const std::string& anchor) {
+        return std::string("[stepper_") + t + "]\n" + anchor +
+               "step_pin = mcu:PC" + std::to_string(stepPin) + "\n" +
+               "dir_pin = mcu:PC" + std::to_string(stepPin + 1) + "\n" +
+               "rotation_distance = 40\n"
+               "microsteps = 16\n"
+               "full_steps_per_rotation = 200\n"
+               "position_min = 0\n"
+               "position_max = 400\n"
+               "endstop_pin = mcu:PC" + std::to_string(stepPin + 8) + "\n"
+               "position_endstop = 0\n"
+               "homing_speed = 50\n";
+    };
+    std::string cfg =
+        "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
+        "[toolhead]\n"
+        "kinematics = winch\n"
+        "max_velocity = 200\n"
+        "max_accel = 2000\n" +
+        winch('a', 0, "anchor_x = 0\nanchor_y = 0\nanchor_z = 100\n") +
+        winch('b', 2, "anchor_x = 100\nanchor_y = 0\nanchor_z = 100\n") +
+        winch('c', 4, "anchor_x = 0\nanchor_y = 100\nanchor_z = 100\n");
+
+    KinFixture fx(cfg);
+    fx.homeAll();
+
+    EXPECT_EQ(fx.homedAxes(), "xyz");
+    const auto p = fx.toolhead->getPosition();
+    ASSERT_GE(p.size(), 3u);
+    EXPECT_NEAR(p[0], 0., 1e-9);
+    EXPECT_NEAR(p[1], 0., 1e-9);
+    EXPECT_NEAR(p[2], 0., 1e-9);
+}
+
+TEST(KinematicsHost2, PolarHomeHomesXyAndZTogether)
+{
+    // Upstream polar home() homes XY (bed+arm) as one unit and Z
+    // separately, but reports all requested axes as homed.
+    auto sec = [](const char* name, int stepPin, bool withEndstop,
+                  double endstop) {
+        std::string s = std::string("[") + name + "]\n" +
+                        "step_pin = mcu:PC" + std::to_string(stepPin) + "\n" +
+                        "dir_pin = mcu:PC" + std::to_string(stepPin + 1) + "\n" +
+                        "rotation_distance = 40\n"
+                        "microsteps = 16\n"
+                        "full_steps_per_rotation = 200\n"
+                        "position_min = 0\n"
+                        "position_max = 400\n";
+        if (withEndstop)
+            s += "endstop_pin = mcu:PC" +
+                 std::to_string(stepPin + 8) + "\n" +
+                 "position_endstop = " + std::to_string(endstop) + "\n"
+                 "homing_speed = 50\n"
+                 "homing_retract_dist = 5\n";
+        return s;
+    };
+    std::string cfg =
+        "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
+        "[toolhead]\n"
+        "kinematics = polar\n"
+        "max_velocity = 200\n"
+        "max_accel = 2000\n" +
+        sec("stepper_bed", 0, false, 0.) + "gear_ratio = 1:1\n" +
+        sec("stepper_arm", 2, true, 0.) + sec("stepper_z", 4, true, 0.);
+
+    KinFixture fx(cfg);
+    fx.f.emu_->defaultTriggerSteps = 800;
+    fx.homeAll();
+
+    EXPECT_EQ(fx.homedAxes(), "xyz");
+}
+
+// ---------------------------------------------------------------------------
+// IDEX dual carriage
+// ---------------------------------------------------------------------------
+
+/// Cartesian + [dual_carriage] (upstream cartesian.py IDEX setup).
+std::string idexConfig()
+{
+    std::string dc =
+        "[dual_carriage]\n"
+        "axis = x\n"
+        "safe_distance = 5\n"
+        "step_pin = mcu:PC6\n"
+        "dir_pin = mcu:PC7\n"
+        "rotation_distance = 40\n"
+        "microsteps = 16\n"
+        "full_steps_per_rotation = 200\n"
+        "position_min = 0\n"
+        "position_max = 200\n"
+        "endstop_pin = mcu:PC9\n"
+        "position_endstop = 0\n"
+        "homing_speed = 100\n"
+        "homing_retract_dist = 2\n";
+    return toolheadSection("cartesian") + stepper("stepper_x", 0, 1) +
+           stepper("stepper_y", 2, 3) + stepper("stepper_z", 4, 5) + dc;
+}
+
+TEST(KinematicsHost2, IdexDualCarriageRegistersExtraRailAndStatus)
+{
+    KinFixture fx(idexConfig());
+    // x, y, z plus the dual carriage rail.
+    EXPECT_EQ(fx.kin->getSteppers().size(), 4u);
+    EXPECT_EQ(fx.kin->rails().size(), 4u);
+
+    auto* dc = dynamic_cast<DualCarriages*>(
+        fx.f.printer->lookupObject("dual_carriage", nullptr).get());
+    ASSERT_NE(dc, nullptr);
+    ASSERT_EQ(dc->getAxes().size(), 1u);
+    EXPECT_EQ(dc->getAxes()[0], 0);
+
+    // Upstream get_status: {"carriages": {rail_name: mode}} and the
+    // carriage_<n> aliases only when there are two dual rails.
+    StatusMap st = dc->getStatus(0.);
+    ASSERT_TRUE(st.items.count("carriages"));
+    const auto* carriages = std::get_if<std::unique_ptr<StatusMap>>(
+        &st.items.at("carriages").data);
+    ASSERT_NE(carriages, nullptr);
+    ASSERT_EQ((*carriages)->items.size(), 2u);
+    // The primary rail starts PRIMARY, the dual rail INACTIVE.
+    EXPECT_EQ(std::get<std::string>(
+                  (*carriages)->items.at("stepper_x").data),
+              kDcPrimary);
+    EXPECT_EQ(std::get<std::string>(
+                  (*carriages)->items.at("dual_carriage").data),
+              kDcInactive);
+    // Upstream also exposes carriage_<n> aliases whenever there are two
+    // dc rails (the primary wrapper plus the dual rail).
+    ASSERT_TRUE(st.items.count("carriage_0"));
+    EXPECT_EQ(std::get<std::string>(st.items.at("carriage_0").data),
+              kDcPrimary);
+    EXPECT_EQ(std::get<std::string>(st.items.at("carriage_1").data),
+              kDcInactive);
+}
+
+TEST(KinematicsHost2, IdexSetDualCarriageSwitchesActiveCarriage)
+{
+    KinFixture fx(idexConfig());
+    fx.f.printer->sendEvent("klippy:ready");
+    fx.f.pump(0.01);
+    auto* dc = dynamic_cast<DualCarriages*>(
+        fx.f.printer->lookupObject("dual_carriage", nullptr).get());
+    ASSERT_NE(dc, nullptr);
+    auto* gcode = fx.gcode();
+    ASSERT_NE(gcode, nullptr);
+
+    auto modeOf = [dc](const char* rail) {
+        StatusMap st = dc->getStatus(0.);
+        const auto* carriages = std::get_if<std::unique_ptr<StatusMap>>(
+            &st.items.at("carriages").data);
+        return std::get<std::string>(carriages->get()->items.at(rail).data);
+    };
+
+    // Upstream SET_DUAL_CARRIAGE CARRIAGE=1: the dual rail becomes
+    // PRIMARY and the primary rail goes INACTIVE.
+    gcode->processCommands({"SET_DUAL_CARRIAGE CARRIAGE=1"}, false);
+    EXPECT_EQ(modeOf("dual_carriage"), kDcPrimary);
+    EXPECT_EQ(modeOf("stepper_x"), kDcInactive);
+
+    // Switching back restores the primary rail as PRIMARY.
+    gcode->processCommands({"SET_DUAL_CARRIAGE CARRIAGE=0"}, false);
+    EXPECT_EQ(modeOf("stepper_x"), kDcPrimary);
+    EXPECT_EQ(modeOf("dual_carriage"), kDcInactive);
+}
+
+TEST(KinematicsHost2, IdexCopyAndMirrorModesApplyTransform)
+{
+    KinFixture fx(idexConfig());
+    fx.f.printer->sendEvent("klippy:ready");
+    fx.f.pump(0.01);
+    auto* dc = dynamic_cast<DualCarriages*>(
+        fx.f.printer->lookupObject("dual_carriage", nullptr).get());
+    ASSERT_NE(dc, nullptr);
+    auto* gcode = fx.gcode();
+    ASSERT_NE(gcode, nullptr);
+
+    // COPY/MIRROR require the axis to be homed first (upstream check).
+    fx.toolhead->setPosition({10., 0., 0., 0.}, "x");
+    auto* rail0 = fx.kin->rails()[0];
+
+    // COPY: the inactive carriage tracks the primary 1:1 (scale 1).
+    gcode->processCommands(
+        {"SET_DUAL_CARRIAGE CARRIAGE=1",
+         "SET_DUAL_CARRIAGE CARRIAGE=0 MODE=COPY"}, false);
+    {
+        StatusMap st = dc->getStatus(0.);
+        const auto* carriages = std::get_if<std::unique_ptr<StatusMap>>(
+            &st.items.at("carriages").data);
+        EXPECT_EQ(std::get<std::string>(
+                      carriages->get()->items.at("stepper_x").data),
+                  kDcCopy);
+    }
+    // Switching to carriage 1 reset the toolhead X to the dual rail's
+    // position (0), so the primary carriage remembers offset 10 from its
+    // inactivation; COPY keeps the carriage where it was.
+    auto [scale, offset] = dc->getTransform(rail0);
+    EXPECT_DOUBLE_EQ(scale, 1.);
+    EXPECT_DOUBLE_EQ(offset, 10.);
+
+    // MIRROR: the inactive carriage mirrors the primary (scale -1) with
+    // an offset that reflects the current carriage position.
+    gcode->processCommands(
+        {"SET_DUAL_CARRIAGE CARRIAGE=0 MODE=MIRROR"}, false);
+    {
+        StatusMap st = dc->getStatus(0.);
+        const auto* carriages = std::get_if<std::unique_ptr<StatusMap>>(
+            &st.items.at("carriages").data);
+        EXPECT_EQ(std::get<std::string>(
+                      carriages->get()->items.at("stepper_x").data),
+                  kDcMirror);
+    }
+    // Upstream activate(): offset = old_axis_position - pos * scale.
+    // The carriage still sits at 10 while the toolhead X is 0, so the
+    // mirror offset stays 10 and positions are reflected around X=5.
+    auto [mscale, moffset] = dc->getTransform(rail0);
+    EXPECT_DOUBLE_EQ(mscale, -1.);
+    EXPECT_DOUBLE_EQ(moffset, 10.);
+}
+
+TEST(KinematicsHost2, IdexSaveAndRestoreCarriageState)
+{
+    KinFixture fx(idexConfig());
+    fx.f.printer->sendEvent("klippy:ready");
+    fx.f.pump(0.01);
+    auto* dc = dynamic_cast<DualCarriages*>(
+        fx.f.printer->lookupObject("dual_carriage", nullptr).get());
+    ASSERT_NE(dc, nullptr);
+    auto* gcode = fx.gcode();
+    ASSERT_NE(gcode, nullptr);
+
+    auto modeOf = [dc](const char* rail) {
+        StatusMap st = dc->getStatus(0.);
+        const auto* carriages = std::get_if<std::unique_ptr<StatusMap>>(
+            &st.items.at("carriages").data);
+        return std::get<std::string>(carriages->get()->items.at(rail).data);
+    };
+
+    gcode->processCommands(
+        {"SET_DUAL_CARRIAGE CARRIAGE=1",
+         "SAVE_DUAL_CARRIAGE_STATE NAME=dc_state"}, false);
+    gcode->processCommands({"SET_DUAL_CARRIAGE CARRIAGE=0"}, false);
+    EXPECT_EQ(modeOf("stepper_x"), kDcPrimary);
+
+    // RESTORE returns the saved modes (dual rail PRIMARY, primary
+    // INACTIVE).
+    gcode->processCommands(
+        {"RESTORE_DUAL_CARRIAGE_STATE NAME=dc_state"}, false);
+    EXPECT_EQ(modeOf("dual_carriage"), kDcPrimary);
+    EXPECT_EQ(modeOf("stepper_x"), kDcInactive);
 }
 
 } // namespace
