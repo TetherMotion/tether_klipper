@@ -66,14 +66,16 @@ public:
         const = 0;
     /// Upstream self.name — last word of the config section name.
     virtual const std::string& name() const = 0;
-    /// Upstream get_register_raw(reg_name).
-    virtual Task<TmcRegRaw> getRegisterRaw(
-        const std::string& regName) = 0;
+    /// Upstream get_register_raw(reg_name). regName is taken by value:
+    /// coroutine parameters must not be references — a caller's
+    /// temporary dies at the end of the full expression while the
+    /// coroutine is still suspended.
+    virtual Task<TmcRegRaw> getRegisterRaw(std::string regName) = 0;
     /// Upstream get_register(reg_name) — returns data (0 when absent).
-    virtual Task<uint32_t> getRegister(const std::string& regName);
+    virtual Task<uint32_t> getRegister(std::string regName);
     /// Upstream set_register(reg_name, val, print_time=None).
     virtual Task<void> setRegister(
-        const std::string& regName, uint32_t value,
+        std::string regName, uint32_t value,
         std::optional<double> printTime) = 0;
     /// Upstream get_tmc_frequency() — disengaged for TMC2660.
     virtual std::optional<double> tmcFrequency() const = 0;
@@ -143,8 +145,10 @@ public:
         const std::optional<std::vector<std::string>>& selectPinsDesc,
         int addr);
 
-    /// Upstream reg_read(instance_id, addr, reg).
-    Task<TmcRegRaw> regRead(const std::optional<std::vector<int>>& instanceId,
+    /// Upstream reg_read(instance_id, addr, reg). instanceId is taken
+    /// by value — coroutine parameters must not be references (a
+    /// caller's temporary dies while the coroutine is suspended).
+    Task<TmcRegRaw> regRead(std::optional<std::vector<int>> instanceId,
                             int addr, uint32_t reg);
     /// Upstream reg_write — fire-and-forget; the response task is kept
     /// alive in pendingWrites_.
@@ -207,8 +211,8 @@ public:
         return nameToReg_;
     }
     const std::string& name() const override { return name_; }
-    Task<TmcRegRaw> getRegisterRaw(const std::string& regName) override;
-    Task<void> setRegister(const std::string& regName, uint32_t value,
+    Task<TmcRegRaw> getRegisterRaw(std::string regName) override;
+    Task<void> setRegister(std::string regName, uint32_t value,
                            std::optional<double> printTime) override;
     std::optional<double> tmcFrequency() const override
     {
@@ -218,7 +222,7 @@ public:
 
 private:
     /// Upstream _do_get_register (no mutex — caller holds it).
-    Task<TmcRegRaw> doGetRegister(const std::string& regName);
+    Task<TmcRegRaw> doGetRegister(std::string regName);
 
     Printer* printer_ = nullptr;
     std::string name_;
@@ -289,8 +293,8 @@ public:
         return nameToReg_;
     }
     const std::string& name() const override { return name_; }
-    Task<TmcRegRaw> getRegisterRaw(const std::string& regName) override;
-    Task<void> setRegister(const std::string& regName, uint32_t value,
+    Task<TmcRegRaw> getRegisterRaw(std::string regName) override;
+    Task<void> setRegister(std::string regName, uint32_t value,
                            std::optional<double> printTime) override;
     std::optional<double> tmcFrequency() const override
     {
@@ -323,8 +327,8 @@ public:
         return nameToReg_;
     }
     const std::string& name() const override { return name_; }
-    Task<TmcRegRaw> getRegisterRaw(const std::string& regName) override;
-    Task<void> setRegister(const std::string& regName, uint32_t value,
+    Task<TmcRegRaw> getRegisterRaw(std::string regName) override;
+    Task<void> setRegister(std::string regName, uint32_t value,
                            std::optional<double> printTime) override;
     /// Upstream returns None.
     std::optional<double> tmcFrequency() const override

@@ -103,8 +103,8 @@ public:
 
     /// Upstream run_test — coroutine (upstream reactor.pause becomes
     /// reactorSleep).  @p gcmd is a durable command copy.
-    Task<void> runTest(const std::vector<TestStep>& testSeq,
-                       const TestAxis& axis,
+    Task<void> runTest(std::vector<TestStep> testSeq,
+                       TestAxis axis,
                        const std::shared_ptr<GcodeCommand>& gcmd,
                        bool inputShaping);
 

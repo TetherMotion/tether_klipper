@@ -303,7 +303,7 @@ ResonanceTestExecutor::ResonanceTestExecutor(Printer* printer)
 }
 
 Task<void> ResonanceTestExecutor::runTest(
-    const std::vector<TestStep>& testSeq, const TestAxis& axis,
+    std::vector<TestStep> testSeq, TestAxis axis,
     const std::shared_ptr<GcodeCommand>& gcmd, bool inputShaping)
 {
     if (!gcode_)

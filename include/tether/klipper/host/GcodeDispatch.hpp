@@ -103,7 +103,7 @@ public:
     void runScriptFromCommand(const std::string& script);
 
     /// Upstream run_script: dispatch under the cooperative gcode mutex.
-    Task<void> runScript(const std::string& script);
+    Task<void> runScript(std::string script);
 
     /// Upstream get_mutex.
     ReactorMutex& getMutex() { return mutex_; }
@@ -119,7 +119,7 @@ public:
 
     // -- Builtin command handlers (upstream cmd_*) ------------------------------
     Task<void> cmdDefault(GcodeCommand& gcmd);
-    Task<void> cmdMux(const std::string& command, GcodeCommand& gcmd);
+    Task<void> cmdMux(std::string command, GcodeCommand& gcmd);
     void cmdM110(GcodeCommand& gcmd);
     void cmdM112(GcodeCommand& gcmd);
     void cmdM115(GcodeCommand& gcmd);

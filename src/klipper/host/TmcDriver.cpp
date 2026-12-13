@@ -1302,7 +1302,7 @@ void TmcCommandHelper::cmdSetTmcField(GcodeCommand& gcmd)
 }
 
 Task<void> TmcCommandHelper::guardedSetRegister(
-    const std::string& regName, uint32_t val, double printTime)
+    std::string regName, uint32_t val, double printTime)
 {
     try {
         co_await mcuTmc_->setRegister(regName, val, printTime);

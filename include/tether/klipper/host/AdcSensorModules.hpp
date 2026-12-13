@@ -198,7 +198,7 @@ private:
     Task<std::vector<uint8_t>> readRegAsync(int reg, int byteCount);
     void sendCommand(uint8_t cmd);
     /// Upstream write_reg — send + read-back verify.
-    Task<void> writeRegAsync(int reg, const std::vector<uint8_t>& registerBytes);
+    Task<void> writeRegAsync(int reg, std::vector<uint8_t> registerBytes);
 
     // Upstream batch lifecycle (_start/_finish/_process_batch).
     Task<void> startMeasurements();

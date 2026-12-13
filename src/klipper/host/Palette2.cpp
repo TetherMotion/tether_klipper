@@ -430,7 +430,7 @@ Task<void> Palette2::connectSetupWait()
     }
 }
 
-Task<void> Palette2::o1SetupWait(const std::string& commandLine)
+Task<void> Palette2::o1SetupWait(std::string commandLine)
 {
     if (!co_await waitForHeartbeat())
     {

@@ -710,7 +710,7 @@ Task<int> Bme280Sensor::readBmp3Id()
 }
 
 Task<std::vector<uint8_t>> Bme280Sensor::readRegister(
-    const std::string& regName, int readLen)
+    std::string regName, int readLen)
 {
     const int reg = chipRegisters_.at(regName);
     co_return co_await i2cReadBytes({static_cast<uint8_t>(reg)},
@@ -1726,7 +1726,7 @@ Lm75Sensor::Lm75Sensor(ConfigWrapper& config)
 }
 
 Task<std::vector<uint8_t>> Lm75Sensor::readRegister(
-    const std::string& regName, int readLen)
+    std::string regName, int readLen)
 {
     const int reg = registers().at(regName);
     co_return co_await i2cReadBytes({static_cast<uint8_t>(reg)}, readLen);

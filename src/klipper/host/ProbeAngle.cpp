@@ -1024,7 +1024,7 @@ private:
         return static_cast<uint8_t>(~crc);
     }
 
-    Task<ResponseParams> sendSpi(const std::vector<uint8_t>& msg)
+    Task<ResponseParams> sendSpi(std::vector<uint8_t> msg)
     {
         ResponseParams params;
         for (int retry = 0; retry < 5; ++retry) {
@@ -1228,7 +1228,7 @@ private:
         (void)spiAngleTransferCmd_;
     }
 
-    Task<ResponseParams> sendSpi(const std::vector<uint8_t>& msg)
+    Task<ResponseParams> sendSpi(std::vector<uint8_t> msg)
     {
         co_return co_await spi_->spiTransfer(msg);
     }
@@ -1330,7 +1330,7 @@ private:
         (void)spiAngleTransferCmd_;
     }
 
-    Task<ResponseParams> sendSpi(const std::vector<uint8_t>& msg)
+    Task<ResponseParams> sendSpi(std::vector<uint8_t> msg)
     {
         co_return co_await spi_->spiTransfer(msg);
     }

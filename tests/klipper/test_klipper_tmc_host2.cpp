@@ -53,17 +53,17 @@ public:
     }
     const std::string& name() const override { return name_; }
 
-    Task<TmcRegRaw> getRegisterRaw(const std::string&) override
+    Task<TmcRegRaw> getRegisterRaw(std::string) override
     {
         TmcRegRaw raw;
         raw.data = 0;
         co_return raw;
     }
-    Task<uint32_t> getRegister(const std::string&) override
+    Task<uint32_t> getRegister(std::string) override
     {
         co_return 0;
     }
-    Task<void> setRegister(const std::string& regName, uint32_t value,
+    Task<void> setRegister(std::string regName, uint32_t value,
                            std::optional<double>) override
     {
         setCalls_.emplace_back(regName, value);

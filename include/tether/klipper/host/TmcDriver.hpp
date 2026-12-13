@@ -352,7 +352,7 @@ private:
     Task<void> runDumpTmc(std::shared_ptr<GcodeCommand> gcmd);
     /// Guarded async variants of the synchronous upstream handlers.
     Task<void> guardedInit(double printTime);
-    Task<void> guardedSetRegister(const std::string& regName,
+    Task<void> guardedSetRegister(std::string regName,
                                   uint32_t val, double printTime);
     Task<void> guardedSetCurrent(double runCurrent,
                                  std::optional<double> holdCurrent,

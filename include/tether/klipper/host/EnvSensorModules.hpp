@@ -199,7 +199,7 @@ private:
     Task<double> sampleBmp388();
 
     // Register access (upstream read_register/write_register).
-    Task<std::vector<uint8_t>> readRegister(const std::string& regName,
+    Task<std::vector<uint8_t>> readRegister(std::string regName,
                                             int readLen);
     void writeRegister(const std::string& regName,
                        const std::vector<uint8_t>& data);
@@ -316,7 +316,7 @@ protected:
     Task<double> sampleOnce() override;
 
 private:
-    Task<std::vector<uint8_t>> readRegister(const std::string& regName,
+    Task<std::vector<uint8_t>> readRegister(std::string regName,
                                             int readLen);
     void writeRegister(const std::string& regName, int64_t data);
     static const std::map<std::string, int>& registers();

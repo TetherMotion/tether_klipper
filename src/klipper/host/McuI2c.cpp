@@ -254,7 +254,7 @@ void McuI2c::i2cWrite(const std::vector<uint8_t>& data, int64_t minClock,
                                reqClock);
 }
 
-Task<ResponseParams> McuI2c::i2cWriteAsync(const std::vector<uint8_t>& data,
+Task<ResponseParams> McuI2c::i2cWriteAsync(std::vector<uint8_t> data,
                                           int64_t minClock,
                                           int64_t reqClock, bool retry)
 {
@@ -273,13 +273,13 @@ Task<ResponseParams> McuI2c::i2cWriteAsync(const std::vector<uint8_t>& data,
     co_return co_await i2cTransfer(data, 0, minClock, reqClock, retry);
 }
 
-Task<ResponseParams> McuI2c::i2cRead(const std::vector<uint8_t>& write,
+Task<ResponseParams> McuI2c::i2cRead(std::vector<uint8_t> write,
                                     uint32_t readLen, bool retry)
 {
     co_return co_await i2cTransfer(write, readLen, 0, 0, retry);
 }
 
-Task<ResponseParams> McuI2c::i2cTransfer(const std::vector<uint8_t>& write,
+Task<ResponseParams> McuI2c::i2cTransfer(std::vector<uint8_t> write,
                                         uint32_t readLen, int64_t minClock,
                                         int64_t reqClock, bool retry)
 {

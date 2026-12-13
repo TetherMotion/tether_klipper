@@ -68,12 +68,12 @@ public:
                  int64_t reqClock = 0);
     /// Upstream spi_transfer(data, minclock=0, reqclock=0) — coroutine.
     Task<ResponseParams> spiTransfer(
-        const std::vector<uint8_t>& data, int64_t minClock = 0,
+        std::vector<uint8_t> data, int64_t minClock = 0,
         int64_t reqClock = 0);
     /// Upstream spi_transfer_with_preface.
     Task<ResponseParams> spiTransferWithPreface(
-        const std::vector<uint8_t>& prefaceData,
-        const std::vector<uint8_t>& data, int64_t minClock = 0,
+        std::vector<uint8_t> prefaceData,
+        std::vector<uint8_t> data, int64_t minClock = 0,
         int64_t reqClock = 0);
 
 private:

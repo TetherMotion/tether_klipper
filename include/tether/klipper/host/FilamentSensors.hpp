@@ -69,8 +69,8 @@ private:
     /// Upstream _insert_event_handler.
     void insertEventHandler(double eventtime);
     /// Upstream _exec_gcode(prefix, template): render + run_script + M400.
-    Task<void> execGcode(const std::string& prefix,
-                         const std::string& templateName);
+    Task<void> execGcode(std::string prefix,
+                         std::string templateName);
     /// Coroutine form of _runout_event_handler (upstream reactor.pause
     /// delay before executing the script).
     Task<void> runoutEventTask(double eventtime);

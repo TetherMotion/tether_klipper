@@ -567,7 +567,7 @@ void GcodeDispatch::runScriptFromCommand(const std::string& script)
     processCommands(splitLines(script), false);
 }
 
-Task<void> GcodeDispatch::runScript(const std::string& script)
+Task<void> GcodeDispatch::runScript(std::string script)
 {
     auto guard = co_await mutex_.lock();
     co_await processCommandsAsync(splitLines(script), false);
@@ -649,7 +649,7 @@ Task<void> GcodeDispatch::cmdDefault(GcodeCommand& gcmd)
 
 // -- mux -------------------------------------------------------------------------
 
-Task<void> GcodeDispatch::cmdMux(const std::string& command,
+Task<void> GcodeDispatch::cmdMux(std::string command,
                                  GcodeCommand& gcmd)
 {
     auto it = muxCommands_.find(command);

@@ -105,7 +105,7 @@ private:
     /// SETUP_TIMEOUT path (caller reports the command error).
     Task<bool> waitForHeartbeat();
     Task<void> connectSetupWait();
-    Task<void> o1SetupWait(const std::string& commandLine);
+    Task<void> o1SetupWait(std::string commandLine);
     /// Upstream reactor command_error path for async continuations.
     void respondCommandError(const std::string& msg);
 

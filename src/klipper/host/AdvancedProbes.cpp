@@ -1463,7 +1463,7 @@ public:
 private:
     void probePrepare();
     void probeFinish();
-    Task<void> sendCommand(const std::vector<uint8_t>& buf);
+    Task<void> sendCommand(std::vector<uint8_t> buf);
     void cmdSetSmartEffector(GcodeCommand& gcmd);
     void cmdResetSmartEffector(GcodeCommand& gcmd);
 
@@ -1547,7 +1547,7 @@ void SmartEffectorProbe::probeFinish()
             std::format("M204 S{:.3f}", oldMaxAccel_));
 }
 
-Task<void> SmartEffectorProbe::sendCommand(const std::vector<uint8_t>& buf)
+Task<void> SmartEffectorProbe::sendCommand(std::vector<uint8_t> buf)
 {
     // Each byte is sent as
     // [0 0 1 0 b7 b6 b5 b4 !b4 b3 b2 b1 b0 !b0]

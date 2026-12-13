@@ -523,7 +523,7 @@ Task<std::vector<uint8_t>> ADS1220::readRegAsync(int reg, int byteCount)
 }
 
 Task<void> ADS1220::writeRegAsync(int reg,
-                                  const std::vector<uint8_t>& registerBytes)
+                                  std::vector<uint8_t> registerBytes)
 {
     std::vector<uint8_t> cmd;
     cmd.push_back(static_cast<uint8_t>(0x40 | (reg << 2) |

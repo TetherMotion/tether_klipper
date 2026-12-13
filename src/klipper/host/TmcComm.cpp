@@ -89,7 +89,7 @@ bool debugOutputEnabled(Printer* printer)
 // TmcDevice::getRegister default
 // ---------------------------------------------------------------------------
 
-Task<uint32_t> TmcDevice::getRegister(const std::string& regName)
+Task<uint32_t> TmcDevice::getRegister(std::string regName)
 {
     TmcRegRaw raw = co_await getRegisterRaw(regName);
     co_return raw.data.value_or(0);
@@ -348,7 +348,7 @@ TmcUartBitbang::decodeRead(uint32_t reg, const std::string& data)
 
 Task<TmcRegRaw>
 TmcUartBitbang::regRead(
-    const std::optional<std::vector<int>>& instanceId, int addr,
+    std::optional<std::vector<int>> instanceId, int addr,
     uint32_t reg)
 {
     reapWrites();
@@ -458,7 +458,7 @@ McuTmcUart::McuTmcUart(ConfigWrapper& config,
     mutex_ = uart_->mutex();
 }
 
-Task<TmcRegRaw> McuTmcUart::doGetRegister(const std::string& regName)
+Task<TmcRegRaw> McuTmcUart::doGetRegister(std::string regName)
 {
     const auto it = nameToReg_.find(regName);
     if (it == nameToReg_.end())
@@ -480,14 +480,14 @@ Task<TmcRegRaw> McuTmcUart::doGetRegister(const std::string& regName)
                        "' register " + regName);
 }
 
-Task<TmcRegRaw> McuTmcUart::getRegisterRaw(const std::string& regName)
+Task<TmcRegRaw> McuTmcUart::getRegisterRaw(std::string regName)
 {
     auto guard = co_await mutex_.lock();
     TmcRegRaw raw = co_await doGetRegister(regName);
     co_return raw;
 }
 
-Task<void> McuTmcUart::setRegister(const std::string& regName,
+Task<void> McuTmcUart::setRegister(std::string regName,
                                    uint32_t value,
                                    std::optional<double> printTime)
 {
@@ -670,7 +670,7 @@ McuTmcSpi::McuTmcSpi(ConfigWrapper& config,
 {
 }
 
-Task<TmcRegRaw> McuTmcSpi::getRegisterRaw(const std::string& regName)
+Task<TmcRegRaw> McuTmcSpi::getRegisterRaw(std::string regName)
 {
     const auto it = nameToReg_.find(regName);
     if (it == nameToReg_.end())
@@ -681,7 +681,7 @@ Task<TmcRegRaw> McuTmcSpi::getRegisterRaw(const std::string& regName)
     co_return raw;
 }
 
-Task<void> McuTmcSpi::setRegister(const std::string& regName,
+Task<void> McuTmcSpi::setRegister(std::string regName,
                                   uint32_t value,
                                   std::optional<double> printTime)
 {
@@ -723,7 +723,7 @@ McuTmc2660Spi::McuTmc2660Spi(ConfigWrapper& config,
 {
 }
 
-Task<TmcRegRaw> McuTmc2660Spi::getRegisterRaw(const std::string& regName)
+Task<TmcRegRaw> McuTmc2660Spi::getRegisterRaw(std::string regName)
 {
     const auto& regs = readRegisters();
     const auto rdselIt = std::find(regs.begin(), regs.end(), regName);
@@ -767,7 +767,7 @@ Task<TmcRegRaw> McuTmc2660Spi::getRegisterRaw(const std::string& regName)
     co_return raw;
 }
 
-Task<void> McuTmc2660Spi::setRegister(const std::string& regName,
+Task<void> McuTmc2660Spi::setRegister(std::string regName,
                                       uint32_t value,
                                       std::optional<double> printTime)
 {

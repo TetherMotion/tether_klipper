@@ -284,8 +284,8 @@ void RunoutHelper::insertEventHandler(double /*eventtime*/)
     task.detach();
 }
 
-Task<void> RunoutHelper::execGcode(const std::string& prefix,
-                                   const std::string& templateName)
+Task<void> RunoutHelper::execGcode(std::string prefix,
+                                   std::string templateName)
 {
     try
     {
