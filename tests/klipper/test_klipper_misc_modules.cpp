@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include "tether/klipper/host/MiscModules.hpp"
+#include "tether/klipper/host/OutputPin.hpp"
 #include "tether/klipper/host/EnvSensorModules.hpp"
 #include "tether/klipper/host/CS1237Sensor.hpp"
 #include "tether/klipper/host/ModuleRegistry.hpp"
@@ -243,4 +244,136 @@ TEST(EnvSensorModules, SensorFactoriesRequireHeaters)
     // 'heaters' object is not loaded — load_object(config,'heaters')
     // upstream fails; host2 loadObject throws ConfigError.
     EXPECT_THROW(f.printer.loadObject(*root, "aht10"), ConfigError);
+}
+
+// -- multi_pin.py ---------------------------------------------------------------------
+
+namespace {
+
+/// Recording pin object: stands in for MCU_digital_out/MCU_pwm so the
+/// multi_pin fan-out can be observed without an MCU.
+class FakePin : public PrinterObject, public IPin {
+public:
+    explicit FakePin(std::string name) : name_(std::move(name)) {}
+
+    Mcu* getMcu() override { return nullptr; }
+    void setupMaxDuration(double) override {}
+    void setupCycleTime(double, bool) override {}
+    void setupStartValue(double, double) override {}
+    void setPwm(double, double value) override { pwmCalls.push_back(value); }
+    void setDigital(double, double value) override
+    {
+        digitalCalls.push_back(value);
+    }
+
+    std::string name_;
+    std::vector<double> pwmCalls;
+    std::vector<double> digitalCalls;
+};
+
+/// IPinChip that hands out recording FakePins.
+class FakePinChip2 : public IPinChip {
+public:
+    std::shared_ptr<PrinterObject> setupPin(
+        const std::string& pinType, const PinParams& params) override
+    {
+        auto pin = std::make_shared<FakePin>(
+            params.chipName + ":" + params.pin +
+            (params.invert ? "!" : ""));
+        pins_.push_back(pin);
+        return pin;
+    }
+    std::vector<std::shared_ptr<FakePin>> pins_;
+};
+
+struct MultiPinFixture {
+    MultiPinFixture() : printer(reactor, args)
+    {
+        pins_ = std::make_shared<PrinterPins>();
+        pins_->registerChip("mcu", &chip_);
+        printer.addObject("pins", pins_);
+        ModuleRegistry registry;
+        registerOutputPinModules(registry);
+        printer.moduleRegistry() = registry;
+    }
+
+    std::shared_ptr<PrinterMultiPin> loadMultiPin(
+        const std::string& sectionBody)
+    {
+        ConfigFile fc = ConfigFileReader::buildFileconfig(
+            "[multi_pin mp]\n" + sectionBody, "t");
+        tracking_ = std::make_shared<ConfigAccessTracking>();
+        ConfigWrapper root(&printer, &fc, tracking_, "");
+        return std::dynamic_pointer_cast<PrinterMultiPin>(
+            printer.loadObject(root, "multi_pin mp"));
+    }
+
+    std::shared_ptr<PrinterPins> pins_;
+    FakePinChip2 chip_;
+    Reactor reactor;
+    StartArgs args;
+    Printer printer;
+    std::shared_ptr<ConfigAccessTracking> tracking_;
+};
+
+} // namespace
+
+TEST(MultiPin, FansOutDigitalWritesToAllChildren) {
+    MultiPinFixture f;
+    auto mp = f.loadMultiPin("pins = PA0, PA1, PA2\n");
+    ASSERT_NE(mp, nullptr);
+    // Resolve 'multi_pin:mp' through the pins object like an
+    // [output_pin] section would.
+    auto obj = f.pins_->setupPin("digital_out", "multi_pin:mp");
+    ASSERT_NE(obj, nullptr);
+    auto* pin = dynamic_cast<IPin*>(obj.get());
+    ASSERT_NE(pin, nullptr);
+    ASSERT_EQ(f.chip_.pins_.size(), 3u);
+    pin->setDigital(1.0, 1.0);
+    pin->setDigital(2.0, 0.0);
+    for (const auto& child : f.chip_.pins_) {
+        ASSERT_EQ(child->digitalCalls.size(), 2u);
+        EXPECT_DOUBLE_EQ(child->digitalCalls[0], 1.0);
+        EXPECT_DOUBLE_EQ(child->digitalCalls[1], 0.0);
+    }
+}
+
+TEST(MultiPin, OuterInvertPrefixesEveryChild) {
+    MultiPinFixture f;
+    f.loadMultiPin("pins = PA0, PB1\n");
+    auto obj = f.pins_->setupPin("digital_out", "!multi_pin:mp");
+    ASSERT_NE(obj, nullptr);
+    ASSERT_EQ(f.chip_.pins_.size(), 2u);
+    for (const auto& child : f.chip_.pins_)
+        EXPECT_TRUE(child->name_.find('!') != std::string::npos)
+            << child->name_;
+}
+
+TEST(MultiPin, UnconfiguredNameIsPinError) {
+    MultiPinFixture f;
+    f.loadMultiPin("pins = PA0\n");
+    EXPECT_THROW(f.pins_->setupPin("digital_out", "multi_pin:missing"),
+                 PinError);
+}
+
+TEST(MultiPin, DoubleSetupRejected) {
+    MultiPinFixture f;
+    f.loadMultiPin("pins = PA0\n");
+    ASSERT_NO_THROW(f.pins_->setupPin("digital_out", "multi_pin:mp"));
+    EXPECT_THROW(f.pins_->setupPin("digital_out", "multi_pin:mp"),
+                 PinError);
+}
+
+TEST(MultiPin, PwmWritesFanOut) {
+    MultiPinFixture f;
+    f.loadMultiPin("pins = PA0, PA1\n");
+    auto obj = f.pins_->setupPin("pwm", "multi_pin:mp");
+    ASSERT_NE(obj, nullptr);
+    auto* pin = dynamic_cast<IPin*>(obj.get());
+    ASSERT_NE(pin, nullptr);
+    pin->setPwm(1.0, 0.5);
+    for (const auto& child : f.chip_.pins_) {
+        ASSERT_EQ(child->pwmCalls.size(), 1u);
+        EXPECT_DOUBLE_EQ(child->pwmCalls[0], 0.5);
+    }
 }
