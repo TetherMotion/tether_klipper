@@ -207,8 +207,7 @@ void RunoutHelper::handleReady()
 bool RunoutHelper::isPrinting() const
 {
     // Upstream: idle_timeout.get_status(now)["state"] == "Printing".
-    // The host2 tree has no idle_timeout module yet; a missing object
-    // means "not printing" (documented deviation — upstream would raise).
+    // A missing object means "not printing" (upstream would raise).
     auto obj = printer_->lookupObject("idle_timeout", nullptr);
     if (!obj)
         return false;
