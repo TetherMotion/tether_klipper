@@ -102,7 +102,8 @@ struct SensorFixture {
     SensorFixture(const std::string& moduleName,
                   const std::string& sensorName,
                   const std::string& sensorCfg,
-                  const std::string& envPrefix)
+                  const std::string& envPrefix,
+                  std::function<void(HomingFixture&)> preConnect = {})
         : f(std::string("[mcu]\nserial = /tmp/klipper_homing_test\n\n") +
                 "[" + moduleName + "]\n" + sensorCfg,
             [](ModuleRegistry& reg) {
@@ -137,6 +138,8 @@ struct SensorFixture {
         f.printer->setLogSink([this](const std::string& msg) {
             logs_.push_back(msg);
         });
+        if (preConnect)
+            preConnect(f);
         f.connectPrinter();
     }
 
@@ -411,4 +414,45 @@ TEST(EnvSensorHtu21d, SamplesTemperatureAndHumidityWithDeviceIdCheck)
     EXPECT_NEAR(fx.temperature(), 20.0, 0.05);
     // 50.0 raw minus ~0.75 temp compensation.
     EXPECT_NEAR(fx.humidity(), 49.25, 0.3);
+}
+
+TEST(EnvSensorDs18b20, ReportsTemperatureFromOneWireResult)
+{
+    // DS18B20 is not I2C: the host registers config_ds18b20 +
+    // query_ds18b20 as config commands, then the firmware streams
+    // ds18b20_result frames.  value is milli-degrees C.
+    int32_t dsOid = -1;
+    SensorFixture fx("ds18b20", "temperature_sensor ds18test",
+                     "[temperature_sensor ds18test]\n"
+                     "sensor_type = DS18B20\n"
+                     "serial_no = 0123456789ABCDEF\n"
+                     "sensor_mcu = mcu\n"
+                     "ds18_report_time = 1\n",
+                     "ds18b20",
+                     [&dsOid](HomingFixture& f) {
+                         // Registered before connectPrinter so the
+                         // config-time command is captured.
+                         f.dev_->onCommand(
+                             "config_ds18b20 oid=%c serial=%*s"
+                             " max_error_count=%c",
+                             [&dsOid](
+                                 const std::vector<
+                                     protocol::ParamValue>& p) {
+                                 if (p.size() >= 3)
+                                     dsOid = p[0].integer;
+                             });
+                     });
+    ASSERT_NE(fx.sensor_, nullptr);
+    ASSERT_GE(dsOid, 0) << "config_ds18b20 never reached the device";
+
+    auto emit = [&](int32_t valueMilli, uint32_t fault) {
+        fx.f.dev_->sendResponse(
+            "ds18b20_result oid=%c next_clock=%u value=%i fault=%u",
+            {intParam(dsOid), intParam(0), intParam(valueMilli),
+             intParam(fault)});
+    };
+    emit(20000, 0); // 20.000 C
+
+    ASSERT_TRUE(fx.pumpUntil([&] { return fx.temperature() > 15.; }));
+    EXPECT_NEAR(fx.temperature(), 20.0, 0.01);
 }

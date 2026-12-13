@@ -111,6 +111,15 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
     config.addEnumValue("i2c_bus_status", "START_NACK", 3);
     config.addEnumValue("i2c_bus_status", "START_READ_NACK", 4);
 
+    // DS18B20 1-Wire temperature sensor — upstream firmware
+    // src/onewire.c (dict ids -6/-7/149).
+    config.addCommand("config_ds18b20 oid=%c serial=%*s"
+                      " max_error_count=%c")
+          .addCommand("query_ds18b20 oid=%c clock=%u rest_ticks=%u"
+                      " min_value=%i max_value=%i")
+          .addResponse("ds18b20_result oid=%c next_clock=%u value=%i"
+                       " fault=%u");
+
     // Analog in
     config.addCommand("config_analog_in oid=%c pin=%u")
           .addCommand("query_analog_in oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u bytes_per_report=%c min_value=%hu max_value=%hu range_check_count=%c")
