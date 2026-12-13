@@ -111,6 +111,11 @@ private:
     /// Old-style i2c_transfer-as-command fallback for fileoutput.
     bool fileoutputWriteOnly_ = false;
     std::shared_ptr<AsyncResponseHandle> asyncStatusHandle_;
+    /// Tail of the in-flight transfer chain: upstream i2c transfers
+    /// block on the response so at most one i2c_response waiter exists
+    /// per (name, oid); host2 detaches writes, so transfers are chained
+    /// FIFO to preserve that invariant.
+    std::shared_ptr<Completion<void>> transferTail_;
 };
 
 ///

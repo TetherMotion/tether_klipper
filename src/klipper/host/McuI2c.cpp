@@ -65,6 +65,22 @@ std::string responseBytes(const ResponseParams& params)
     return {};
 }
 
+/// Coroutine sleep until an absolute reactor monotonic time
+/// (same pattern as Heaters.cpp / MotionQueuing).
+Task<void> sleepUntil(Reactor& reactor, double wakeTime)
+{
+    Completion<void> done(reactor);
+    // Capture done by value: the timer may fire after this coroutine's
+    // frame (and its `done` local) is gone.
+    reactor.registerTimer(
+        [done](double) -> double {
+            done.complete();
+            return Reactor::NEVER;
+        },
+        wakeTime);
+    co_await done;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -101,13 +117,12 @@ McuI2c::McuI2c(Mcu& mcu, std::optional<std::string> bus, int addr,
     mcu_.registerConfigCallback([this] { buildConfig(); });
     // Upstream registers klippy:connect -> _handle_connect so i2c_write
     // calls issued during config init flush after the bus is configured.
-    if (Printer* printer = mcu_.printer()) {
-        printer->registerEventHandler(
-            "klippy:connect", [this](const EventArgs&) {
-                handleConnect();
-                return StatusValue{};
-            });
-    }
+    // host2's config exchange is async, so klippy:connect fires before
+    // build_config ran; the post-init callback is the point where the
+    // config commands are already on the wire (upstream ordering).
+    mcu_.registerPostInitCallback([this] { handleConnect(); });
+    if (mcu_.isConfigDone())
+        handleConnect();
 }
 
 void McuI2c::handleConnect()
@@ -285,8 +300,44 @@ Task<ResponseParams> McuI2c::i2cTransfer(std::vector<uint8_t> write,
 {
     if (asyncWriteOnly_)
         throw McuError("I2C dev is write only");
-    if (!configured_)
-        throw McuError("I2C bus not configured");
+    // Serialize transfers on this bus: response matching is keyed on
+    // (name, oid) and completes every pending waiter, so two
+    // outstanding i2c_response waiters would cross-deliver params.
+    // Upstream never overlaps them (each transfer blocks), hence the
+    // FIFO chain.
+    Printer* xferPrinter = mcu_.printer();
+    std::shared_ptr<Completion<void>> xferPrev;
+    std::shared_ptr<Completion<void>> xferMine;
+    if (xferPrinter) {
+        xferPrev = transferTail_;
+        xferMine =
+            std::make_shared<Completion<void>>(xferPrinter->reactor());
+        transferTail_ = xferMine;
+    }
+    struct XferCompleter {
+        std::shared_ptr<Completion<void>> c;
+        ~XferCompleter()
+        {
+            if (c)
+                c->complete();
+        }
+    } xferGuard{xferMine};
+    if (xferPrev)
+        co_await *xferPrev;
+    // Upstream i2c_transfer has no _configured gate: its config exchange
+    // runs synchronously ahead of the klippy:connect handlers, so reads
+    // issued at connect time are already ordered after i2c_set_bus on
+    // the wire.  host2's exchange is async — hold the transfer until
+    // build_config ran.  configured_ flips inside finalizeConfig, and
+    // the config commands are sent later in the same reply callback,
+    // so no i2c command can overtake i2c_set_bus.
+    while (!configured_) {
+        Printer* printer = mcu_.printer();
+        if (!printer || !mcu_.isSerialConnected())
+            throw McuError("I2C bus not configured");
+        co_await sleepUntil(printer->reactor(),
+                            printer->reactor().monotonic() + .001);
+    }
 
     // GCC 11 ICEs when an initializer_list of class-type elements is
     // materialized inside a co_await expression — hoist it out.

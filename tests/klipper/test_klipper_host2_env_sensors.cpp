@@ -103,7 +103,8 @@ struct SensorFixture {
                   const std::string& sensorName,
                   const std::string& sensorCfg,
                   const std::string& envPrefix,
-                  std::function<void(HomingFixture&)> preConnect = {})
+                  std::function<void(HomingFixture&, FakeI2cDevice&)>
+                      preConnect = {})
         : f(std::string("[mcu]\nserial = /tmp/klipper_homing_test\n\n") +
                 "[" + moduleName + "]\n" + sensorCfg,
             [](ModuleRegistry& reg) {
@@ -139,7 +140,7 @@ struct SensorFixture {
             logs_.push_back(msg);
         });
         if (preConnect)
-            preConnect(f);
+            preConnect(f, i2c);
         f.connectPrinter();
     }
 
@@ -173,6 +174,19 @@ struct SensorFixture {
             return *d;
         if (const auto* i = std::get_if<int64_t>(&it->second.data))
             return static_cast<double>(*i);
+        return -999.;
+    }
+
+    double pressure() const
+    {
+        if (!envSensor_)
+            return -999.;
+        StatusMap st = envSensor_->getStatus(f.reactor.monotonic());
+        const auto it = st.items.find("pressure");
+        if (it == st.items.end())
+            return -999.;
+        if (const auto* d = std::get_if<double>(&it->second.data))
+            return *d;
         return -999.;
     }
 
@@ -429,7 +443,7 @@ TEST(EnvSensorDs18b20, ReportsTemperatureFromOneWireResult)
                      "sensor_mcu = mcu\n"
                      "ds18_report_time = 1\n",
                      "ds18b20",
-                     [&dsOid](HomingFixture& f) {
+                     [&dsOid](HomingFixture& f, FakeI2cDevice&) {
                          // Registered before connectPrinter so the
                          // config-time command is captured.
                          f.dev_->onCommand(
@@ -455,4 +469,117 @@ TEST(EnvSensorDs18b20, ReportsTemperatureFromOneWireResult)
 
     ASSERT_TRUE(fx.pumpUntil([&] { return fx.temperature() > 15.; }));
     EXPECT_NEAR(fx.temperature(), 20.0, 0.01);
+}
+
+namespace {
+
+/// BME280 register file for the E2E fixture.  Calibration values are
+/// the common Bosch example set; the raw sample encodes ~25 C,
+/// ~1013.26 hPa and ~50 % RH (verified against compensateTemp /
+/// compensatePressureBme280 / compensateHumidityBme280).
+struct Bme280Regs {
+    static void install(FakeI2cDevice& i2c, uint8_t chipId)
+    {
+        i2c.regs[0xD0] = {chipId};  // CHIP_ID (BMP3 fallback: 0x00)
+        i2c.regs[0xF3] = {0x00};    // STATUS: IM_UPDATE clear
+        // CAL_1 0x88, 26 bytes: T1..P9 little-endian u16 + pad + H1.
+        i2c.regs[0x88] = {
+            0x70, 0x6B, 0x43, 0x67, 0x18, 0xFC, 0x7D, 0x8E,
+            0x43, 0xD6, 0xD0, 0x0B, 0x27, 0x0B, 0x8C, 0x00,
+            0xF9, 0xFF, 0x8C, 0x3C, 0xF8, 0xC6, 0x70, 0x17,
+            0x00, 0x4B};
+        // CAL_2 0xE1, 16 bytes: H2 s16, H3, H4/H5 12-bit, H6, pad.
+        i2c.regs[0xE1] = {
+            0x6B, 0x01, 0x00, 0x14, 0x98, 0xFF, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        // PRESSURE_MSB 0xF7 block: press/temp 20-bit, hum 16-bit.
+        // pressRaw=0x64630 tempRaw=0x7edc0 humRaw=0x7570.
+        i2c.regs[0xF7] = {0x64, 0x63, 0x00, 0x7E, 0xDC,
+                          0x00, 0x75, 0x70};
+    }
+};
+
+} // namespace
+
+TEST(EnvSensorBme280, SamplesTemperaturePressureHumidity)
+{
+    SensorFixture fx(
+        "bme280", "temperature_sensor bmetest",
+        "[temperature_sensor bmetest]\n"
+        "sensor_type = BME280\n",
+        "bme280",
+        [](HomingFixture&, FakeI2cDevice& i2c) {
+            // initSensor runs during klippy:connect: chip-id probe,
+            // reset, STATUS poll, then CAL_1/CAL_2 reads.
+            Bme280Regs::install(i2c, 0x60);
+        });
+    ASSERT_NE(fx.sensor_, nullptr);
+
+    auto dumpLogs = [&] {
+        for (const auto& l : fx.logs_)
+            std::fprintf(stderr, "[log] %s\n", l.c_str());
+        for (const auto& w : fx.i2c.writes) {
+            std::fprintf(stderr, "[wr]");
+            for (auto b : w)
+                std::fprintf(stderr, " %02x", b);
+            std::fprintf(stderr, "\n");
+        }
+    };
+    if (!fx.pumpUntil([&] {
+            for (const auto& w : fx.i2c.writes)
+                if (w == std::vector<uint8_t>{0xF7})
+                    return fx.temperature() > 20.;
+            return false;
+        })) {
+        dumpLogs();
+        FAIL() << "BME280 never produced a sample";
+    }
+
+    // Bosch polynomial compensation over the calibration above.
+    EXPECT_NEAR(fx.temperature(), 25.0, 0.02);
+    EXPECT_NEAR(fx.pressure(), 1013.24, 0.05);
+    EXPECT_NEAR(fx.humidity(), 50.01, 0.05);
+
+    // Init wrote RESET then CONFIG/CTRL_HUM/CTRL_MEAS (defaults
+    // osTemp=osPres=osHum=2, iir=1 -> meas 0x4B).
+    bool sawReset = false, sawCtrlMeas = false;
+    for (const auto& w : fx.i2c.writes) {
+        if (w == std::vector<uint8_t>{0xE0, 0xB6})
+            sawReset = true;
+        if (w == std::vector<uint8_t>{0xF4, 0x4B})
+            sawCtrlMeas = true;
+    }
+    EXPECT_TRUE(sawReset) << "BME280 never wrote RESET";
+    EXPECT_TRUE(sawCtrlMeas) << "BME280 never entered periodic mode";
+}
+
+TEST(EnvSensorBme280, Bmp280ChipSkipsHumidity)
+{
+    // Chip id 0x58 -> BMP280: same BME280 register map but only a
+    // 6-byte PRESSURE_MSB read and no humidity in the status.
+    SensorFixture fx(
+        "bme280", "temperature_sensor bmptest",
+        "[temperature_sensor bmptest]\n"
+        "sensor_type = BME280\n",
+        "bme280",
+        [](HomingFixture&, FakeI2cDevice& i2c) {
+            Bme280Regs::install(i2c, 0x58);
+        });
+    ASSERT_NE(fx.sensor_, nullptr);
+
+    ASSERT_TRUE(fx.pumpUntil([&] {
+        for (const auto& w : fx.i2c.writes)
+            if (w == std::vector<uint8_t>{0xF7})
+                return fx.temperature() > 20.;
+        return false;
+    }));
+
+    EXPECT_NEAR(fx.temperature(), 25.0, 0.02);
+    EXPECT_NEAR(fx.pressure(), 1013.24, 0.05);
+    EXPECT_EQ(fx.humidity(), -999.) << "BMP280 must not report humidity";
+
+    // BMP280 does not write CTRL_HUM.
+    const std::vector<uint8_t> ctrlHum = {0xF2, 0x02};
+    for (const auto& w : fx.i2c.writes)
+        EXPECT_FALSE(w == ctrlHum) << "BMP280 wrote CTRL_HUM";
 }
