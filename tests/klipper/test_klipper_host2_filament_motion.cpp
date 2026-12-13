@@ -273,6 +273,41 @@ TEST(FilamentMotionSensor, EncoderRunoutAfterDetectionLength)
         [&] { return displayMessage(ds) == "RUNOUT"; }, 500));
 }
 
+TEST(FilamentMotionSensor, EncoderTickAndRetractionRecoverFromRunout)
+{
+    MotionFixture f;
+    ASSERT_NE(f.sensor_, nullptr);
+
+    for (int i = 0; i < 230; ++i)
+        f.base_->pump(0.01);
+    f.printer->sendEvent("idle_timeout:printing");
+    f.buttons_->buttonsCb_(f.base_->reactor.monotonic(), 1);
+
+    // Run out: extrude past detection_length.
+    f.gcode_->processCommands({"G1 E10 F600"}, false);
+    StatusMap st;
+    ASSERT_TRUE(f.runUntil([&] {
+        st = f.sensor_->getStatus(f.base_->reactor.monotonic());
+        return !std::get<bool>(st.items.at("filament_detected").data);
+    }, 1500));
+
+    // Encoder tick re-arms the window at pos(10) + 5 = 15 and marks
+    // filament present again (upstream ignores encoder direction/state).
+    f.buttons_->buttonsCb_(f.base_->reactor.monotonic(), 1);
+    st = f.sensor_->getStatus(f.base_->reactor.monotonic());
+    EXPECT_TRUE(std::get<bool>(st.items.at("filament_detected").data));
+
+    // Retract to E5: pos 5 < runout pos 15 -> still detected, and the
+    // backward move must not itself trigger anything.
+    f.gcode_->processCommands({"G1 E5 F600"}, false);
+    for (int i = 0; i < 200; ++i)
+        f.base_->pump(0.01);
+    st = f.sensor_->getStatus(f.base_->reactor.monotonic());
+    EXPECT_TRUE(std::get<bool>(st.items.at("filament_detected").data))
+        << "retraction below the re-armed runout position must not "
+           "report runout";
+}
+
 TEST(FilamentMotionSensor, EncoderTickResetsDetectionWindow)
 {
     MotionFixture f;
