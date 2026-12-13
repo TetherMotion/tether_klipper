@@ -33,14 +33,6 @@ using namespace tether::klipper::host;
 
 namespace {
 
-protocol::ParamValue bytesParam(const std::vector<uint8_t>& data)
-{
-    protocol::ParamValue p;
-    p.bytes = data;
-    p.isInteger = false;
-    return p;
-}
-
 std::string adcConfig()
 {
     return std::string(
@@ -99,8 +91,9 @@ struct AdcWire {
         dev.sendResponse(
             "analog_in_state oid=%c next_clock=%u values=%*s",
             {intParam(queryOid_), intParam(nextClock),
-             bytesParam({static_cast<uint8_t>(raw & 0xff),
-                         static_cast<uint8_t>(raw >> 8)})});
+             bytesParam(std::vector<uint8_t>{
+                 static_cast<uint8_t>(raw & 0xff),
+                 static_cast<uint8_t>(raw >> 8)})});
     }
 
     int configOid_ = -1;
@@ -218,8 +211,9 @@ struct AdcScaledWire {
         dev.sendResponse(
             "analog_in_state oid=%c next_clock=%u values=%*s",
             {intParam(it->second), intParam(nextClock),
-             bytesParam({static_cast<uint8_t>(raw & 0xff),
-                         static_cast<uint8_t>(raw >> 8)})});
+             bytesParam(std::vector<uint8_t>{
+                 static_cast<uint8_t>(raw & 0xff),
+                 static_cast<uint8_t>(raw >> 8)})});
     }
 
     struct Query {
@@ -305,6 +299,83 @@ struct AdcScaledFixture {
     std::vector<std::string> logs_;
     HomingFixture f;
     AdcScaledWire wire;
+    std::shared_ptr<PrinterObject> sensorObj_;
+    PrinterSensorGeneric* sensor_ = nullptr;
+};
+
+std::string adc1x1xConfig()
+{
+    return std::string(
+        "[mcu]\n"
+        "serial = /tmp/klipper_homing_test\n"
+        "\n"
+        "[ads1x1x myadc]\n"
+        "chip = ADS1115\n"
+        "adc_voltage = 4.096\n"
+        "\n"
+        "[adc_temperature]\n"
+        "\n"
+        "[query_adc]\n"
+        "\n"
+        "[error_mcu]\n"
+        "\n"
+        "[temperature_sensor adctest]\n"
+        "sensor_type = AD595\n"
+        "sensor_pin = myadc:AIN0\n"
+        "min_temp = 0\n"
+        "max_temp = 300\n");
+}
+
+struct Adc1x1xFixture {
+    Adc1x1xFixture()
+        : f(adc1x1xConfig(), [](ModuleRegistry& reg) {
+              registerAdcSensorModules(reg);
+              registerHeaterModules(reg);
+              registerTemperatureModules(reg);
+          })
+    {
+        i2c.attach(*f.dev_);
+        ConfigWrapper root = f.rootSection();
+        f.printer->loadObject(root, "ads1x1x myadc");
+        f.printer->loadObject(root, "adc_temperature");
+        sensorObj_ =
+            f.printer->loadObject(root, "temperature_sensor adctest");
+        sensor_ = dynamic_cast<PrinterSensorGeneric*>(sensorObj_.get());
+        if (!sensor_)
+            ADD_FAILURE() << "temperature_sensor is not a "
+                             "PrinterSensorGeneric";
+        f.printer->setLogSink([this](const std::string& msg) {
+            logs_.push_back(msg);
+        });
+        // ADS1115 registers: 0x01 config (OS_SINGLE set -> conversion
+        // ready), 0x00 conversion = 6650 -> targetValue 6650/32767
+        // (pga/adc_voltage = 1) -> AD595 ~100 C.
+        i2c.regs[0x01] = {0x80, 0x00};
+        i2c.regs[0x00] = {0x19, 0xFA};
+        f.connectPrinter();
+        f.printer->sendEvent("klippy:ready");
+        if (f.printer->isShutdown()) {
+            std::string dump;
+            for (const auto& l : logs_)
+                dump += "\n  " + l;
+            ADD_FAILURE() << "printer shutdown during connect" << dump;
+        }
+    }
+
+    double statusField(const char* key) const
+    {
+        StatusMap st = sensor_->getStatus(f.reactor.monotonic());
+        const auto it = st.items.find(key);
+        if (it == st.items.end())
+            return -999.;
+        if (const auto* d = std::get_if<double>(&it->second.data))
+            return *d;
+        return -999.;
+    }
+
+    std::vector<std::string> logs_;
+    HomingFixture f;
+    FakeI2cDevice i2c;
     std::shared_ptr<PrinterObject> sensorObj_;
     PrinterSensorGeneric* sensor_ = nullptr;
 };
@@ -409,4 +480,37 @@ TEST(AdcScaled, VrefVssaScaleConsumerSamples)
     EXPECT_NEAR(fx.statusField("temperature"), 248.66, 0.5);
     EXPECT_NEAR(fx.statusField("measured_min_temp"), 248.66, 0.5);
     EXPECT_NEAR(fx.statusField("measured_max_temp"), 248.66, 0.5);
+}
+
+TEST(Adc1x1x, Ads1115SamplesTemperatureOverI2c)
+{
+    // [ads1x1x] is an I2C ADC pin chip: the sensor consumes
+    // myadc:AIN0. Per sample the chip writes the config register
+    // (single-shot, AIN0 mux, 4.096V PGA), polls config reg 0x01 for
+    // OS_SINGLE, then reads the 16-bit conversion from reg 0x00.
+    Adc1x1xFixture fx;
+    ASSERT_NE(fx.sensor_, nullptr);
+
+    ASSERT_TRUE(fx.f.pumpUntil([&] {
+        return fx.statusField("temperature") > 90.;
+    }));
+    EXPECT_NEAR(fx.statusField("temperature"), 100.0, 0.1);
+
+    // klippy:connect issues the general-call reset {0x06,0x00,0x00}
+    // (queued pre-config and flushed once the bus is configured).
+    bool sawReset = false;
+    for (const auto& w : fx.i2c.writes)
+        if (w == std::vector<uint8_t>{0x06, 0x00, 0x00})
+            sawReset = true;
+    EXPECT_TRUE(sawReset);
+
+    // The config-register write carries pcfg = OS_SINGLE | AIN0 |
+    // PGA 4.096V (0x0200) | MODE_SINGLE | comp fields | 8 SPS data
+    // rate: 0x8000|0x4000|0x0200|0x0100|0x0003 = 0xC303.
+    bool sawPcfg = false;
+    for (const auto& w : fx.i2c.writes)
+        if (w.size() == 3 && w[0] == 0x01 && w[1] == 0xC3 &&
+            w[2] == 0x03)
+            sawPcfg = true;
+    EXPECT_TRUE(sawPcfg);
 }

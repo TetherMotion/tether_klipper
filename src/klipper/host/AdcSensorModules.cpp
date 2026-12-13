@@ -1194,6 +1194,10 @@ ADS1X1XChip::ADS1X1XChip(ConfigWrapper& config)
     compQueue_ = 0x0003;
     i2c_ = mcuI2cFromConfig(config, address_);
     mcu_ = &i2c_->getMcu();
+    // ReactorMutex must share the reactor's mutex state (upstream
+    // self.reactor.mutex); a default-constructed one has no state.
+    if (printer_)
+        mutex_ = printer_->reactor().mutex();
     if (PrinterPins* ppins = lookupPins(printer_))
         ppins->registerChip(name_, this);
     if (printer_)

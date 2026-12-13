@@ -111,15 +111,6 @@ std::vector<uint8_t> writePayload(uint8_t sync, uint8_t addr, uint8_t reg,
     return msg;
 }
 
-/// Bytes-valued ParamValue (the wire's %*s type).
-protocol::ParamValue bytesParam(const std::string& data)
-{
-    protocol::ParamValue p;
-    p.bytes.assign(data.begin(), data.end());
-    p.isInteger = false;
-    return p;
-}
-
 /// Await a Task<T> from a test (Task exposes no value accessor).
 template<typename T>
 Task<void> awaitInto(Task<T> task, std::optional<T>& out)

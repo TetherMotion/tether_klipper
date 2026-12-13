@@ -61,6 +61,22 @@ protocol::ParamValue intParam(int32_t v)
     return p;
 }
 
+protocol::ParamValue bytesParam(const std::string& data)
+{
+    protocol::ParamValue p;
+    p.bytes.assign(data.begin(), data.end());
+    p.isInteger = false;
+    return p;
+}
+
+protocol::ParamValue bytesParam(const std::vector<uint8_t>& data)
+{
+    protocol::ParamValue p;
+    p.bytes = data;
+    p.isInteger = false;
+    return p;
+}
+
 /// Firmware-side trsync/endstop/stepper emulation.
 ///
 /// Endstops: endstop_home arms sampling (sample_count != 0); once step
@@ -1077,6 +1093,68 @@ struct HomingFixture {
     std::unique_ptr<TrsyncEmu> emu_;
     std::shared_ptr<McuClockSync> sync_;
     std::shared_ptr<Mcu> mcu_;
+};
+
+/// Firmware-side I2C device: answers i2c_transfer from a small
+/// register file keyed on the first write byte.  `status` selects the
+/// i2c_bus_status enum wire value (0 = SUCCESS).
+struct FakeI2cDevice {
+    void attach(device::KlipperDevice& dev)
+    {
+        dev.onCommand(
+            "i2c_transfer oid=%c write=%*s read_len=%u",
+            [this, &dev](const std::vector<protocol::ParamValue>& p) {
+                if (p.size() < 3)
+                    return;
+                const auto& w = p[1].bytes;
+                const uint32_t readLen =
+                    static_cast<uint32_t>(p[2].integer);
+                writes.push_back(w);
+                std::string resp;
+                if (w.empty()) {
+                    if (!emptyWriteQueue.empty()) {
+                        const auto& q = emptyWriteQueue.front();
+                        resp.assign(q.begin(), q.end());
+                        emptyWriteQueue.pop_front();
+                    } else {
+                        resp.assign(emptyWriteResp.begin(),
+                                    emptyWriteResp.end());
+                    }
+                } else {
+                    auto qit = readQueues.find(w[0]);
+                    if (qit != readQueues.end() && !qit->second.empty()) {
+                        const auto& q = qit->second.front();
+                        resp.assign(q.begin(), q.end());
+                        qit->second.pop_front();
+                    } else {
+                        auto it = regs.find(w[0]);
+                        if (it != regs.end())
+                            resp.assign(it->second.begin(),
+                                        it->second.end());
+                    }
+                }
+                if (resp.size() < readLen)
+                    resp.append(readLen - resp.size(), '\0');
+                resp.resize(readLen);
+                dev.sendResponse(
+                    "i2c_response oid=%c i2c_bus_status=%c"
+                    " response=%*s",
+                    {p[0], intParam(status), bytesParam(resp)});
+            });
+    }
+
+    std::map<uint8_t, std::vector<uint8_t>> regs;
+    /// FIFO of responses per register for reads that must return
+    /// different data on consecutive accesses (BMP180 reads temp then
+    /// pressure from the same 0xF6 register).
+    std::map<uint8_t, std::deque<std::vector<uint8_t>>> readQueues;
+    /// Response for reads issued with an empty write field (AHT10).
+    std::vector<uint8_t> emptyWriteResp;
+    /// FIFO of responses for consecutive empty-write reads (HTU21D
+    /// issues a temperature then a humidity read per sample).
+    std::deque<std::vector<uint8_t>> emptyWriteQueue;
+    std::vector<std::vector<uint8_t>> writes;
+    int32_t status = 0; // I2C_BUS_SUCCESS
 };
 
 } // namespace
