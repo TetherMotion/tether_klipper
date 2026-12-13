@@ -74,6 +74,16 @@ public:
                            "calls");
     }
 
+    /**
+     * @brief Pre-destruction hook invoked by ~Printer on every registered
+     * object while all objects are still alive. Objects that hold
+     * cross-object resources needing live peers at teardown (e.g.
+     * DualCarriages restoring stepper kinematics through MCUStepper into
+     * motion_queuing's SyncEmitters) release them here; the destructor
+     * must then skip that work. Default: no-op.
+     */
+    virtual void preDestroy() {}
+
 protected:
     Printer* printer_;
 };

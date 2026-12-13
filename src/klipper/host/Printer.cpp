@@ -42,7 +42,19 @@ Printer::Printer(Reactor& reactor, StartArgs startArgs)
 {
 }
 
-Printer::~Printer() = default;
+Printer::~Printer()
+{
+    // Give every object a chance to release cross-object resources while
+    // all objects are still alive (mirrors upstream klippy:shutdown —
+    // e.g. DualCarriages restores stepper kinematics through
+    // MCUStepper::setStepperKinematics, which writes into SyncEmitters
+    // owned by motion_queuing; no single destruction order satisfies all
+    // such dependencies, and registration order does not match
+    // dependency order: dual_carriage is created during toolhead setup
+    // but its steppers register later).
+    for (auto& [name, obj] : objects_)
+        if (obj) obj->preDestroy();
+}
 
 // -- Object registry -------------------------------------------------------------
 

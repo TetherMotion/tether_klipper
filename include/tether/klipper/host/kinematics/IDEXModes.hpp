@@ -101,6 +101,9 @@ public:
                   const std::vector<int>& axes,
                   const std::vector<std::optional<double>>& safeDist);
     ~DualCarriages() override;
+    /// Restore wrapped steppers' original kinematics while every printer
+    /// object is still alive (called by ~Printer before teardown).
+    void preDestroy() override;
 
     /// Upstream self.printer.add_object('dual_carriage', self) plus
     /// construction — returns the shared instance (ctor cannot
@@ -172,6 +175,9 @@ private:
         MCUStepper::SkHandle origSk;
     };
     std::vector<WrappedStepper> wrappedSteppers_;
+    /// Guards the one-shot kinematics restore (preDestroy + dtor).
+    bool steppersRestored_ = false;
+    void restoreWrappedSteppers();
 };
 
 } // namespace tether::klipper::host

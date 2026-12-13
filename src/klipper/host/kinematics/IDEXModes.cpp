@@ -209,10 +209,16 @@ DualCarriages::DualCarriages(
     }
 }
 
-DualCarriages::~DualCarriages()
+void DualCarriages::restoreWrappedSteppers()
 {
+    if (steppersRestored_)
+        return;
+    steppersRestored_ = true;
     // Restore the original stepper kinematics (upstream relies on gc;
-    // explicit restore keeps the wrappers from dangling).
+    // explicit restore keeps the wrappers from dangling). Runs from
+    // preDestroy while all printer objects — steppers and the
+    // motion_queuing SyncEmitters — are still alive; the destructor
+    // path is only a fallback for objects destroyed without ~Printer.
     for (auto& w : wrappedSteppers_) {
         auto cur = w.stepper->setStepperKinematics(w.origSk.sk,
                                                    w.origSk.freeFn);
@@ -220,6 +226,10 @@ DualCarriages::~DualCarriages()
             cur.freeFn(cur.sk);
     }
 }
+
+void DualCarriages::preDestroy() { restoreWrappedSteppers(); }
+
+DualCarriages::~DualCarriages() { restoreWrappedSteppers(); }
 
 std::shared_ptr<DualCarriages> DualCarriages::create(
     Printer& printer,
