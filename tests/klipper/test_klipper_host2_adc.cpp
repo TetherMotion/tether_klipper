@@ -18,6 +18,7 @@
 
 #include "host2_mcu_fixture.hpp"
 
+#include "tether/klipper/host/AdcSensorModules.hpp"
 #include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/HeaterModules.hpp"
 #include "tether/klipper/host/Heaters.hpp"
@@ -170,6 +171,144 @@ struct AdcFixture {
     PrinterSensorGeneric* sensor_ = nullptr;
 };
 
+/// Per-pin wire capture for adc_scaled: vref/vssa/consumer each get
+/// their own config_analog_in + query_analog_in, keyed by pin number.
+struct AdcScaledWire {
+    void attach(device::KlipperDevice& dev)
+    {
+        dev.onCommand(
+            "config_analog_in oid=%c pin=%u",
+            [this](const std::vector<protocol::ParamValue>& p) {
+                if (p.size() >= 2) {
+                    const int pin = static_cast<int>(p[1].integer);
+                    oidByPin_[pin] = p[0].integer;
+                    ++configCount_;
+                }
+            });
+        dev.onCommand(
+            "query_analog_in oid=%c clock=%u sample_ticks=%u"
+            " sample_count=%c rest_ticks=%u bytes_per_report=%c"
+            " min_value=%hu max_value=%hu range_check_count=%c",
+            [this](const std::vector<protocol::ParamValue>& p) {
+                if (p.size() < 9)
+                    return;
+                const int oid = p[0].integer;
+                Query q;
+                q.sampleCount = p[3].integer;
+                q.minValue = p[6].integer;
+                q.maxValue = p[7].integer;
+                q.rangeCheckCount = p[8].integer;
+                queryByOid_[oid] = q;
+                restTicks_ = p[4].integer; // rest_ticks, same for all
+            });
+    }
+
+    void report(device::KlipperDevice& dev, int pin, uint16_t raw)
+    {
+        const auto it = oidByPin_.find(pin);
+        ASSERT_NE(it, oidByPin_.end()) << "no config_analog_in for pin "
+                                       << pin;
+        // Firmware stamps each report with the clock of the NEXT
+        // sample; calc_smooth needs a sane (increasing, positive)
+        // readTime, so hand out monotonically increasing next_clock
+        // values spaced by rest_ticks.
+        const uint32_t nextClock =
+            static_cast<uint32_t>(nextClock_);
+        nextClock_ += restTicks_ > 0 ? restTicks_ : 54000000;
+        dev.sendResponse(
+            "analog_in_state oid=%c next_clock=%u values=%*s",
+            {intParam(it->second), intParam(nextClock),
+             bytesParam({static_cast<uint8_t>(raw & 0xff),
+                         static_cast<uint8_t>(raw >> 8)})});
+    }
+
+    struct Query {
+        int32_t sampleCount = -1;
+        int32_t minValue = -1;
+        int32_t maxValue = -1;
+        int32_t rangeCheckCount = -1;
+    };
+
+    int configCount_ = 0;
+    int64_t restTicks_ = 54000000;
+    int64_t nextClock_ = 2 * 54000000; // first readTime lands > 0
+    std::map<int, int> oidByPin_;
+    std::map<int, Query> queryByOid_;
+};
+
+std::string adcScaledConfig()
+{
+    return std::string(
+        "[mcu]\n"
+        "serial = /tmp/klipper_homing_test\n"
+        "\n"
+        "[adc_scaled scaled]\n"
+        "vref_pin = mcu:PA1\n"
+        "vssa_pin = mcu:PA2\n"
+        "smooth_time = 0.01\n"
+        "\n"
+        "[adc_temperature]\n"
+        "\n"
+        "[query_adc]\n"
+        "\n"
+        "[error_mcu]\n"
+        "\n"
+        "[temperature_sensor adctest]\n"
+        "sensor_type = AD595\n"
+        "sensor_pin = scaled:PA0\n"
+        "min_temp = 0\n"
+        "max_temp = 300\n");
+}
+
+struct AdcScaledFixture {
+    AdcScaledFixture()
+        : f(adcScaledConfig(), [](ModuleRegistry& reg) {
+              registerAdcSensorModules(reg);
+              registerHeaterModules(reg);
+              registerTemperatureModules(reg);
+          })
+    {
+        wire.attach(*f.dev_);
+        ConfigWrapper root = f.rootSection();
+        f.printer->loadObject(root, "adc_scaled scaled");
+        f.printer->loadObject(root, "adc_temperature");
+        sensorObj_ =
+            f.printer->loadObject(root, "temperature_sensor adctest");
+        sensor_ = dynamic_cast<PrinterSensorGeneric*>(sensorObj_.get());
+        if (!sensor_)
+            ADD_FAILURE() << "temperature_sensor is not a "
+                             "PrinterSensorGeneric";
+        f.printer->setLogSink([this](const std::string& msg) {
+            logs_.push_back(msg);
+        });
+        f.connectPrinter();
+        f.printer->sendEvent("klippy:ready");
+        if (f.printer->isShutdown()) {
+            std::string dump;
+            for (const auto& l : logs_)
+                dump += "\n  " + l;
+            ADD_FAILURE() << "printer shutdown during connect" << dump;
+        }
+    }
+
+    double statusField(const char* key) const
+    {
+        StatusMap st = sensor_->getStatus(f.reactor.monotonic());
+        const auto it = st.items.find(key);
+        if (it == st.items.end())
+            return -999.;
+        if (const auto* d = std::get_if<double>(&it->second.data))
+            return *d;
+        return -999.;
+    }
+
+    std::vector<std::string> logs_;
+    HomingFixture f;
+    AdcScaledWire wire;
+    std::shared_ptr<PrinterObject> sensorObj_;
+    PrinterSensorGeneric* sensor_ = nullptr;
+};
+
 } // namespace
 
 TEST(AdcTemperature, QueryAnalogInWireEncoding)
@@ -225,4 +364,49 @@ TEST(AdcTemperature, BatchedSamplesReportLatestAndMinMax)
     }));
     EXPECT_NEAR(fx.statusField("measured_min_temp"), 100.0, 0.02);
     EXPECT_NEAR(fx.statusField("measured_max_temp"), 123.1, 0.05);
+}
+
+TEST(AdcScaled, VrefVssaScaleConsumerSamples)
+{
+    // [adc_scaled scaled] wraps three MCU ADCs: vref=PA1, vssa=PA2,
+    // and the temperature_sensor consumes scaled:PA0 -> inner MCUAdc
+    // on PA0. Report vref=full-scale, vssa=0, consumer=half-scale:
+    // scaled = (0.5 - 0) / (1.0 - 0) = 0.5 -> 2.5 V on the AD595 table
+    // -> ~248.66 C.
+    AdcScaledFixture fx;
+    ASSERT_NE(fx.sensor_, nullptr);
+    ASSERT_EQ(fx.wire.configCount_, 3);
+    ASSERT_EQ(fx.wire.oidByPin_.count(0), 1u); // consumer PA0
+    ASSERT_EQ(fx.wire.oidByPin_.count(1), 1u); // vref PA1
+    ASSERT_EQ(fx.wire.oidByPin_.count(2), 1u); // vssa PA2
+
+    // vref/vssa get default range (0..ADC_MAX*sample_count), no range
+    // check; the consumer inherits the temperature_sensor's
+    // min/max-derived bounds verbatim (upstream forwards them to the
+    // inner mcu_adc unchanged).
+    const auto& vq = fx.wire.queryByOid_.at(fx.wire.oidByPin_.at(1));
+    EXPECT_EQ(vq.minValue, 0);
+    EXPECT_EQ(vq.maxValue, 32760);
+    EXPECT_EQ(vq.rangeCheckCount, 0);
+    const auto& cq = fx.wire.queryByOid_.at(fx.wire.oidByPin_.at(0));
+    EXPECT_EQ(cq.minValue, 17);
+    EXPECT_EQ(cq.maxValue, 19801);
+    EXPECT_EQ(cq.rangeCheckCount, 4);
+
+    // Two rounds so calc_smooth converges regardless of the first
+    // sample's timestamp (adjTime clamps to 1 once dt*smooth_rate > 1).
+    for (int round = 0; round < 2; ++round) {
+        fx.wire.report(*fx.f.dev_, 1, 32760); // vref -> adc 1.0
+        fx.wire.report(*fx.f.dev_, 2, 0);     // vssa -> adc 0.0
+        for (int i = 0; i < 500; ++i)
+            fx.f.pump();
+    }
+
+    fx.wire.report(*fx.f.dev_, 0, 16380); // consumer raw adc 0.5
+    ASSERT_TRUE(fx.f.pumpUntil([&] {
+        return fx.statusField("temperature") > 200.;
+    }, 20000));
+    EXPECT_NEAR(fx.statusField("temperature"), 248.66, 0.5);
+    EXPECT_NEAR(fx.statusField("measured_min_temp"), 248.66, 0.5);
+    EXPECT_NEAR(fx.statusField("measured_max_temp"), 248.66, 0.5);
 }
