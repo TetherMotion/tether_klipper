@@ -126,17 +126,22 @@ Ldc1612::Ldc1612(ConfigWrapper& config, Ldc1612Calibration* calibration)
 {
     // DriveCurrentCalibrate's config option (upstream reads it in its
     // own ctor before LDC1612 continues).
-    driveCur_ = config.getInt("reg_drive_current", kLdc1612DriveCur,
-                              0, 31);
+    driveCur_ = static_cast<int>(
+        config.getIntOr("reg_drive_current", kLdc1612DriveCur, 0, 31)
+            .value_or(kLdc1612DriveCur));
 
     i2c_ = mcuI2cFromConfig(config, kLdc1612Addr, 400000);
     mcu_ = &i2c_->getMcu();
     oid_ = mcu_->createOid();
 
-    clockFreq_ = config.getInt("frequency", kLdc1612DefaultFreq,
-                             2000000, 40000000);
+    clockFreq_ = static_cast<int>(
+        config.getIntOr("frequency", kLdc1612DefaultFreq, 2000000,
+                        40000000)
+            .value_or(kLdc1612DefaultFreq));
     const double maxSensorHz =
-        config.getFloat("max_sensor_hz", 5000000., 3000000., 20000000.);
+        config.getFloatOr("max_sensor_hz", 5000000., 3000000.,
+                          20000000.)
+            .value_or(5000000.);
     sensorDiv_ = static_cast<int>(
         std::ceil(4. * maxSensorHz / clockFreq_));
     freqConv_ = static_cast<double>(clockFreq_ * sensorDiv_) /
