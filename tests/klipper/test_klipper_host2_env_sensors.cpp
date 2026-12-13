@@ -69,10 +69,17 @@ struct FakeI2cDevice {
                                     emptyWriteResp.end());
                     }
                 } else {
-                    auto it = regs.find(w[0]);
-                    if (it != regs.end())
-                        resp.assign(it->second.begin(),
-                                    it->second.end());
+                    auto qit = readQueues.find(w[0]);
+                    if (qit != readQueues.end() && !qit->second.empty()) {
+                        const auto& q = qit->second.front();
+                        resp.assign(q.begin(), q.end());
+                        qit->second.pop_front();
+                    } else {
+                        auto it = regs.find(w[0]);
+                        if (it != regs.end())
+                            resp.assign(it->second.begin(),
+                                        it->second.end());
+                    }
                 }
                 if (resp.size() < readLen)
                     resp.append(readLen - resp.size(), '\0');
@@ -85,6 +92,10 @@ struct FakeI2cDevice {
     }
 
     std::map<uint8_t, std::vector<uint8_t>> regs;
+    /// FIFO of responses per register for reads that must return
+    /// different data on consecutive accesses (BMP180 reads temp then
+    /// pressure from the same 0xF6 register).
+    std::map<uint8_t, std::deque<std::vector<uint8_t>>> readQueues;
     /// Response for reads issued with an empty write field (AHT10).
     std::vector<uint8_t> emptyWriteResp;
     /// FIFO of responses for consecutive empty-write reads (HTU21D
@@ -183,6 +194,19 @@ struct SensorFixture {
             return -999.;
         StatusMap st = envSensor_->getStatus(f.reactor.monotonic());
         const auto it = st.items.find("pressure");
+        if (it == st.items.end())
+            return -999.;
+        if (const auto* d = std::get_if<double>(&it->second.data))
+            return *d;
+        return -999.;
+    }
+
+    double gas() const
+    {
+        if (!envSensor_)
+            return -999.;
+        StatusMap st = envSensor_->getStatus(f.reactor.monotonic());
+        const auto it = st.items.find("gas");
         if (it == st.items.end())
             return -999.;
         if (const auto* d = std::get_if<double>(&it->second.data))
@@ -582,4 +606,183 @@ TEST(EnvSensorBme280, Bmp280ChipSkipsHumidity)
     const std::vector<uint8_t> ctrlHum = {0xF2, 0x02};
     for (const auto& w : fx.i2c.writes)
         EXPECT_FALSE(w == ctrlHum) << "BMP280 wrote CTRL_HUM";
+}
+
+TEST(EnvSensorBme280, Bme680SamplesTemperaturePressureHumidityGas)
+{
+    // Chip id 0x61 -> BME680: BME280-style 8-byte data block but the
+    // BME680 dig layout, forced-mode sampling gated on EAS_STATUS_0,
+    // and a periodic gas-measurement pass (CTRL_GAS_1 run/idle,
+    // GAS_R_MSB decode, RANGE_SWITCHING_ERROR read).
+    SensorFixture fx(
+        "bme280", "temperature_sensor bme680test",
+        "[temperature_sensor bme680test]\n"
+        // Upstream registers only the BME280 factory; the chip is
+        // auto-detected from the id register.
+        "sensor_type = BME280\n",
+        "bme280",
+        [](HomingFixture&, FakeI2cDevice& i2c) {
+            i2c.regs[0xD0] = {0x61};  // CHIP_ID -> BME680
+            i2c.regs[0xF3] = {0x00};  // STATUS (pre-switch BME280 map)
+            // CAL_1 0x88 (26B) / CAL_2 0xE1 (16B): BME680 dig layout,
+            // verified against readCalBme680 -> ~25 C / 1013 hPa / 50 %.
+            i2c.regs[0x88] = {
+                0x00, 0x00, 0x33, 0x67, 0xF6, 0x00, 0x6D, 0x8E,
+                0x55, 0xD6, 0xC8, 0x00, 0x23, 0x0B, 0x8C, 0x00,
+                0x05, 0xF9, 0x00, 0x00, 0xA8, 0xC6, 0x70, 0x17,
+                0x7F, 0x00};
+            i2c.regs[0xE1] = {
+                0x16, 0xBB, 0x04, 0x00, 0x64, 0xF9, 0x00, 0x00,
+                0x70, 0x6B, 0xE8, 0x03, 0x0A, 0x00, 0x00, 0x00};
+            // EAS_STATUS_0: new data (bit7), no measurement in
+            // progress (bit5 clear).
+            i2c.regs[0x1D] = {0x80};
+            // PRESSURE_MSB 8B: pressRaw=0x68183 tempRaw=0x7ed16
+            // humRaw=0x8000 -> 25.0 C / 1013.0 hPa / 50.2 %.
+            i2c.regs[0x1F] = {0x68, 0x18, 0x30, 0x7E, 0xD1, 0x60,
+                              0x80, 0x00};
+            // GAS_R_MSB: gasRaw=700, range=4, valid+heater-stable.
+            i2c.regs[0x2A] = {0xAF, 0x34};
+            // RES_HEAT_VAL (init heater-resistance read):
+            // resHeatVal=10, resHeatRange=0.
+            i2c.regs[0x00] = {0x0A, 0x00, 0x00};
+            // RANGE_SWITCHING_ERROR.
+            i2c.regs[0x04] = {0x00};
+        });
+    ASSERT_NE(fx.sensor_, nullptr);
+
+    ASSERT_TRUE(fx.pumpUntil([&] {
+        for (const auto& w : fx.i2c.writes)
+            if (w == std::vector<uint8_t>{0x1F})
+                return fx.temperature() > 20. && fx.gas() > 0.;
+        return false;
+    }));
+
+    EXPECT_NEAR(fx.temperature(), 25.0, 0.02);
+    EXPECT_NEAR(fx.pressure(), 1013.0, 0.05);
+    EXPECT_NEAR(fx.humidity(), 50.2, 0.15);
+    // compensateGas(700, range 4, swErr 0):
+    // 1340*499500.4995/(700-512+1340) ~= 438043.6.
+    EXPECT_NEAR(fx.gas(), 438043.6, 5.0);
+
+    auto sawWrite = [&](std::initializer_list<uint8_t> seq) {
+        const std::vector<uint8_t> v(seq);
+        for (const auto& w : fx.i2c.writes)
+            if (w == v)
+                return true;
+        return false;
+    };
+    // The gas-disable write is queued behind the sample coroutine;
+    // pump until it reaches the wire.
+    ASSERT_TRUE(fx.pumpUntil([&] { return sawWrite({0x71, 0x00}); }));
+    EXPECT_TRUE(sawWrite({0x71, 0x10})) << "gas measurement never run";
+    EXPECT_TRUE(sawWrite({0x74, 0x49})) << "forced-mode CTRL_MEAS missing";
+}
+
+TEST(EnvSensorBme280, Bmp180TwoPhaseTemperaturePressure)
+{
+    // Chip id 0x55 -> BMP180: MSB-first 11-word calibration at 0xAA,
+    // then per sample a CTRL_MEAS temp conversion (0x2E) followed by
+    // a pressure conversion (0x34 | osPres<<6) — both read back from
+    // the same 0xF6 register, hence the response queue.
+    SensorFixture fx(
+        "bme280", "temperature_sensor bmp180test",
+        "[temperature_sensor bmp180test]\n"
+        "sensor_type = BME280\n",
+        "bme280",
+        [](HomingFixture&, FakeI2cDevice& i2c) {
+            i2c.regs[0xD0] = {0x55};  // CHIP_ID -> BMP180
+            // CAL_1 0xAA, 22 bytes MSB-first (AC1..MD).
+            i2c.regs[0xAA] = {
+                0x0D, 0x8E, 0xF8, 0x46, 0xC8, 0xC6, 0x9D, 0x0E,
+                0x4A, 0x97, 0xA2, 0x1A, 0x14, 0x79, 0xD0, 0xF5,
+                0xBD, 0x9B, 0x2D, 0xD3, 0x1F, 0x50};
+            // 0xF6 alternates: temp UT=32095 (0x7D5F), then pressure
+            // raw<<6 = 0xACB540 (decoded >>6 -> UP=176853).
+            for (int i = 0; i < 20; ++i) {
+                i2c.readQueues[0xF6].push_back({0x7D, 0x5F});
+                i2c.readQueues[0xF6].push_back(
+                    {0xAC, 0xB5, 0x40});
+            }
+        });
+    ASSERT_NE(fx.sensor_, nullptr);
+
+    ASSERT_TRUE(fx.pumpUntil([&] {
+        for (const auto& w : fx.i2c.writes)
+            if (w == std::vector<uint8_t>{0xF6})
+                return fx.temperature() > 20.;
+        return false;
+    }));
+
+    EXPECT_NEAR(fx.temperature(), 25.0, 0.02);
+    EXPECT_NEAR(fx.pressure(), 1013.0, 0.1);
+    EXPECT_EQ(fx.humidity(), -999.) << "BMP180 has no humidity";
+
+    auto sawWrite = [&](std::initializer_list<uint8_t> seq) {
+        const std::vector<uint8_t> v(seq);
+        for (const auto& w : fx.i2c.writes)
+            if (w == v)
+                return true;
+        return false;
+    };
+    EXPECT_TRUE(sawWrite({0xF4, 0x2E})) << "temp conversion never issued";
+    EXPECT_TRUE(sawWrite({0xF4, 0xB4}))
+        << "pressure conversion (osPres=2) never issued";
+}
+
+TEST(EnvSensorBme280, Bmp388StatusGatedSampling)
+{
+    // Chip id 0x50 via the BMP3 fallback (0x00 chip-id register):
+    // BMP388 has its own register map (STATUS 0x03 gates temp/press
+    // reads; PWR_CTRL/OSR/ORD/INT_CTRL init writes) and a 21-byte
+    // calibration block at 0x31.
+    SensorFixture fx(
+        "bme280", "temperature_sensor bmp388test",
+        "[temperature_sensor bmp388test]\n"
+        "sensor_type = BME280\n",
+        "bme280",
+        [](HomingFixture&, FakeI2cDevice& i2c) {
+            // 0xD0 unanswered -> readBmp3Id reads 0x00 -> 0x50.
+            i2c.regs[0x00] = {0x50};
+            i2c.regs[0xF3] = {0x00};  // STATUS (pre-switch BME280 map)
+            // BMP388 STATUS 0x03: bit5 temp valid, bit4 press valid.
+            i2c.regs[0x03] = {0x30};
+            // CAL_1 0x31, 21 bytes -> ~25 C / 1013 hPa with the raw
+            // values below (verified against readCalBmp388 +
+            // sampleBmp388Temp/Press).
+            i2c.regs[0x31] = {
+                0x20, 0x4E, 0x25, 0x49, 0x00, 0xFF, 0x7F, 0xFF,
+                0x7F, 0x00, 0x00, 0x1A, 0x06, 0x40, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00};
+            // TEMP_XLSB/LSB/MSB = 0x00,0x00,0x64 -> adcT=0x640000.
+            i2c.regs[0x07] = {0x00};
+            i2c.regs[0x08] = {0x00};
+            i2c.regs[0x09] = {0x64};
+            // PRESS_XLSB/LSB/MSB = 0xBE,0xAA,0x52 -> adcP=0x52AABE.
+            i2c.regs[0x04] = {0xBE};
+            i2c.regs[0x05] = {0xAA};
+            i2c.regs[0x06] = {0x52};
+        });
+    ASSERT_NE(fx.sensor_, nullptr);
+
+    ASSERT_TRUE(fx.pumpUntil([&] {
+        for (const auto& w : fx.i2c.writes)
+            if (w == std::vector<uint8_t>{0x09})
+                return fx.temperature() > 20.;
+        return false;
+    }));
+
+    EXPECT_NEAR(fx.temperature(), 25.0, 0.02);
+    EXPECT_NEAR(fx.pressure(), 1013.0, 0.05);
+    EXPECT_EQ(fx.humidity(), -999.) << "BMP388 has no humidity";
+
+    auto sawWrite = [&](std::initializer_list<uint8_t> seq) {
+        const std::vector<uint8_t> v(seq);
+        for (const auto& w : fx.i2c.writes)
+            if (w == v)
+                return true;
+        return false;
+    };
+    EXPECT_TRUE(sawWrite({0x1B, 0x33})) << "PWR_CTRL init write missing";
+    EXPECT_TRUE(sawWrite({0x1D, 0x02})) << "ORD init write missing";
 }
