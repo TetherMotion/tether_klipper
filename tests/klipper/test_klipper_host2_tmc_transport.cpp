@@ -127,6 +127,138 @@ Task<void> awaitInto(Task<T> task, std::optional<T>& out)
     out = co_await std::move(task);
 }
 
+// ---------------------------------------------------------------------------
+// Firmware-side TMC SPI model
+// ---------------------------------------------------------------------------
+
+/// Models a TMC driver's SPI shift register: every 40-bit frame is
+/// {addr|w, b3, b2, b1, b0}; a write (bit 7 of the address byte) updates
+/// a per-group register file, a read returns it. The TMC returns its
+/// response ONE TRANSACTION LATE — the bytes clocked out during a
+/// transfer belong to the previous transfer's frames.  This is why
+/// upstream reg_read sends the same command twice (the first primes the
+/// response pipeline) and reg_write follows the write frame with a
+/// dummy read whose response carries the write result.
+///
+/// Each 5-byte group of the datagram is an independent "chip"; the
+/// host slices the response at (chain_len - chain_pos) * 5, so group
+/// indexing here is positional, not semantic.
+struct TmcSpiEmu {
+    void attach(device::KlipperDevice& dev)
+    {
+        dev.onCommand("spi_send oid=%c data=%*s",
+                      [this, &dev](const std::vector<protocol::ParamValue>& p) {
+                          if (p.size() >= 2)
+                              process(dev, p, false);
+                      });
+        dev.onCommand("spi_transfer oid=%c data=%*s",
+                      [this, &dev](const std::vector<protocol::ParamValue>& p) {
+                          if (p.size() >= 2)
+                              process(dev, p, true);
+                      });
+    }
+
+    /// Every wire datagram, for frame assertions (in arrival order,
+    /// tagged by whether it was a send or a transfer).
+    struct Frame {
+        bool transfer;
+        std::vector<uint8_t> data;
+    };
+    std::vector<Frame> frames;
+
+    /// Preset a register value: group = datagram frame index
+    /// (chain_len - chain_pos), addr = 7-bit register address.  Applies
+    /// to every SPI oid — the tests run a single SPI object.
+    void setReg(int group, int addr, uint32_t value)
+    {
+        preset[group][addr] = value;
+    }
+
+    /// Status byte reported by each group (TMC status: SG_RESULT etc).
+    void setStatus(int group, uint8_t status) { statusByte[group] = status; }
+
+private:
+    void process(device::KlipperDevice& dev,
+                 const std::vector<protocol::ParamValue>& p, bool respond)
+    {
+        const int oid = static_cast<int>(p[0].integer);
+        const std::vector<uint8_t>& data = p[1].bytes;
+        frames.push_back({respond, data});
+
+        // The response owed to THIS transfer was computed from the
+        // previous transaction's frames.
+        std::vector<uint8_t> resp = pending[oid];
+        if (resp.size() != data.size())
+            resp.assign(data.size(), 0);
+
+        // Decode this transaction's frames and compute the response
+        // the NEXT transfer will return.
+        std::vector<uint8_t> next(data.size(), 0);
+        const size_t groups = data.size() / 5;
+        for (size_t g = 0; g < groups; ++g) {
+            const uint8_t* f = data.data() + g * 5;
+            const int grp = static_cast<int>(g);
+            const uint8_t st = statusFor(grp);
+            uint8_t* r = next.data() + g * 5;
+            r[0] = st;
+            const int addr = f[0] & 0x7f;
+            uint32_t val;
+            if (f[0] & 0x80) {
+                // Write: store big-endian value, echo it back.
+                val = (static_cast<uint32_t>(f[1]) << 24) |
+                      (static_cast<uint32_t>(f[2]) << 16) |
+                      (static_cast<uint32_t>(f[3]) << 8) |
+                      static_cast<uint32_t>(f[4]);
+                file[key(oid, grp)][addr] = val;
+            } else {
+                val = regValue(oid, grp, addr);
+            }
+            r[1] = static_cast<uint8_t>(val >> 24);
+            r[2] = static_cast<uint8_t>(val >> 16);
+            r[3] = static_cast<uint8_t>(val >> 8);
+            r[4] = static_cast<uint8_t>(val);
+        }
+        pending[oid] = std::move(next);
+
+        if (respond) {
+            dev.sendResponse("spi_transfer_response oid=%c response=%*s",
+                             {p[0], bytesParam(std::string(
+                                          reinterpret_cast<const char*>(
+                                              resp.data()),
+                                          resp.size()))});
+        }
+    }
+
+    /// Written values win over presets; presets win over zero.
+    uint32_t regValue(int oid, int group, int addr) const
+    {
+        auto fit = file.find(key(oid, group));
+        if (fit != file.end()) {
+            auto ait = fit->second.find(addr);
+            if (ait != fit->second.end())
+                return ait->second;
+        }
+        auto git = preset.find(group);
+        if (git == preset.end())
+            return 0;
+        auto ait = git->second.find(addr);
+        return ait == git->second.end() ? 0 : ait->second;
+    }
+
+    uint8_t statusFor(int group) const
+    {
+        auto it = statusByte.find(group);
+        return it == statusByte.end() ? 0 : it->second;
+    }
+
+    static int key(int oid, int group) { return oid * 1024 + group; }
+
+    std::map<int, std::map<int, uint32_t>> file;    // key(oid,group) -> regs
+    std::map<int, std::map<int, uint32_t>> preset;  // group -> addr -> val
+    std::map<int, uint8_t> statusByte;              // group -> status
+    std::map<int, std::vector<uint8_t>> pending;    // oid -> owed response
+};
+
 std::string minimalConfig()
 {
     return "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
@@ -184,6 +316,7 @@ struct TmcFixture {
                 f.dev_->sendResponse("tmcuart_response oid=%c read=%*s",
                                      {p[0], bytesParam(reply)});
             });
+        spi.attach(*f.dev_);
     }
 
     ConfigWrapper config(const std::string& section)
@@ -205,10 +338,11 @@ struct TmcFixture {
         return uart;
     }
 
-    std::unique_ptr<McuTmcSpiChain> makeChain()
+    std::unique_ptr<McuTmcSpiChain> makeChain(int chainLen = 1)
     {
         ConfigWrapper cfg = config("tmc2130 stepper_x");
-        auto chain = std::make_unique<McuTmcSpiChain>(cfg, 1);
+        auto chain =
+            std::make_unique<McuTmcSpiChain>(cfg, chainLen);
         finalize();
         return chain;
     }
@@ -229,6 +363,7 @@ struct TmcFixture {
     std::string reply;   ///< encoded read reply (framed)
     bool replyValid = false;
     HomingFixture f;
+    TmcSpiEmu spi;
 };
 
 } // namespace
@@ -331,4 +466,141 @@ TEST(TmcUartTransport, CorruptReplyIsRejected)
     EXPECT_FALSE(got.has_value())
         << "a corrupt UART reply must not satisfy the read";
     wrapper.detach();
+}
+
+// ---------------------------------------------------------------------------
+// SPI chain datagrams
+// ---------------------------------------------------------------------------
+
+TEST(TmcSpiTransport, ReadReturnsRegisterAfterPrimingTransaction)
+{
+    TmcFixture fx;
+    fx.spi.setReg(0, 0x6f, 0x00010203); // DRV_STATUS @ chain group 0
+    fx.spi.setStatus(0, 0x05);
+    auto chain = fx.makeChain(1);
+
+    std::optional<TmcRegRaw> got;
+    auto wrapper = awaitInto(chain->regRead(0x6f, 1), got);
+    fx.f.pumpUntil([&] { return got.has_value(); }, 40000);
+    ASSERT_TRUE(got.has_value()) << "SPI register read did not complete";
+    EXPECT_EQ(got->data, 0x00010203u);
+    EXPECT_EQ(got->spiStatus, 0x05);
+    wrapper.detach();
+
+    // Upstream sends the read frame twice: spi_send primes the
+    // one-transaction-late response pipeline, spi_transfer returns it.
+    ASSERT_GE(fx.spi.frames.size(), 2u);
+    const auto& prime = fx.spi.frames[fx.spi.frames.size() - 2];
+    const auto& xfer = fx.spi.frames.back();
+    EXPECT_FALSE(prime.transfer);
+    EXPECT_TRUE(xfer.transfer);
+    const std::vector<uint8_t> readFrame = {0x6f, 0x00, 0x00, 0x00, 0x00};
+    EXPECT_EQ(prime.data, readFrame);
+    EXPECT_EQ(xfer.data, readFrame);
+}
+
+TEST(TmcSpiTransport, WriteStoresRegisterAndVerifiesOnWire)
+{
+    TmcFixture fx;
+    auto chain = fx.makeChain(1);
+
+    // regWrite = spi_send(write frame) + spi_transfer(dummy read);
+    // the dummy read's response carries the write result.
+    std::optional<uint32_t> written;
+    {
+        auto task = awaitInto(chain->regWrite(0x00, 0x0000000c, 1,
+                                              std::nullopt),
+                              written);
+        fx.f.runUntil([&] { return written.has_value(); }, 40000);
+        ASSERT_TRUE(written.has_value()) << "SPI register write stuck";
+        EXPECT_EQ(*written, 0x0000000cu);
+        task.detach();
+    }
+
+    // The write frame on the wire: GCONF|0x80 then big-endian value.
+    bool sawWriteFrame = false;
+    for (const auto& fr : fx.spi.frames) {
+        if (!fr.transfer && fr.data.size() == 5 &&
+            fr.data[0] == 0x80 && fr.data[4] == 0x0c)
+            sawWriteFrame = true;
+    }
+    EXPECT_TRUE(sawWriteFrame) << "no write datagram observed";
+
+    // The write must persist: a subsequent read returns the value.
+    fx.spi.frames.clear();
+    std::optional<TmcRegRaw> got;
+    auto wrapper = awaitInto(chain->regRead(0x00, 1), got);
+    fx.f.pumpUntil([&] { return got.has_value(); }, 40000);
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(got->data, 0x0000000cu);
+    wrapper.detach();
+}
+
+TEST(TmcSpiTransport, DaisyChainPositionsAddressIndependentChips)
+{
+    TmcFixture fx;
+    // chainLen=2: position 2's frame leads the datagram (group 0),
+    // position 1's frame trails it (group 1) — see buildCmd.
+    fx.spi.setReg(0, 0x00, 0xaaaa0001); // GCONF of chain_pos 2
+    fx.spi.setReg(1, 0x00, 0xbbbb0002); // GCONF of chain_pos 1
+    auto chain = fx.makeChain(2);
+
+    std::optional<TmcRegRaw> pos1, pos2;
+    auto w1 = awaitInto(chain->regRead(0x00, 1), pos1);
+    auto w2 = awaitInto(chain->regRead(0x00, 2), pos2);
+    fx.f.pumpUntil([&] { return pos1.has_value() && pos2.has_value(); },
+                   40000);
+    ASSERT_TRUE(pos1.has_value() && pos2.has_value());
+    EXPECT_EQ(pos1->data, 0xbbbb0002u);
+    EXPECT_EQ(pos2->data, 0xaaaa0001u);
+    w1.detach();
+    w2.detach();
+
+    // The datagrams must carry the padding layout upstream uses:
+    // pos1 -> [5 zero pad][frame], pos2 -> [frame][5 zero pad].
+    const std::vector<uint8_t> frame1 = {0x00, 0, 0, 0, 0};
+    std::vector<uint8_t> expectPos1(5, 0);
+    expectPos1.insert(expectPos1.end(), frame1.begin(), frame1.end());
+    std::vector<uint8_t> expectPos2 = frame1;
+    expectPos2.insert(expectPos2.end(), 5, 0);
+    int pos1Sends = 0, pos2Sends = 0;
+    for (const auto& fr : fx.spi.frames) {
+        if (fr.transfer)
+            continue;
+        if (fr.data == expectPos1)
+            ++pos1Sends;
+        if (fr.data == expectPos2)
+            ++pos2Sends;
+    }
+    EXPECT_GE(pos1Sends, 1);
+    EXPECT_GE(pos2Sends, 1);
+}
+
+TEST(TmcSpiTransport, ChainWriteTouchesOnlyItsPosition)
+{
+    TmcFixture fx;
+    fx.spi.setReg(0, 0x00, 0x11111111);
+    fx.spi.setReg(1, 0x00, 0x22222222);
+    auto chain = fx.makeChain(2);
+
+    // Write GCONF at chain_pos 1 only; pos 2's chip must be untouched.
+    std::optional<uint32_t> written;
+    auto task = awaitInto(chain->regWrite(0x00, 0xdeadbeef, 1,
+                                          std::nullopt),
+                          written);
+    fx.f.runUntil([&] { return written.has_value(); }, 40000);
+    ASSERT_TRUE(written.has_value());
+    EXPECT_EQ(*written, 0xdeadbeefu);
+    task.detach();
+
+    std::optional<TmcRegRaw> pos1, pos2;
+    auto w1 = awaitInto(chain->regRead(0x00, 1), pos1);
+    auto w2 = awaitInto(chain->regRead(0x00, 2), pos2);
+    fx.f.pumpUntil([&] { return pos1.has_value() && pos2.has_value(); },
+                   40000);
+    ASSERT_TRUE(pos1.has_value() && pos2.has_value());
+    EXPECT_EQ(pos1->data, 0xdeadbeefu);
+    EXPECT_EQ(pos2->data, 0x11111111u);
+    w1.detach();
+    w2.detach();
 }
