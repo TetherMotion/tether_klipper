@@ -15,6 +15,8 @@
 #include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/GcodeMacro.hpp"
 #include "tether/klipper/host/ModuleRegistry.hpp"
+#include "tether/klipper/host/PauseResume.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/Reactor.hpp"
 
@@ -200,6 +202,20 @@ public:
     RotaryStepCallback ccwCb_;
 };
 
+/// Stub 'idle_timeout' object: the runout path is gated on
+/// idle_timeout.get_status()["state"] == "Printing" (upstream), so the
+/// test supplies the state without a toolhead.
+class FakeIdleTimeout : public PrinterObject {
+public:
+    explicit FakeIdleTimeout(Printer* p) : PrinterObject(p) {}
+    StatusMap getStatus(double) override
+    {
+        StatusMap out;
+        out.items["state"] = statusString("Printing");
+        return out;
+    }
+};
+
 TEST(FilamentSwitchSensor, RunoutHelperInsertFlow)
 {
     Fixture f;
@@ -288,6 +304,128 @@ TEST(FilamentSwitchSensor, RunoutHelperInsertFlow)
     ds = dsObj->getStatus(f.reactor.monotonic());
     EXPECT_EQ(std::get<std::string>(ds.items.at("message").data),
               "INSERT_OK");
+}
+
+/// Upstream FilamentSwitchSensor with pause_on_runout: a runout edge
+/// while printing runs the pause g-code, and the sensor reports the
+/// runout through its status dict.
+TEST(FilamentSwitchSensor, RunoutRunsPauseGcodeWhenConfigured)
+{
+    Fixture f;
+    f.printer.addObject("gcode",
+                        std::make_shared<GcodeDispatch>(f.printer));
+    addEarlyPrinterObjectsWebhooks(f.printer);
+    registerGcodeMacroModule(f.printer.moduleRegistry());
+    registerDisplayStatusModule(f.printer.moduleRegistry());
+    registerFilamentSensorModules(f.printer.moduleRegistry());
+    registerPauseResumeModule(f.printer.moduleRegistry());
+
+    auto fakeButtons = std::make_shared<FakeButtons>(&f.printer);
+    f.printer.addObject("buttons", fakeButtons);
+    f.printer.addObject("idle_timeout",
+                        std::make_shared<FakeIdleTimeout>(&f.printer));
+
+    ConfigFile fc = ConfigFileReader::buildFileconfig(
+        "[display_status]\n"
+        "[pause_resume]\n"
+        "[filament_switch_sensor FS]\n"
+        "switch_pin = PA1\n"
+        "pause_on_runout = True\n"
+        "event_delay = 0.05\n", "t");
+    auto tracking = std::make_shared<ConfigAccessTracking>();
+    ConfigWrapper root(&f.printer, &fc, tracking, "");
+
+    ASSERT_NE(f.printer.loadObject(root, "display_status"), nullptr);
+    ASSERT_NE(f.printer.loadObject(root, "pause_resume"), nullptr);
+    auto obj = f.printer.loadObject(root, "filament_switch_sensor FS");
+    ASSERT_NE(obj, nullptr);
+    auto* sensor = dynamic_cast<FilamentSwitchSensor*>(obj.get());
+    ASSERT_NE(sensor, nullptr);
+    auto* pauseResume = dynamic_cast<PauseResume*>(
+        f.printer.lookupObject("pause_resume", nullptr).get());
+    ASSERT_NE(pauseResume, nullptr);
+    ASSERT_FALSE(pauseResume->isPaused());
+
+    f.printer.sendEvent("klippy:ready");
+    pump(f.reactor, 2.1);
+
+    // Filament present, then a runout edge -> the pause script runs.
+    fakeButtons->debounceCb_(f.reactor.monotonic(), 1);
+    pump(f.reactor, 0.3);
+    StatusMap st = sensor->getStatus(f.reactor.monotonic());
+    EXPECT_TRUE(std::get<bool>(st.items.at("filament_detected").data));
+
+    std::vector<std::string> out;
+    dynamic_cast<GcodeDispatch*>(
+        f.printer.lookupObject("gcode", nullptr).get())
+        ->registerOutputHandler([&out](const std::string& m) { out.push_back(m); });
+    fakeButtons->debounceCb_(f.reactor.monotonic(), 0);
+    // The runout action spawns the pause script under the gcode mutex,
+    // so give the reactor several turns to run it.
+    for (int i = 0; i < 50 && !pauseResume->isPaused(); ++i)
+        pump(f.reactor, 0.02);
+
+    st = sensor->getStatus(f.reactor.monotonic());
+    EXPECT_FALSE(std::get<bool>(st.items.at("filament_detected").data));
+    std::string joined;
+    for (const auto& m : out) joined += m + "|";
+    EXPECT_TRUE(pauseResume->isPaused())
+        << "pause_on_runout must run the PAUSE g-code; output=" << joined;
+}
+
+/// The runout/insert handlers are debounced by event_delay: an edge that
+/// reverses before the delay elapses must not fire the action.
+TEST(FilamentSwitchSensor, EdgeReversalWithinEventDelayDoesNotFire)
+{
+    Fixture f;
+    f.printer.addObject("gcode",
+                        std::make_shared<GcodeDispatch>(f.printer));
+    registerGcodeMacroModule(f.printer.moduleRegistry());
+    registerDisplayStatusModule(f.printer.moduleRegistry());
+    registerFilamentSensorModules(f.printer.moduleRegistry());
+
+    auto fakeButtons = std::make_shared<FakeButtons>(&f.printer);
+    f.printer.addObject("buttons", fakeButtons);
+
+    ConfigFile fc = ConfigFileReader::buildFileconfig(
+        "[display_status]\n"
+        "[filament_switch_sensor FS]\n"
+        "switch_pin = PA1\n"
+        "pause_on_runout = False\n"
+        "insert_gcode = M117 INSERT_OK\n"
+        "runout_gcode = M117 RUNOUT\n"
+        "event_delay = 0.5\n", "t");
+    auto tracking = std::make_shared<ConfigAccessTracking>();
+    ConfigWrapper root(&f.printer, &fc, tracking, "");
+    auto dsObj = f.printer.loadObject(root, "display_status");
+    ASSERT_NE(dsObj, nullptr);
+    auto obj = f.printer.loadObject(root, "filament_switch_sensor FS");
+    ASSERT_NE(obj, nullptr);
+
+    f.printer.sendEvent("klippy:ready");
+    pump(f.reactor, 2.1);
+
+    // Insert then immediately remove, both inside the 0.5s event delay.
+    fakeButtons->debounceCb_(f.reactor.monotonic(), 1);
+    pump(f.reactor, 0.1);
+    fakeButtons->debounceCb_(f.reactor.monotonic(), 0);
+    pump(f.reactor, 0.1);
+    // The pending runout timer is re-armed by the new edge; wait it out.
+    pump(f.reactor, 0.7);
+
+    // Upstream RunoutHelper.note_filament_present: the first edge fires
+    // immediately, later edges inside event_delay are dropped — so the
+    // insert ran and the reversal produced no runout action.
+    StatusMap ds = dsObj->getStatus(f.reactor.monotonic());
+    ASSERT_TRUE(std::holds_alternative<std::string>(
+        ds.items.at("message").data));
+    EXPECT_EQ(std::get<std::string>(ds.items.at("message").data),
+              "INSERT_OK");
+    // The status still tracks the physical state (removed).
+    auto* sensor = dynamic_cast<FilamentSwitchSensor*>(obj.get());
+    ASSERT_NE(sensor, nullptr);
+    StatusMap st = sensor->getStatus(f.reactor.monotonic());
+    EXPECT_FALSE(std::get<bool>(st.items.at("filament_detected").data));
 }
 
 } // namespace
