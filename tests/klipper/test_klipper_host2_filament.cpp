@@ -211,9 +211,10 @@ public:
     StatusMap getStatus(double) override
     {
         StatusMap out;
-        out.items["state"] = statusString("Printing");
+        out.items["state"] = statusString(state_);
         return out;
     }
+    std::string state_ = "Printing";
 };
 
 TEST(FilamentSwitchSensor, RunoutHelperInsertFlow)

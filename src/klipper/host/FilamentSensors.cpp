@@ -274,7 +274,9 @@ Task<void> RunoutHelper::runoutEventTask(double eventtime)
 {
     if (runoutPause_)
         co_await sleepUntil(*reactor_, eventtime + pauseDelay_);
-    co_await execGcode("PAUSE\n", runoutGcode_);
+    // Upstream pause_prefix is "PAUSE\n" only when runout_pause ran the
+    // pause_resume send_pause_command path.
+    co_await execGcode(runoutPause_ ? "PAUSE\n" : "", runoutGcode_);
 }
 
 void RunoutHelper::insertEventHandler(double /*eventtime*/)
