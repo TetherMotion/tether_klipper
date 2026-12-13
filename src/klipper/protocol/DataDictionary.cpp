@@ -159,6 +159,36 @@ std::optional<uint32_t> DataDictionary::resolveEnum(std::string_view enumName, s
     return std::nullopt;
 }
 
+std::optional<std::string> DataDictionary::reverseEnum(
+    std::string_view enumName, uint32_t value) const
+{
+    const Enumeration* e = lookupEnum(enumName);
+    if (!e) return std::nullopt;
+    for (const auto& en : e->entries) {
+        if (en.count == 1 && en.start == value)
+            return en.key;
+    }
+    for (const auto& en : e->entries) {
+        if (en.count <= 1) continue;
+        if (value < en.start || value >= en.start + en.count) continue;
+        // Inverse of the forward range expansion: split the declared
+        // key's trailing digits, add the offset, re-emit.
+        size_t digitStart = en.key.size();
+        while (digitStart > 0 &&
+               std::isdigit(static_cast<unsigned char>(en.key[digitStart - 1])))
+            --digitStart;
+        if (digitStart == en.key.size()) continue;
+        uint32_t baseIdx = 0;
+        auto [ptr, ec] = std::from_chars(
+            en.key.data() + digitStart, en.key.data() + en.key.size(),
+            baseIdx);
+        if (ec != std::errc{}) continue;
+        const uint32_t idx = baseIdx + (value - en.start);
+        return en.key.substr(0, digitStart) + std::to_string(idx);
+    }
+    return std::nullopt;
+}
+
 // ============================================================================
 // Constants
 // ============================================================================

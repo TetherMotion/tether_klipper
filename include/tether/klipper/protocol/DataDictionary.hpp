@@ -188,6 +188,17 @@ public:
      */
     std::optional<uint32_t> resolveEnum(std::string_view enumName, std::string_view key) const;
 
+    /**
+     * @brief Reverse of resolveEnum: map an integer wire value back to
+     *        its enumeration key (upstream msgproto Enumeration.parse).
+     *        Range entries expand the trailing digits of the key.
+     * @param enumName Enumeration to search
+     * @param value Integer wire value
+     * @return Key string, or std::nullopt when unresolvable
+     */
+    std::optional<std::string> reverseEnum(std::string_view enumName,
+                                           uint32_t value) const;
+
     /**@return All enumerations. */
     const std::vector<Enumeration>& enumerations() const { return enumerations_; }
 

@@ -104,6 +104,12 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
           .addCommand("i2c_transfer oid=%c write=%*s read_len=%u")
           .addResponse("i2c_response oid=%c i2c_bus_status=%c"
                        " response=%*s");
+    // src/i2ccmds.c DECL_ENUMERATIONs — values from src/i2ccmds.h.
+    config.addEnumValue("i2c_bus_status", "SUCCESS", 0);
+    config.addEnumValue("i2c_bus_status", "NACK", 1);
+    config.addEnumValue("i2c_bus_status", "BUS_TIMEOUT", 2);
+    config.addEnumValue("i2c_bus_status", "START_NACK", 3);
+    config.addEnumValue("i2c_bus_status", "START_READ_NACK", 4);
 
     // Analog in
     config.addCommand("config_analog_in oid=%c pin=%u")

@@ -280,7 +280,37 @@ void McuSerial::dispatchDecoded(const protocol::DecodedMessage& msg,
         const auto& specs = entry->format.params;
         const size_t n = std::min(specs.size(), msg.params.size());
         for (size_t i = 0; i < n; ++i) {
-            params.items[specs[i].name] = paramToStatus(msg.params[i]);
+            // msgproto.lookup_params wraps any param whose name equals
+            // an enumeration name (or ends with '_<enum>') in an
+            // Enumeration: the wire carries the integer and parse()
+            // reverse-maps it to the key string.  Mirror that here so
+            // response consumers (e.g. i2c_bus_status == "SUCCESS")
+            // see upstream semantics.
+            const protocol::Enumeration* matchedEnum = nullptr;
+            for (const auto& en : dict_.enumerations()) {
+                if (specs[i].name == en.name ||
+                    (specs[i].name.size() >= en.name.size() + 1 &&
+                     specs[i].name.compare(
+                         specs[i].name.size() - en.name.size() - 1,
+                         en.name.size() + 1,
+                         "_" + en.name) == 0)) {
+                    matchedEnum = &en;
+                    break;
+                }
+            }
+            if (matchedEnum && msg.params[i].isInteger) {
+                const uint32_t v = static_cast<uint32_t>(
+                    msg.params[i].integer & 0xffffffffu);
+                if (auto key = dict_.reverseEnum(matchedEnum->name, v))
+                    params.items[specs[i].name] = statusString(*key);
+                else
+                    // Upstream Enumeration.parse emits "?<value>".
+                    params.items[specs[i].name] = statusString(
+                        "?" + std::to_string(v));
+            } else {
+                params.items[specs[i].name] =
+                    paramToStatus(msg.params[i]);
+            }
             if (specs[i].name == "oid" && msg.params[i].isInteger)
                 oid = static_cast<uint8_t>(msg.params[i].integer & 0xff);
         }
