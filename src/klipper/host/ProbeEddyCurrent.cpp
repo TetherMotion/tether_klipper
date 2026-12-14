@@ -2031,7 +2031,8 @@ public:
                     return eddyTap_->startProbeSession(g);
                 });
         // Register with main probe interface + manual "tap" method.
-        printer_->addObject("probe", shared_from_this());
+        // (probe alias deferred to registerProbeAlias: shared_from_this
+        // cannot run inside the ctor.)
         auto mprobeObj = printer_->lookupObject("manual_probe", nullptr);
         auto* mprobe =
             mprobeObj ? dynamic_cast<ManualProbe*>(mprobeObj.get())
@@ -2041,6 +2042,13 @@ public:
                 "tap", [this](GcodeCommand& g) {
                     return handleManualProbeViaTap(g);
                 });
+    }
+
+    /// Upstream add_object('probe', self) — called by the module
+    /// factory once the shared_ptr exists.
+    void registerProbeAlias()
+    {
+        printer_->addObject("probe", shared_from_this());
     }
 
     // -- IProbeInterface -------------------------------------------------------
@@ -2129,9 +2137,10 @@ private:
 
 std::shared_ptr<PrinterObject> eddyProbeFactory(ConfigWrapper& config)
 {
-    // Upstream add_object('probe', self) inside __init__ — the ctor
-    // already performs the registration.
-    return std::make_shared<PrinterEddyProbe>(config);
+    // Upstream add_object('probe', self) inside __init__.
+    auto probe = std::make_shared<PrinterEddyProbe>(config);
+    probe->registerProbeAlias();
+    return probe;
 }
 
 } // namespace
