@@ -2012,8 +2012,10 @@ public:
     {
         printer_ = config.getPrinter();
         gcode_ = advLookupGcode(*printer_);
-        // Upstream LookupZSteppers(config, dispatch.add_stepper).
-        LookupZSteppers(
+        // Upstream LookupZSteppers(config, dispatch.add_stepper).  Keep
+        // the helper alive: it registers the klippy:mcu_identify handler
+        // that binds z steppers to the trigger_analog dispatch.
+        zSteppers_ = std::make_unique<LookupZSteppers>(
             config, [disp = trigAnalog_->getDispatch()](
                         TriggerStepper* s) { disp->addStepper(s); });
         eddyDescendSession_ =
@@ -2133,6 +2135,7 @@ private:
     std::unique_ptr<GenericSampleAveraging> eddyTapSession_;
     std::unique_ptr<EddyScanningProbe> eddyScan_;
     std::unique_ptr<GenericProbeCommandHelper> cmdHelper_;
+    std::unique_ptr<LookupZSteppers> zSteppers_;
 };
 
 std::shared_ptr<PrinterObject> eddyProbeFactory(ConfigWrapper& config)

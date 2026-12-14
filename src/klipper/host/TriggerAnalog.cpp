@@ -427,7 +427,7 @@ Completion<bool> McuTriggerAnalog::homeStart(double printTime,
 Task<double> McuTriggerAnalog::clearHome()
 {
     homeCmd_->send({tpi(oid_), tpi(0), tpi(0), tpi(0), tpi(0), tpi(0),
-                    tpi(0), tpi(0)});
+                    tpi(0)});
     // GCC 11 ICEs when an initializer_list of class-type elements is
     // materialized inside a co_await expression — hoist it out.
     const std::vector<protocol::ParamValue> args{tpi(oid_)};

@@ -153,6 +153,11 @@ struct TrsyncEmu {
         bool hit = false;       // latched trigger (persists until re-arm)
         uint64_t armClock = 0;
         uint32_t triggerClock = 0;
+        /// trigger_analog homing_clock (upstream ta->homing_clock):
+        /// armed clock at trigger_analog_home, overwritten with the
+        /// trigger time on fire, and NOT cleared by the disarm frame —
+        /// trigger_analog_query_state returns it unconditionally.
+        uint32_t taClock = 0;
         int trsyncOid = 0;
         int triggerReason = 0;
         int pinValue = 0;       // pin level that counts as triggered
@@ -265,6 +270,73 @@ struct TrsyncEmu {
                     }
                 }
             });
+        // trigger_analog (klippy/extras/probe_eddy_current.py et al.):
+        // same trsync homing handshake as endstop_home, but the "pin"
+        // is an analog threshold crossing.  The emu models the crossing
+        // with the same stepper-travel machinery (defaultTriggerSteps /
+        // move-end quiet period); monitor_ticks == 0 disarms (upstream
+        // command_trigger_analog_home checks args[5]; the host's
+        // clearHome sends an all-zero frame).
+        dev.onCommand(
+            "trigger_analog_home oid=%c trsync_oid=%c trigger_reason=%c"
+            " error_reason=%c clock=%u monitor_ticks=%u monitor_max=%u",
+            [this, &dev](
+                const std::vector<protocol::ParamValue>& p) {
+                if (p.size() < 7)
+                    return;
+                trigAnalogHomes.push_back(p);
+                EndstopState& e =
+                    endstops_[static_cast<int>(p[0].integer)];
+                e.armed = static_cast<int>(p[5].integer) != 0;
+                if (!e.armed) {
+                    e.hit = false;
+                    return;
+                }
+                e.hit = false;
+                e.taClock = static_cast<uint32_t>(p[4].integer);
+                e.armClock = dev.clock().ticks64();
+                e.motionStart = 0;
+                e.motionSoid = -1;
+                e.motionStartPos = 0;
+                e.triggerSteps = defaultTriggerSteps;
+                e.trsyncOid = static_cast<int>(p[1].integer);
+                e.triggerReason = static_cast<int>(p[2].integer);
+                e.pinValue = 1;
+                e.pinLevel = 0;
+                e.restTicks = 0;
+                e.armPos.clear();
+                e.evalPos.clear();
+                e.armEnq.clear();
+                for (auto& [soid, st] : steppers_) {
+                    e.armPos[soid] = executedPos(dev, soid);
+                    e.armEnq[soid] = st.enqPos;
+                    e.evalPos[soid] = e.armPos[soid];
+                }
+            });
+        dev.onCommand("trigger_analog_query_state oid=%c",
+                      [this, &dev](
+                          const std::vector<protocol::ParamValue>& p) {
+                          if (p.empty())
+                              return;
+                          auto it = endstops_.find(
+                              static_cast<int>(p[0].integer));
+                          const EndstopState* e =
+                              it == endstops_.end() ? nullptr
+                                                    : &it->second;
+                          const int homing =
+                              e && e->armed && !e->hit ? 1 : 0;
+                          // homing_clock mirrors upstream ta->homing_clock:
+                          // the armed clock until the trigger overwrites
+                          // it, and it survives the disarm frame.
+                          const uint32_t homingClock =
+                              e ? e->taClock : 0;
+                          dev.sendResponse(
+                              "trigger_analog_state oid=%c homing=%c"
+                              " homing_clock=%u",
+                              {p[0], intParam(homing),
+                               intParam(static_cast<int32_t>(
+                                   homingClock))});
+                      });
         dev.onCommand("queue_step oid=%c interval=%u count=%hu add=%hi",
                       [this, &dev](const std::vector<protocol::ParamValue>& p) {
                           if (p.size() >= 4) {
@@ -661,6 +733,7 @@ struct TrsyncEmu {
             // when the endstop is processed (timer_read_time), so the
             // host's find_past_position includes the last step.
             e.triggerClock = static_cast<uint32_t>(now & 0xFFFFFFFFull);
+            e.taClock = e.triggerClock;
             TrsyncState& t = trsyncs_[e.trsyncOid];
             if (t.canTrigger) {
                 t.canTrigger = false;
@@ -830,6 +903,7 @@ struct TrsyncEmu {
     }
 
     std::vector<protocol::ParamValue> lastHome;
+    std::vector<std::vector<protocol::ParamValue>> trigAnalogHomes;
     std::map<int, EndstopState> endstops_;
     std::map<int, TrsyncState> trsyncs_;
     std::map<int, StepperState> steppers_;
