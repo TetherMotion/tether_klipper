@@ -812,6 +812,8 @@ struct TrsyncEmu {
                     first32 + static_cast<uint32_t>(st.totalDelta);
                 st.counted = 0;
                 st.active = true;
+                if (onStepMoveStart)
+                    onStepMoveStart(oid, st.cur, st.curFirst, now);
             }
             // Step k (1..count) fires at curFirst + (k-1)*interval
             // + add*k*(k-1)/2  (upstream next_step_time recurrence).
@@ -909,6 +911,12 @@ struct TrsyncEmu {
     std::map<int, StepperState> steppers_;
     std::map<int, std::vector<int>> stopBindings_;
     uint64_t lastQueueStepClock_ = 0;
+    /// Fires once per StepMove when it becomes the active move, with
+    /// the move's absolute first-step time (ticks64) and the current
+    /// device clock.  Tests use this to observe exact scheduled
+    /// motion times.
+    std::function<void(int, const StepMove&, uint64_t, uint64_t)>
+        onStepMoveStart;
     std::vector<std::vector<protocol::ParamValue>> trsyncStarts;
     std::vector<std::vector<protocol::ParamValue>> timeouts;
     std::vector<std::vector<protocol::ParamValue>> triggers;
