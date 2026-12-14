@@ -332,7 +332,7 @@ HX71xBase::HX71xBase(
             if (k == defaultGain)
                 defaultGainValue = v;
         auto g = config.getChoiceOr<std::string, int64_t>(
-            "gain", gainOptions, std::nullopt);
+            "gain", gainOptions, defaultGain);
         gainChannel_ = g.value_or(defaultGainValue);
     }
 
@@ -1061,9 +1061,9 @@ public:
         if (!gcode_)
             throw ConfigError("gcode object not available");
         const auto parts = lcNameParts(config.getName());
-        registerCommands(parts.size() > 1 ? name_
-                                          : std::optional<std::string>());
-        if (parts.size() == 1)
+        if (parts.size() > 1)
+            registerCommands(name_);
+        else
             registerCommands(std::nullopt);
     }
 
