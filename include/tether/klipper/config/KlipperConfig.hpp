@@ -66,6 +66,18 @@ public:
     KlipperConfig& buildVersions(std::string_view v) { dict_.setBuildVersions(std::string(v)); return *this; }
 
     /**
+     * @brief Set the minimal build configuration string advertised in the
+     *        identify data dictionary (upstream firmware embeds its
+     *        savedefconfig text as "kconfig").
+     * @param k defconfig-style text; omitted from the dictionary when unset
+     * @return `*this` for chaining
+     */
+    KlipperConfig& kconfig(std::string_view k) {
+        dict_.setKconfig(std::string(k));
+        return *this;
+    }
+
+    /**
      * @brief Register a command format string.
      * @param fmt Klipper command format (e.g. `"set_pwm pin=%u cycle=%u value=%u"`)
      * @return `*this` for chaining

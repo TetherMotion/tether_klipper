@@ -6,6 +6,7 @@
 
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,6 +15,8 @@
 #include "tether/klipper/host/PrinterObject.hpp"
 #include "tether/klipper/host/ReactorTask.hpp"
 #include "tether/klipper/host/Rail.hpp" // EndstopRegistrar
+#include "tether/klipper/host/StatusTypes.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 
 namespace tether::klipper::host {
 
@@ -32,8 +35,14 @@ public:
 
 private:
     void cmdQueryEndstops(GcodeCommand& gcmd);
-    host::Task<void> queryAll(double printTime,
-                              IGcodeResponder* responder);
+    /// Upstream _handle_web_request for "query_endstops/status".
+    void handleWebRequest(Webhooks& webhooks, WebRequest& req);
+    Task<void> collectState(double printTime);
+    Task<void> queryAll(double printTime, IGcodeResponder* responder);
+    Task<void> queryAllWeb(double printTime, Webhooks& webhooks,
+                           std::shared_ptr<WebhookClient> client,
+                           std::optional<StatusValue> id);
+    std::string stateMessage() const;
 
     Printer* printer_ = nullptr;
     std::vector<std::pair<IEndstop*, std::string>> endstops_;

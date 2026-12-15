@@ -127,10 +127,10 @@ public:
     }
     std::string version() const { return dict_.version(); }
     std::string buildVersions() const { return dict_.buildVersions(); }
-    /// Upstream msgparser kconfig (device build config string).
-    /// TODO(KLIPPY): populate from the dictionary when the protocol
-    /// carries it; currently always empty.
-    std::string kconfig() const;
+    /// Upstream msgparser kconfig — the identify JSON "kconfig" value
+    /// (defconfig text on real firmware). std::nullopt when the device
+    /// dictionary does not carry the key, matching upstream `data.get`.
+    const std::optional<std::string>& kconfig() const { return dict_.kconfig(); }
 
     // -- Sending --------------------------------------------------------------
 

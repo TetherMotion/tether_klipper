@@ -383,6 +383,8 @@ std::string KlippyServer::stateMessage() const {
 
 void KlippyServer::registerEndpoint(const std::string& method, EndpointHandler handler) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (endpoints_.count(method) == 0)
+        endpointOrder_.push_back(method);
     endpoints_[method] = std::move(handler);
 }
 
@@ -401,13 +403,15 @@ JsonValue KlippyServer::callEndpoint(const std::string& method, const JsonValue&
 void KlippyServer::unregisterEndpoint(const std::string& method) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     endpoints_.erase(method);
+    endpointOrder_.erase(
+        std::remove(endpointOrder_.begin(), endpointOrder_.end(), method),
+        endpointOrder_.end());
 }
 
 std::vector<std::string> KlippyServer::listEndpoints() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    std::vector<std::string> result;
-    for (const auto& [k, _] : endpoints_) result.push_back(k);
-    return result;
+    // Upstream _endpoints is an insertion-ordered dict.
+    return endpointOrder_;
 }
 
 void KlippyServer::registerObject(std::shared_ptr<PrinterObject> obj) {

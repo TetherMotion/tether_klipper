@@ -49,9 +49,12 @@ JsonValue KlippyServer::handleInfo(const JsonValue& params) {
     result["software_version"] = JsonValue(config_.softwareVersion);
     result["cpu_info"] = JsonValue("tether-klippy");
 
-    // Record client_info if present
-    if (params.has("client_info")) {
-        // Just accept it; no validation needed
+    // Upstream get_dict('client_info', None): present-but-not-a-dict
+    // raises "Invalid Argument Type [client_info]".
+    if (params.has("client_info") && !params.find("client_info")->isObject()) {
+        std::map<std::string, JsonValue> err;
+        err["error"] = JsonValue("Invalid Argument Type [client_info]");
+        return JsonValue(err);
     }
     return JsonValue(result);
 }
@@ -76,7 +79,9 @@ JsonValue KlippyServer::handleListEndpoints(const JsonValue& params) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::map<std::string, JsonValue> result;
     std::vector<JsonValue> endpoints;
-    for (const auto& [k, _] : endpoints_) {
+    // Upstream list_endpoints returns _endpoints.keys() — insertion
+    // order, tracked in endpointOrder_.
+    for (const auto& k : endpointOrder_) {
         endpoints.emplace_back(k);
     }
     result["endpoints"] = JsonValue(endpoints);
@@ -163,26 +168,28 @@ JsonValue KlippyServer::handleObjectsQuery(const JsonValue& params) {
         err["error"] = JsonValue("Invalid Argument Type [objects]");
         return JsonValue(err);
     }
-    std::map<std::string, std::vector<std::string>> queryObjs;
+    std::map<std::string, std::optional<std::vector<std::string>>> queryObjs;
     for (const auto& [objName, fieldsVal] : objectsVal->asObject()) {
-        std::vector<std::string> fields;
         if (fieldsVal.isNull()) {
-            // null means all fields
-        } else if (fieldsVal.isArray()) {
-            for (const auto& f : fieldsVal.asArray()) {
-                if (!f.isString()) {
-                    std::map<std::string, JsonValue> err;
-                    err["error"] = JsonValue("Invalid argument");
-                    return JsonValue(err);
-                }
-                fields.push_back(f.asString());
-            }
-        } else {
+            // null means all fields (upstream objects value None).
+            queryObjs[objName] = std::nullopt;
+            continue;
+        }
+        if (!fieldsVal.isArray()) {
             std::map<std::string, JsonValue> err;
             err["error"] = JsonValue("Invalid argument");
             return JsonValue(err);
         }
-        queryObjs[objName] = fields;
+        std::vector<std::string> fields;
+        for (const auto& f : fieldsVal.asArray()) {
+            if (!f.isString()) {
+                std::map<std::string, JsonValue> err;
+                err["error"] = JsonValue("Invalid argument");
+                return JsonValue(err);
+            }
+            fields.push_back(f.asString());
+        }
+        queryObjs[objName] = std::move(fields);
     }
 
     // queryObjectsRequest applies upstream semantics: unknown objects
@@ -217,26 +224,28 @@ JsonValue KlippyServer::handleObjectsSubscribe(const JsonValue& params) {
         err["error"] = JsonValue("Invalid Argument Type [objects]");
         return JsonValue(err);
     }
-    std::map<std::string, std::vector<std::string>> queryObjs;
+    std::map<std::string, std::optional<std::vector<std::string>>> queryObjs;
     for (const auto& [objName, fieldsVal] : objectsVal->asObject()) {
-        std::vector<std::string> fields;
         if (fieldsVal.isNull()) {
-            // null means all fields
-        } else if (fieldsVal.isArray()) {
-            for (const auto& f : fieldsVal.asArray()) {
-                if (!f.isString()) {
-                    std::map<std::string, JsonValue> err;
-                    err["error"] = JsonValue("Invalid argument");
-                    return JsonValue(err);
-                }
-                fields.push_back(f.asString());
-            }
-        } else {
+            // null means all fields (upstream objects value None).
+            queryObjs[objName] = std::nullopt;
+            continue;
+        }
+        if (!fieldsVal.isArray()) {
             std::map<std::string, JsonValue> err;
             err["error"] = JsonValue("Invalid argument");
             return JsonValue(err);
         }
-        queryObjs[objName] = fields;
+        std::vector<std::string> fields;
+        for (const auto& f : fieldsVal.asArray()) {
+            if (!f.isString()) {
+                std::map<std::string, JsonValue> err;
+                err["error"] = JsonValue("Invalid argument");
+                return JsonValue(err);
+            }
+            fields.push_back(f.asString());
+        }
+        queryObjs[objName] = std::move(fields);
     }
 
     // Get response template

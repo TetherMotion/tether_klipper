@@ -291,6 +291,7 @@ void Webhooks::registerEndpoint(const std::string& path,
     if (endpoints_.count(path) || muxEndpoints_.count(path))
         throw WebRequestError("Path already registered to an endpoint");
     endpoints_[path] = std::move(cb);
+    endpointOrder_.push_back(path);
 }
 
 void Webhooks::registerMuxEndpoint(const std::string& path,
@@ -307,6 +308,7 @@ void Webhooks::registerMuxEndpoint(const std::string& path,
         endpoints_[path] = [this, path](WebRequest& req) {
             handleMux(req, path);
         };
+        endpointOrder_.push_back(path);
         it = muxEndpoints_.emplace(path, MuxEndpoint{key, {}}).first;
     }
     MuxEndpoint& mux = it->second;
@@ -370,11 +372,8 @@ Webhooks::EndpointCallback Webhooks::getCallback(
 
 std::vector<std::string> Webhooks::endpointNames() const
 {
-    std::vector<std::string> names;
-    names.reserve(endpoints_.size());
-    for (const auto& [name, cb] : endpoints_)
-        names.push_back(name);
-    return names;
+    // Upstream list(self._endpoints.keys()) — insertion order.
+    return endpointOrder_;
 }
 
 std::optional<StatusMap> Webhooks::handleRequest(
@@ -405,10 +404,42 @@ std::optional<StatusMap> Webhooks::handleRequest(
         req.setError("unknown internal error");
         printer_.invokeShutdown(msg);
     }
+    // Deferred endpoint: it owns the response and completes it later via
+    // sendDeferredResponse/sendDeferredError.  A deferred request that
+    // also errored still finishes here so the client gets the error.
+    if (req.isDeferred() && !req.isError())
+        return std::nullopt;
     auto result = req.finish();
     if (result && req.client() && !req.client()->isClosed())
         req.client()->send(*result);
     return result;
+}
+
+void Webhooks::sendDeferredResponse(
+    std::shared_ptr<WebhookClient> client,
+    const std::optional<StatusValue>& id, StatusValue result)
+{
+    if (!id.has_value() || !client || client->isClosed())
+        return;
+    StatusMap out;
+    out.items["id"] = cloneStatusValue(*id);
+    out.items["result"] = cloneStatusValue(result);
+    client->send(out);
+}
+
+void Webhooks::sendDeferredError(
+    std::shared_ptr<WebhookClient> client,
+    const std::optional<StatusValue>& id, const std::string& message)
+{
+    if (!id.has_value() || !client || client->isClosed())
+        return;
+    StatusMap err;
+    err.items["error"] = statusString("WebRequestError");
+    err.items["message"] = statusString(message);
+    StatusMap out;
+    out.items["id"] = cloneStatusValue(*id);
+    out.items["error"] = statusObject(std::move(err));
+    client->send(out);
 }
 
 void Webhooks::callRemoteMethod(const std::string& method, StatusMap kwargs)
@@ -486,9 +517,11 @@ void Webhooks::handleInfo(WebRequest& req)
     out.items["user_id"] = statusInt(static_cast<int64_t>(::getuid()));
     out.items["group_id"] = statusInt(static_cast<int64_t>(::getgid()));
     const StartArgs& args = printer_.startArgs();
+    // Upstream response[sa] = start_args.get(sa) — the keys are always
+    // present, JSON null when the arg is unset.
     auto put = [&](const char* key, const std::string& v) {
-        if (!v.empty())
-            out.items[key] = statusString(v);
+        out.items[key] =
+            v.empty() ? StatusValue{} : statusString(v);
     };
     put("log_file", args.logFile.value_or(""));
     put("config_file", args.configFile);
@@ -510,10 +543,19 @@ void Webhooks::handleRegisterRemoteMethod(WebRequest& req)
     auto client = req.client();
     if (!client)
         throw WebRequestError("register_remote_method requires a client");
+    // Upstream _remote_methods[method][conn] = template — one template
+    // per connection; re-registering replaces it.
+    auto& regs = remoteMethods_[method];
+    regs.erase(std::remove_if(regs.begin(), regs.end(),
+                              [&](const RemoteMethodReg& r) {
+                                  auto c = r.client.lock();
+                                  return c.get() == client.get();
+                              }),
+               regs.end());
     RemoteMethodReg reg;
     reg.client = client;
     reg.templ = cloneStatusMap(templ);
-    remoteMethods_[method].push_back(std::move(reg));
+    regs.push_back(std::move(reg));
     req.send(statusObject(StatusMap{}));
 }
 
@@ -691,8 +733,7 @@ StatusValue QueryStatusHelper::statusParams(double eventtime, StatusMap status)
 StatusMap QueryStatusHelper::collectStatus(
     const std::map<std::string,
                    std::optional<std::vector<std::string>>>& objects,
-    double eventtime,
-    std::map<std::string, std::vector<std::string>>* expandedFields)
+    double eventtime)
 {
     StatusMap cquery;
     // One no-pause guard for the whole collection (upstream
@@ -713,8 +754,6 @@ StatusMap QueryStatusHelper::collectStatus(
         {
             for (const auto& [k, v] : res.items)
                 fields.push_back(k);
-            if (expandedFields)
-                (*expandedFields)[objName] = fields;
         }
         StatusMap cres;
         for (const auto& field : fields)
@@ -749,6 +788,10 @@ void QueryStatusHelper::handleQuery(WebRequest& req, bool isSubscribe)
     const StatusMap& objectsParam = req.getDict("objects");
     auto objects = parseObjectsParam(objectsParam);
 
+    // Upstream fetches response_template for both paths but only uses
+    // it for subscription push notifications — the query/subscribe
+    // response itself is always {'eventtime','status'} (the pending-
+    // query completion payload), never template-merged.
     StatusMap templ;
     if (const StatusValue* tv = findParam(req.params(), "response_template"))
     {
@@ -765,21 +808,14 @@ void QueryStatusHelper::handleQuery(WebRequest& req, bool isSubscribe)
         if (!client)
             throw WebRequestError("objects/subscribe requires a client");
         // Immediate snapshot: upstream sends the full current status.
-        std::map<std::string, std::vector<std::string>> expanded;
-        StatusMap snapshot = collectStatus(objects, eventtime, &expanded);
-        // Persist the expanded field lists (upstream mutates the
-        // subscription's null entries to the observed key set).
+        StatusMap snapshot = collectStatus(objects, eventtime);
         Subscription sub;
         sub.templ = std::move(templ);
-        for (const auto& [objName, fields] : expanded)
-        {
-            auto it = objects.find(objName);
-            if (it != objects.end())
-                sub.objects[objName] = fields;
-        }
-        for (const auto& [objName, reqItems] : objects)
-            if (!sub.objects.count(objName))
-                sub.objects[objName] = reqItems;
+        // Keep the requested field spec verbatim: a disengaged optional
+        // stays "all fields" so fields added to an object's status after
+        // subscribing are picked up by the diff timer (upstream keeps
+        // the None entry in the subscription dict).
+        sub.objects = objects;
         // Seed last_status with the full current status of every
         // subscribed object so the first diff tick only reports changes.
         for (const auto& [objName, reqItems] : sub.objects)
@@ -789,11 +825,11 @@ void QueryStatusHelper::handleQuery(WebRequest& req, bool isSubscribe)
             if (po && po->hasGetStatus())
                 sub.lastStatus[objName] = po->getStatus(eventtime);
         }
-        // Build the snapshot response before `sub` moves into clients_.
-        StatusMap out = cloneStatusMap(sub.templ);
-        out.items["params"] = statusParams(eventtime, std::move(snapshot));
+        // Upstream response is the pending-query completion payload:
+        // {'eventtime','status'} — no response_template merge.
+        req.send(statusParams(eventtime, std::move(snapshot)));
+
         clients_[client] = std::move(sub);
-        req.send(statusObject(std::move(out)));
 
         if (!queryTimer_)
             queryTimer_ = printer_.reactor().registerTimer(
@@ -803,10 +839,8 @@ void QueryStatusHelper::handleQuery(WebRequest& req, bool isSubscribe)
     }
 
     // One-shot query: same payload shape as the subscription snapshot.
-    StatusMap cquery = collectStatus(objects, eventtime, nullptr);
-    StatusMap out = cloneStatusMap(templ);
-    out.items["params"] = statusParams(eventtime, std::move(cquery));
-    req.send(statusObject(std::move(out)));
+    StatusMap cquery = collectStatus(objects, eventtime);
+    req.send(statusParams(eventtime, std::move(cquery)));
 }
 
 void QueryStatusHelper::handleSubscribe(WebRequest& req)
@@ -850,14 +884,30 @@ double QueryStatusHelper::doQuery(double eventtime)
         for (const auto& [objName, reqItemsOpt] : sub.objects)
         {
             StatusMap& res = getStatus(objName);
+            StatusMap& last = sub.lastStatus[objName];
             std::vector<std::string> fields;
             if (reqItemsOpt.has_value())
+            {
                 fields = *reqItemsOpt;
+                // Upstream `if not req_items: continue` — an explicit
+                // empty field list never produces updates.
+                if (fields.empty())
+                    continue;
+            }
             else
+            {
+                // All-fields subscription: upstream diffs the full
+                // status map, so the field set is the union of current
+                // and previous keys — a removed field diffs to null and
+                // a newly added field diffs in.
+                std::set<std::string> keySet;
                 for (const auto& [k, v] : res.items)
-                    fields.push_back(k);
+                    keySet.insert(k);
+                for (const auto& [k, v] : last.items)
+                    keySet.insert(k);
+                fields.assign(keySet.begin(), keySet.end());
+            }
             StatusMap cres;
-            StatusMap& last = sub.lastStatus[objName];
             for (const auto& field : fields)
             {
                 auto fit = res.items.find(field);

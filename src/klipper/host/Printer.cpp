@@ -5,6 +5,7 @@
 
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/ConfigWrapper.hpp"
+#include "tether/klipper/host/ManualProbe.hpp"
 #include "tether/klipper/host/McuCommands.hpp"
 
 #include <cctype>
@@ -201,6 +202,17 @@ void Printer::addObjectProvider(int phase, ObjectProvider provider)
     objectProviders_.emplace_back(phase, std::move(provider));
 }
 
+std::shared_ptr<PrinterConfig> Printer::configObject() const
+{
+    if (config_)
+        return config_;
+    const auto it = objectIndex_.find("configfile");
+    if (it == objectIndex_.end())
+        return nullptr;
+    return std::dynamic_pointer_cast<PrinterConfig>(
+        objects_[it->second].second);
+}
+
 void Printer::readConfig()
 {
     // objects['configfile'] = PrinterConfig(self)
@@ -271,6 +283,19 @@ void Printer::sendEventWhile(const std::string& event,
             return;
         cb(args);
     }
+}
+
+void Printer::addProbeResultAdjuster(
+    std::function<void(std::vector<ProbeResult>&)> adjuster)
+{
+    probeResultAdjusters_.push_back(std::move(adjuster));
+}
+
+void Printer::applyProbeResultAdjusters(
+    std::vector<ProbeResult>& results) const
+{
+    for (const auto& adjuster : probeResultAdjusters_)
+        adjuster(results);
 }
 
 // -- Lifecycle / shutdown ---------------------------------------------------------------

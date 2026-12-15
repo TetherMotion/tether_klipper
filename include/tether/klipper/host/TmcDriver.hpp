@@ -10,7 +10,7 @@
  *   TMC5160CurrentHelper, tmc2660.py TMC2660CurrentHelper).
  * - TMCErrorCheck (periodic GSTAT/DRV_STATUS/temperature monitoring).
  * - TMCStallguardDump (bulk stallguard sampling; the webhooks mux
- *   endpoint is not ported — same gap as BulkSensor.hpp documents).
+ *   endpoint is wired via BatchBulkHelper::addMuxEndpoint).
  * - TMCCommandHelper (INIT_TMC/SET_TMC_FIELD/SET_TMC_CURRENT/DUMP_TMC
  *   g-code commands, stepper phase tracking, enable/disable handling).
  * - TMCVirtualPinHelper (sensorless-homing virtual endstop).

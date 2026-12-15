@@ -57,9 +57,15 @@ public:
         StatusMap m;
         m.items["tag"] = statusString(tag_);
         m.items["count"] = statusInt(42);
+        for (const auto& [k, v] : extra_.items)
+            m.items[k] = cloneStatusValue(v);
         return m;
     }
     std::string tag_;
+    /// Extra fields merged into getStatus — models status keys that
+    /// appear/disappear after subscription (upstream diffs the full
+    /// map, so all-fields subscribers see both directions).
+    StatusMap extra_;
 };
 
 const StatusMap* asObject(const StatusValue& v)
@@ -421,10 +427,12 @@ TEST(WebhooksObjects, QueryReturnsRequestedFields) {
     auto resp = f.wh->handleRequest(f.client, "objects/query",
                                     std::move(params), makeId(31));
     ASSERT_TRUE(resp.has_value());
+    // Upstream result is the pending-query payload {'eventtime','status'}
+    // — response_template is not merged into query responses.
     const StatusMap* result = asObject(resp->items.at("result"));
-    const StatusMap* rp = asObject(result->items.at("params"));
-    ASSERT_NE(rp, nullptr);
-    const StatusMap* status = asObject(rp->items.at("status"));
+    ASSERT_NE(result, nullptr);
+    EXPECT_TRUE(result->items.count("eventtime"));
+    const StatusMap* status = asObject(result->items.at("status"));
     ASSERT_NE(status, nullptr);
     const StatusMap* fakeStatus = asObject(status->items.at("fake_status"));
     ASSERT_NE(fakeStatus, nullptr);
@@ -438,12 +446,34 @@ TEST(WebhooksObjects, QueryReturnsRequestedFields) {
         Fixture::objectsParam({{"fake_status", statusNull()}}), makeId(32));
     ASSERT_TRUE(resp2.has_value());
     const StatusMap* r2 = asObject(resp2->items.at("result"));
-    const StatusMap* s2 = asObject(asObject(r2->items.at("params"))
-                                       ->items.at("status"));
+    const StatusMap* s2 = asObject(r2->items.at("status"));
     const StatusMap* fs2 = asObject(s2->items.at("fake_status"));
     ASSERT_NE(fs2, nullptr);
     EXPECT_EQ(asString(fs2->items.at("tag")), "v1");
     EXPECT_EQ(asInt(fs2->items.at("count")), 42);
+}
+
+TEST(WebhooksObjects, QueryEmptyFieldListReturnsEmptyObject) {
+    Fixture f;
+    f.fake = std::make_shared<FakeStatusObject>(f.printer.get(), "v1");
+    f.printer->addObject("fake_status", f.fake);
+
+    // Upstream {ri: res.get(ri, None) for ri in []} -> {} — an engaged
+    // empty list is NOT "all fields" (that is what null means).
+    StatusMap objects;
+    objects.items["fake_status"] = statusArray(StatusList{});
+    StatusMap params;
+    params.items["objects"] = statusObject(std::move(objects));
+    auto resp = f.wh->handleRequest(f.client, "objects/query",
+                                    std::move(params), makeId(33));
+    ASSERT_TRUE(resp.has_value());
+    const StatusMap* result = asObject(resp->items.at("result"));
+    ASSERT_NE(result, nullptr);
+    const StatusMap* status = asObject(result->items.at("status"));
+    ASSERT_NE(status, nullptr);
+    const StatusMap* fs = asObject(status->items.at("fake_status"));
+    ASSERT_NE(fs, nullptr);
+    EXPECT_TRUE(fs->items.empty());
 }
 
 TEST(WebhooksObjects, SubscribeSendsSnapshotThenDiffs) {
@@ -459,12 +489,16 @@ TEST(WebhooksObjects, SubscribeSendsSnapshotThenDiffs) {
                                     std::move(params), makeId(40));
     ASSERT_TRUE(resp.has_value());
     // Immediate snapshot delivered through the normal finish() path.
+    // Upstream sends the pending-query payload {'eventtime','status'} —
+    // response_template applies only to later push notifications.
     ASSERT_EQ(f.client->sent_.size(), 1u);
     const StatusMap* result = asObject(f.client->sent_[0].items.at("result"));
     ASSERT_NE(result, nullptr);
-    EXPECT_EQ(asInt(result->items.at("myid")), 1234);
+    EXPECT_TRUE(result->items.count("eventtime"));
+    EXPECT_EQ(result->items.count("myid"), 0u);
     const StatusMap* status =
-        asObject(asObject(result->items.at("params"))->items.at("status"));
+        asObject(result->items.at("status"));
+    ASSERT_NE(status, nullptr);
     const StatusMap* fs = asObject(status->items.at("fake_status"));
     ASSERT_NE(fs, nullptr);
     EXPECT_EQ(asString(fs->items.at("tag")), "v1");
@@ -490,6 +524,72 @@ TEST(WebhooksObjects, SubscribeSendsSnapshotThenDiffs) {
     EXPECT_EQ(asString(dfs->items.at("tag")), "v2");
     // Unchanged fields are not resent.
     EXPECT_EQ(dfs->items.count("count"), 0u);
+}
+
+TEST(WebhooksObjects, SubscribeAllFieldsSeesAddedAndRemovedFields) {
+    Fixture f;
+    f.fake = std::make_shared<FakeStatusObject>(f.printer.get(), "v1");
+    f.printer->addObject("fake_status", f.fake);
+
+    // null subscription = all fields, kept live (upstream keeps the
+    // None entry — it is NOT frozen to the subscribe-time key set).
+    auto params = Fixture::objectsParam({{"fake_status", statusNull()}});
+    auto resp = f.wh->handleRequest(f.client, "objects/subscribe",
+                                    std::move(params), makeId(41));
+    ASSERT_TRUE(resp.has_value());
+    ASSERT_EQ(f.client->sent_.size(), 1u);
+
+    // A status field appearing after subscribe must be reported.
+    f.fake->extra_.items["extra"] = statusInt(7);
+    f.reactor.pause(f.reactor.monotonic() + 0.30);
+    ASSERT_EQ(f.client->sent_.size(), 2u);
+    const StatusMap* p1 = asObject(
+        f.client->sent_[1].items.at("params"));
+    ASSERT_NE(p1, nullptr);
+    const StatusMap* s1 = asObject(p1->items.at("status"));
+    ASSERT_NE(s1, nullptr);
+    const StatusMap* o1 = asObject(s1->items.at("fake_status"));
+    ASSERT_NE(o1, nullptr);
+    EXPECT_EQ(asInt(o1->items.at("extra")), 7);
+    // Only the new field diffs — tag/count unchanged.
+    EXPECT_EQ(o1->items.count("tag"), 0u);
+    EXPECT_EQ(o1->items.count("count"), 0u);
+
+    // Removing the field reports it as null (upstream changes[old]=None).
+    f.fake->extra_.items.clear();
+    f.reactor.pause(f.reactor.monotonic() + 0.30);
+    ASSERT_EQ(f.client->sent_.size(), 3u);
+    const StatusMap* p2 = asObject(
+        f.client->sent_[2].items.at("params"));
+    ASSERT_NE(p2, nullptr);
+    const StatusMap* s2 = asObject(p2->items.at("status"));
+    ASSERT_NE(s2, nullptr);
+    const StatusMap* o2 = asObject(s2->items.at("fake_status"));
+    ASSERT_NE(o2, nullptr);
+    ASSERT_EQ(o2->items.count("extra"), 1u);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(
+        o2->items.at("extra").data));
+}
+
+TEST(WebhooksObjects, SubscribeEmptyFieldListNeverUpdates) {
+    Fixture f;
+    f.fake = std::make_shared<FakeStatusObject>(f.printer.get(), "v1");
+    f.printer->addObject("fake_status", f.fake);
+
+    // Upstream `if not req_items: continue` — an explicit [] subscribes
+    // the object but produces no field updates ever.
+    StatusMap objects;
+    objects.items["fake_status"] = statusArray(StatusList{});
+    StatusMap params;
+    params.items["objects"] = statusObject(std::move(objects));
+    auto resp = f.wh->handleRequest(f.client, "objects/subscribe",
+                                    std::move(params), makeId(42));
+    ASSERT_TRUE(resp.has_value());
+    ASSERT_EQ(f.client->sent_.size(), 1u);
+
+    f.fake->tag_ = "v2";
+    f.reactor.pause(f.reactor.monotonic() + 0.30);
+    EXPECT_EQ(f.client->sent_.size(), 1u);
 }
 
 // -- gcode/* helpers -----------------------------------------------------------------

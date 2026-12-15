@@ -642,8 +642,13 @@ Task<ProbeResult> SampleAveragingHelper::probe(
     }
 
     // Allow axis_twist_compensation to update results.  Upstream sends
-    // the live ProbeResult list; our EventArgs are StatusValues, so the
-    // event carries a snapshot (no in-repo consumer mutates it).
+    // the live ProbeResult list through probe:update_results and reads
+    // back results[0]; registered adjusters play that mutation role
+    // here (StatusValue EventArgs cannot carry mutable objects).
+    std::vector<ProbeResult> adjusted{epos};
+    printer_->applyProbeResultAdjusters(adjusted);
+    epos = adjusted.front();
+
     StatusMap resObj;
     resObj.items["bed_x"] = statusDouble(epos.bedX);
     resObj.items["bed_y"] = statusDouble(epos.bedY);

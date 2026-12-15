@@ -52,6 +52,34 @@ double asDouble(const StatusValue& v)
     return 0.;
 }
 
+/// Python repr() for the optional kconfig string — upstream logs
+/// `repr(msgparser.get_kconfig())` (None -> "None", str -> 'escaped').
+std::string reprKconfig(const std::optional<std::string>& k)
+{
+    if (!k)
+        return "None";
+    std::string out = "'";
+    for (const unsigned char c : *k) {
+        switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '\'': out += "\\'"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20 || c == 0x7f) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\x%02x", c);
+                out += buf;
+            } else {
+                out += static_cast<char>(c);
+            }
+        }
+    }
+    out += "'";
+    return out;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -276,7 +304,11 @@ void Mcu::onSerialConnected()
     statusInfo_.items["mcu_build_versions"] =
         statusString(serial_->buildVersions());
     statusInfo_.items["mcu_constants"] = statusObject(std::move(constants));
-    statusInfo_.items["mcu_kconfig"] = statusString(serial_->kconfig());
+    // Upstream mcu_kconfig = msgparser.get_kconfig() — string or None.
+    if (serial_->kconfig())
+        statusInfo_.items["mcu_kconfig"] = statusString(*serial_->kconfig());
+    else
+        statusInfo_.items["mcu_kconfig"] = statusNull();
 
     // MCUConfigHelper._mcu_identify: pin reservations + schedule check.
     auto pinsObj = printer_->lookupObject("pins", nullptr);
@@ -332,7 +364,7 @@ std::string Mcu::logInfo() const
            " commands (" + serial_->version() + " / " +
            serial_->buildVersions() + ")\n" +
            "MCU '" + name_ + "' config: " + constants + "\n" +
-           "MCU '" + name_ + "' kconfig: '" + serial_->kconfig() + "'";
+           "MCU '" + name_ + "' kconfig: " + reprKconfig(serial_->kconfig());
 }
 
 // ---------------------------------------------------------------------------

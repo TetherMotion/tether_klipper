@@ -12,9 +12,8 @@
 // threading.Lock in BulkDataQueue is unnecessary):
 //   - pullSamples()/noteStart() are coroutines because the MCU status
 //     query is asynchronous (McuQueryCommand::send -> Task).
-//   - The webhooks mux endpoint (add_mux_endpoint) is not ported — the
-//     host2 webhooks object does not exist yet (same gap as
-//     motion_report).
+//   - The webhooks mux endpoint (add_mux_endpoint) is ported via
+//     BatchBulkHelper::addMuxEndpoint (BulkSensor.cpp).
 
 #include <cstdint>
 #include <deque>
@@ -79,8 +78,8 @@ private:
 
 ///
 /// Upstream BulkDataQueue — stores raw sensor_bulk_data responses.
-/// Single-reactor-threaded: no lock needed (upstream lock protected a
-/// webhooks background thread that does not exist here).
+/// Single-reactor-threaded: no lock needed (upstream's lock protected a
+/// webhooks background thread; host2 webhooks runs on the reactor).
 ///
 class BulkDataQueue {
 public:

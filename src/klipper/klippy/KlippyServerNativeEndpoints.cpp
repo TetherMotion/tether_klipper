@@ -18,6 +18,7 @@
 #include "tether/klipper/klippy/KlippyServer.hpp"
 #include "tether/klipper/klippy/AdvancedObjects.hpp"
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -37,9 +38,14 @@ void KlippyServer::syncModuleEndpoints() {
         if (present) {
             if (endpoints_.find(method) == endpoints_.end()) {
                 endpoints_[method] = std::move(handler);
+                endpointOrder_.push_back(method);
             }
         } else {
             endpoints_.erase(method);
+            endpointOrder_.erase(
+                std::remove(endpointOrder_.begin(), endpointOrder_.end(),
+                            method),
+                endpointOrder_.end());
         }
     };
 
@@ -147,23 +153,25 @@ JsonValue KlippyServer::handleNativeQueryEndstopsStatus(
 
 std::map<std::string, std::map<std::string, JsonValue>>
 KlippyServer::queryObjectsRequest(
-    const std::map<std::string, std::vector<std::string>>& objects) const {
+    const std::map<std::string,
+                   std::optional<std::vector<std::string>>>& objects) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::map<std::string, std::map<std::string, JsonValue>> result;
-    for (const auto& [objName, fields] : objects) {
+    for (const auto& [objName, fieldsOpt] : objects) {
         std::map<std::string, JsonValue> res;
         auto it = objects_.find(objName);
         if (it != objects_.end()) {
-            res = it->second->status(fields);
+            // status({}) reports every field (empty = all convention).
+            res = it->second->status(fieldsOpt.value_or({}));
         }
         std::map<std::string, JsonValue> cres;
-        if (fields.empty()) {
-            // "all fields" — res already contains every reported field.
+        if (!fieldsOpt.has_value()) {
+            // Upstream objects value null: the full status map.
             cres = std::move(res);
         } else {
-            // Requested fields are reported verbatim; missing fields come
-            // back as JSON null (upstream res.get(ri, None)).
-            for (const auto& f : fields) {
+            // Upstream {ri: res.get(ri, None) for ri in req_items} —
+            // an engaged empty list yields {} for this object.
+            for (const auto& f : *fieldsOpt) {
                 auto fit = res.find(f);
                 cres[f] = (fit != res.end()) ? fit->second : JsonValue();
             }

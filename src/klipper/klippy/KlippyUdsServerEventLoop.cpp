@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <set>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -210,13 +211,21 @@ void KlippyUdsServer::processConnections() {
                         ? *params.find("response_template")
                         : JsonValue(std::map<std::string, JsonValue>{});
                     for (const auto& [objName, fieldsVal] : objectsVal->asObject()) {
-                        std::vector<std::string> fields;
-                        if (fieldsVal.isArray()) {
-                            for (const auto& f : fieldsVal.asArray()) {
-                                fields.push_back(f.asString());
-                            }
+                        if (fieldsVal.isNull()) {
+                            // Upstream keeps None: every current field is
+                            // diffed each tick, including fields added to
+                            // the object's status after subscribing.
+                            sub.objects[objName] = std::nullopt;
+                            continue;
                         }
-                        sub.objects[objName] = fields;
+                        std::vector<std::string> fields;
+                        for (const auto& f : fieldsVal.asArray()) {
+                            fields.push_back(f.asString());
+                        }
+                        // An engaged empty list subscribes the object but
+                        // never produces field updates (upstream
+                        // `if not req_items: continue`).
+                        sub.objects[objName] = std::move(fields);
                     }
                     // Upstream-shaped snapshot: unknown objects -> {},
                     // missing fields -> null.
@@ -229,19 +238,6 @@ void KlippyUdsServer::processConnections() {
                             sub.baseline[objName][f] = v;
                         }
                         statusJson[objName] = JsonValue(fieldMap);
-                    }
-                    // Upstream freezes "all fields" (null) subscriptions to
-                    // the field list observed at subscribe time — fields
-                    // added later are not reported.
-                    for (auto& [objName, fields] : sub.objects) {
-                        if (fields.empty()) {
-                            auto sit = statusJson.find(objName);
-                            if (sit != statusJson.end()) {
-                                for (const auto& [f, _] : sit->second.asObject()) {
-                                    fields.push_back(f);
-                                }
-                            }
-                        }
                     }
                     std::map<std::string, JsonValue> result;
                     result["status"] = JsonValue(statusJson);
@@ -328,22 +324,65 @@ void KlippyUdsServer::subscriptionRefreshTick() {
         // null, so field removal is detected as a change to null.
         auto status = server().queryObjectsRequest(sub.objects);
 
-        // Compute diff against baseline, per subscribed field.
+        // Compute diff against baseline.
+        // Upstream diffs the FULL status map against last_query, then
+        // filters per subscription: a null (all-fields) subscription
+        // reports every changed field — including fields added to or
+        // removed from the object's status — while an explicit field
+        // list reports only those fields, and an empty list reports
+        // nothing (`if not req_items: continue`).
         std::map<std::string, JsonValue> diff;
-        for (const auto& [objName, fields] : sub.objects) {
-            if (fields.empty()) continue;
-            std::map<std::string, JsonValue> objDiff;
+        for (const auto& [objName, fieldsOpt] : sub.objects) {
+            if (fieldsOpt.has_value() && fieldsOpt->empty()) continue;
             auto sit = status.find(objName);
-            for (const auto& f : fields) {
-                JsonValue v;
+            std::map<std::string, JsonValue> objDiff;
+            if (!fieldsOpt.has_value()) {
+                // All-fields: union of current and baseline keys so a
+                // removed field diffs to null and a new field diffs in.
+                std::set<std::string> keys;
                 if (sit != status.end()) {
-                    auto fit = sit->second.find(f);
-                    if (fit != sit->second.end()) v = fit->second;
+                    for (const auto& [f, _] : sit->second) keys.insert(f);
                 }
-                auto& base = sub.baseline[objName];
-                auto bit = base.find(f);
-                if (bit == base.end() || !(bit->second.dump() == v.dump())) {
-                    objDiff[f] = v;
+                for (const auto& [f, _] : sub.baseline[objName]) {
+                    keys.insert(f);
+                }
+                for (const auto& f : keys) {
+                    JsonValue v; // default = null (absent reads as null)
+                    if (sit != status.end()) {
+                        auto fit = sit->second.find(f);
+                        if (fit != sit->second.end()) v = fit->second;
+                    }
+                    auto bit = sub.baseline[objName].find(f);
+                    JsonValue prev;
+                    if (bit != sub.baseline[objName].end()) {
+                        prev = bit->second;
+                    }
+                    if (!(prev.dump() == v.dump())) {
+                        objDiff[f] = v;
+                    }
+                }
+                // Baseline becomes the full current status (upstream
+                // last_query[obj] = res).
+                if (sit != status.end()) {
+                    sub.baseline[objName] = sit->second;
+                } else {
+                    sub.baseline[objName].clear();
+                }
+            } else {
+                for (const auto& f : *fieldsOpt) {
+                    JsonValue v; // default = null
+                    if (sit != status.end()) {
+                        auto fit = sit->second.find(f);
+                        if (fit != sit->second.end()) v = fit->second;
+                    }
+                    auto& base = sub.baseline[objName];
+                    auto bit = base.find(f);
+                    JsonValue prev;
+                    if (bit != base.end()) prev = bit->second;
+                    if (!(prev.dump() == v.dump())) {
+                        objDiff[f] = v;
+                    }
+                    base[f] = v;
                 }
             }
             if (!objDiff.empty()) {
@@ -366,19 +405,6 @@ void KlippyUdsServer::subscriptionRefreshTick() {
             std::lock_guard<std::recursive_mutex> lock(transportMutex_);
             if (sub.conn && !sub.conn->closed()) {
                 sub.conn->sendFrame(msg.dump());
-            }
-        }
-
-        // Update baseline for every subscribed field (including nulls).
-        for (const auto& [objName, fields] : sub.objects) {
-            auto sit = status.find(objName);
-            for (const auto& f : fields) {
-                JsonValue v;
-                if (sit != status.end()) {
-                    auto fit = sit->second.find(f);
-                    if (fit != sit->second.end()) v = fit->second;
-                }
-                sub.baseline[objName][f] = v;
             }
         }
     }

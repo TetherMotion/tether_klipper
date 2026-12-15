@@ -101,6 +101,15 @@ public:
     const std::string& buildVersions() const { return buildVersions_; }
     void setBuildVersions(std::string v) { buildVersions_ = std::move(v); }
 
+    /**
+     * @brief Minimal build configuration reported by the device.
+     *
+     * Upstream msgproto stores the identify JSON "kconfig" value verbatim
+     * (a defconfig string on real firmware; absent -> std::nullopt).
+     */
+    const std::optional<std::string>& kconfig() const { return kconfig_; }
+    void setKconfig(std::optional<std::string> k) { kconfig_ = std::move(k); }
+
     // --- Message registration (device side, code-as-config) ----------------
 
     /**
@@ -274,6 +283,7 @@ private:
     std::string version_{"1.0.0"};
     std::string buildVersions_{"tether_klipper"};
     std::string license_{"MIT"};
+    std::optional<std::string> kconfig_;
 
     uint16_t nextMsgid_ = kFirstDynamicMsgId;
     std::map<uint16_t, MessageEntry> messages_;                 // msgid -> entry

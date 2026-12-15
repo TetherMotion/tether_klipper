@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <deque>
 #include <map>
@@ -32,6 +33,7 @@
 #include "tether/klipper/host/MotionSupport.hpp"
 #include "tether/klipper/host/Pins.hpp"
 #include "tether/klipper/host/Printer.hpp"
+#include "tether/klipper/host/QueryEndstops.hpp"
 #include "tether/klipper/host/Reactor.hpp"
 #include "tether/klipper/host/ReactorTask.hpp"
 #include "tether/klipper/host/Rail.hpp"
@@ -497,4 +499,114 @@ TEST(G28, NoTriggerAfterFullMovementReportsError)
 
     EXPECT_NE(out.find("No trigger on"), std::string::npos);
     EXPECT_NE(out.find("after full movement"), std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// query_endstops webhooks endpoint
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Minimal WebhookClient sink for capturing deferred responses.
+class FakeWebhookClient : public WebhookClient {
+public:
+    explicit FakeWebhookClient(uint64_t id) : uid_(id) {}
+    uint64_t uid() const override { return uid_; }
+    bool isClosed() const override { return closed_; }
+    void send(const StatusMap& data) override
+    {
+        sent_.push_back(cloneStatusMap(data));
+    }
+    void setClientInfo(const StatusMap*) override {}
+
+    uint64_t uid_;
+    bool closed_ = false;
+    std::vector<StatusMap> sent_;
+};
+
+const StatusMap* asStatusObject(const StatusValue& v)
+{
+    const auto* p = std::get_if<std::unique_ptr<StatusMap>>(&v.data);
+    return p ? p->get() : nullptr;
+}
+
+const std::string* asStatusString(const StatusValue& v)
+{
+    const auto* p = std::get_if<std::string>(&v.data);
+    return p ? p : nullptr;
+}
+
+} // namespace
+
+TEST(QueryEndstopsEndpoint, StatusEndpointDefersAndReturnsState)
+{
+    HomingFixture f;
+    f.toolhead = f.makeToolHead();
+    f.printer->sendEvent("klippy:ready");
+    f.pump(0.01);
+
+    auto* wh = dynamic_cast<Webhooks*>(
+        f.printer->lookupObject("webhooks").get());
+    ASSERT_NE(wh, nullptr);
+
+    // query_endstops registers the endpoint when the first rail loads it.
+    auto names = wh->endpointNames();
+    EXPECT_NE(std::find(names.begin(), names.end(),
+                        "query_endstops/status"),
+              names.end());
+
+    auto client = std::make_shared<FakeWebhookClient>(1);
+    auto resp = wh->handleRequest(client, "query_endstops/status",
+                                  StatusMap{}, statusInt(1));
+    // Upstream blocks the reactor inside query_cmd.send; host2 defers —
+    // no synchronous envelope is returned.
+    EXPECT_FALSE(resp.has_value());
+    EXPECT_TRUE(client->sent_.empty());
+
+    // Drive the MCU query_endstop round-trips until the deferred
+    // response lands.
+    f.runUntil([&] {
+        return std::any_of(client->sent_.begin(), client->sent_.end(),
+                           [](const StatusMap& m) {
+                               return m.items.count("id") != 0;
+                           });
+    });
+
+    // Find the {"id","result"} envelope among captured messages.
+    const StatusMap* envelope = nullptr;
+    for (const auto& m : client->sent_) {
+        if (m.items.count("result")) {
+            envelope = &m;
+            break;
+        }
+    }
+    ASSERT_NE(envelope, nullptr) << "no deferred response delivered";
+
+    const auto idIt = envelope->items.find("id");
+    ASSERT_NE(idIt, envelope->items.end());
+    const auto* id = std::get_if<int64_t>(&idIt->second.data);
+    ASSERT_NE(id, nullptr);
+    EXPECT_EQ(*id, 1);
+
+    const StatusMap* result =
+        asStatusObject(envelope->items.at("result"));
+    ASSERT_NE(result, nullptr);
+    EXPECT_FALSE(result->items.empty());
+    for (const auto& [name, value] : result->items) {
+        const auto* s = asStatusString(value);
+        ASSERT_NE(s, nullptr) << "endstop " << name << " not a string";
+        EXPECT_TRUE(*s == "open" || *s == "TRIGGERED")
+            << "endstop " << name << " = " << *s;
+    }
+
+    // last_state is updated as a side effect (upstream stores it for
+    // get_status / M119 parity).
+    auto* qes = dynamic_cast<QueryEndstops*>(
+        f.printer->lookupObject("query_endstops", nullptr).get());
+    ASSERT_NE(qes, nullptr);
+    const StatusMap status = qes->getStatus(f.reactor.monotonic());
+    const StatusMap* lastQuery =
+        asStatusObject(status.items.at("last_query"));
+    ASSERT_NE(lastQuery, nullptr);
+    EXPECT_EQ(lastQuery->items.size(), result->items.size());
 }

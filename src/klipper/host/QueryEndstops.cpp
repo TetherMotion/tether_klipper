@@ -11,6 +11,7 @@
 #include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 
 namespace tether::klipper::host {
 
@@ -29,6 +30,17 @@ QueryEndstops::QueryEndstops(ConfigWrapper& config)
                            false, "Report on the status of each endstop");
     gcode->registerCommand("M119",
                            [this](GcodeCommand& g) { cmdQueryEndstops(g); });
+    // Upstream registers the "query_endstops/status" webhooks endpoint
+    // unconditionally (it would fail at load without the webhooks object).
+    auto whObj = printer_->lookupObject("webhooks", nullptr);
+    auto* wh = dynamic_cast<Webhooks*>(whObj.get());
+    if (!wh)
+        throw ConfigError(
+            "query_endstops requires a 'webhooks' printer object");
+    wh->registerEndpoint("query_endstops/status",
+                         [this, wh](WebRequest& req) {
+                             handleWebRequest(*wh, req);
+                         });
 }
 
 void QueryEndstops::registerEndstop(IEndstop* endstop,
@@ -58,14 +70,42 @@ void QueryEndstops::cmdQueryEndstops(GcodeCommand& gcmd)
     pendingQueries_.push_back(queryAll(printTime, responder));
 }
 
-host::Task<void> QueryEndstops::queryAll(double printTime,
-                                         IGcodeResponder* responder)
+void QueryEndstops::handleWebRequest(Webhooks& webhooks, WebRequest& req)
+{
+    // Upstream _handle_web_request runs the MCU queries synchronously
+    // (query_cmd.send blocks the reactor).  host2 queries are
+    // coroutines, so the request is deferred and completed when the
+    // query task finishes.
+    auto client = req.client();
+    // StatusValue is move-only; the WebRequest dies when handleRequest
+    // returns, so the id is deep-copied into the deferred task.
+    std::optional<StatusValue> id;
+    if (req.id().has_value())
+        id = cloneStatusValue(*req.id());
+    req.defer();
+    auto th = dynamic_cast<ToolHead*>(
+        printer_->lookupObject("toolhead", nullptr).get());
+    if (!th) {
+        webhooks.sendDeferredError(client, id, "toolhead not available");
+        return;
+    }
+    pendingQueries_.push_back(queryAllWeb(
+        th->getLastMoveTime(), webhooks, std::move(client),
+        std::move(id)));
+}
+
+Task<void> QueryEndstops::collectState(double printTime)
 {
     lastState_.clear();
     for (auto& [endstop, name] : endstops_) {
         const int value = co_await endstop->queryEndstop(printTime);
         lastState_.push_back({name, value});
     }
+    co_return;
+}
+
+std::string QueryEndstops::stateMessage() const
+{
     std::string msg;
     for (size_t i = 0; i < lastState_.size(); ++i) {
         if (i)
@@ -74,8 +114,36 @@ host::Task<void> QueryEndstops::queryAll(double printTime,
         msg += ':';
         msg += lastState_[i].second ? "TRIGGERED" : "open";
     }
+    return msg;
+}
+
+host::Task<void> QueryEndstops::queryAll(double printTime,
+                                         IGcodeResponder* responder)
+{
+    co_await collectState(printTime);
     if (responder)
-        responder->respondRaw(msg);
+        responder->respondRaw(stateMessage());
+    co_return;
+}
+
+Task<void> QueryEndstops::queryAllWeb(double printTime,
+                                      Webhooks& webhooks,
+                                      std::shared_ptr<WebhookClient> client,
+                                      std::optional<StatusValue> id)
+{
+    try {
+        co_await collectState(printTime);
+    } catch (const std::exception& e) {
+        webhooks.sendDeferredError(client, id, e.what());
+        co_return;
+    }
+    // Upstream: {name: ["open", "TRIGGERED"][not not t] for ...}
+    StatusMap result;
+    for (const auto& [name, value] : lastState_)
+        result.items[name] =
+            statusString(value ? "TRIGGERED" : "open");
+    webhooks.sendDeferredResponse(client, id,
+                                  statusObject(std::move(result)));
     co_return;
 }
 

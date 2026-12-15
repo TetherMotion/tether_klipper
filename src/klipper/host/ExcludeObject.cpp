@@ -14,6 +14,7 @@
 #include "tether/klipper/host/ModuleRegistry.hpp"
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/host/UtilityModules.hpp"
 #include "tether/klipper/klippy/JsonValue.hpp"
 
 namespace tether::klipper::host {
@@ -35,6 +36,15 @@ std::optional<std::string> optParam(GcodeCommand& gcmd,
     if (const std::string* v = gcmd.params().find(name))
         return *v;
     return std::nullopt;
+}
+
+/// Upstream printer.lookup_object('tuning_tower'): nullptr when the
+/// module isn't loaded.  Upstream guarantees the object via toolhead's
+/// default module list, so absence means it cannot be active.
+TuningTower* lookupTuningTower(Printer* printer)
+{
+    auto obj = printer->lookupObject("tuning_tower", nullptr);
+    return dynamic_cast<TuningTower*>(obj.get());
 }
 
 /// json.loads -> StatusValue (for CENTER / POLYGON params).
@@ -193,8 +203,14 @@ void ExcludeObject::registerTransform()
         return;
 
     // Upstream checks tuning_tower.is_active() and skips the transform
-    // while a tuning tower is running.  tuning_tower is not yet ported;
-    // when it lands it must expose an is_active query for this check.
+    // while a tuning tower is running.
+    if (TuningTower* tt = lookupTuningTower(printer_)) {
+        if (tt->isActive()) {
+            printer_->log("The ExcludeObject move transform is not being "
+                          "loaded due to Tuning tower being Active");
+            return;
+        }
+    }
 
     nextTransform_ = gcodeMove_->setMoveTransform(this, /*force=*/true);
     extrusionOffsets_.clear();
@@ -219,6 +235,16 @@ void ExcludeObject::unregisterTransform()
 {
     if (nextTransform_ == nullptr)
         return;
+    // Upstream: with a tuning tower active the exclude_object transform
+    // is not at the head of the chain — keep next_transform_ and report.
+    if (TuningTower* tt = lookupTuningTower(printer_)) {
+        if (tt->isActive()) {
+            printer_->log("The Exclude Object move transform was not "
+                          "unregistered because it is not at the head of "
+                          "the transform chain.");
+            return;
+        }
+    }
     // Restore the previous transform (upstream passes next_transform
     // back through set_move_transform).
     gcodeMove_->setMoveTransform(nextTransform_, /*force=*/true);

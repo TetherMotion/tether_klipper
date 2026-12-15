@@ -17,9 +17,11 @@
 #include "tether/klipper/host/BedLeveling.hpp"
 #include "tether/klipper/host/BedMesh.hpp"
 #include "tether/klipper/host/ConfigFile.hpp"
+#include "tether/klipper/host/ExcludeObject.hpp"
 #include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/GcodeMacro.hpp"
 #include "tether/klipper/host/Probe.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 
 using namespace tether::klipper;
 using namespace tether::klipper::host;
@@ -96,6 +98,12 @@ struct LevelFixture {
         f.printer->addObject(
             "configfile",
             std::make_shared<PrinterConfig>(f.printer.get()));
+        // printer.log() output (generated-points dump, faulty-region
+        // substitution notices) must be captured before klippy:connect
+        // fires inside makeToolHead.
+        f.printer->setLogSink([this](const std::string& m) {
+            logs.push_back(m);
+        });
         f.toolhead = f.makeToolHead(objects);
         f.printer->sendEvent("klippy:ready");
         f.pump(0.01);
@@ -159,7 +167,16 @@ struct LevelFixture {
         return obj ? obj->getStatus(0.) : StatusMap{};
     }
 
+    bool logHas(const std::string& needle) const
+    {
+        for (const auto& m : logs)
+            if (m.find(needle) != std::string::npos)
+                return true;
+        return false;
+    }
+
     std::string output;
+    std::vector<std::string> logs;
     HomingFixture f;
 };
 
@@ -529,4 +546,270 @@ TEST(LevelingE2E, BedMeshRejectsInvertedMeshBounds)
     f.printer->addObject(
         "configfile", std::make_shared<PrinterConfig>(f.printer.get()));
     EXPECT_THROW(f.makeToolHead({"probe", "bed_mesh"}), ConfigError);
+}
+
+// ---------------------------------------------------------------------------
+// bed_mesh — zero_reference_position / faulty regions / adaptive mesh /
+// scan overshoot coverage (KLIPPER-PLAN W4)
+// ---------------------------------------------------------------------------
+
+/// [bed_mesh] config with caller-supplied extra options inside the
+/// section (zero_reference_position, faulty_region_N_*, scan_overshoot).
+std::string bedMeshConfigWith(const std::string& extraOptions)
+{
+    return levelingConfig(
+        "[bed_mesh]\n"
+        "probe_count = 3,3\n"
+        "mesh_min = 2,2\n"
+        "mesh_max = 38,28\n" +
+        extraOptions);
+}
+
+/// Run a full BED_MESH_CALIBRATE and require clean completion.
+void calibrateMesh(LevelFixture& fx, const std::string& cmd =
+                                          "BED_MESH_CALIBRATE")
+{
+    fx.sendAndWait(cmd, "Mesh Bed Leveling Complete");
+    ASSERT_NE(fx.output.find("Mesh Bed Leveling Complete"),
+              std::string::npos)
+        << "output was: " << fx.output;
+    EXPECT_EQ(fx.output.find("!!"), std::string::npos)
+        << "output was: " << fx.output;
+}
+
+TEST(LevelingE2E, BedMeshZeroReferenceInsideMeshSetsReference)
+{
+    // zrp inside the mesh -> ZrefMode::kInMesh: no extra probe point,
+    // the mesh zero reference is set from the interpolated z value.
+    LevelFixture fx(bedMeshConfigWith("zero_reference_position = 20,15\n"),
+                    {"probe", "bed_mesh"}, &LevelFixture::registerAll);
+    EXPECT_TRUE(fx.logHas("zero_reference_position is (20.00, 15.00)"))
+        << "logs: " << [&] {
+               std::string s;
+               for (const auto& m : fx.logs)
+                   s += m + "\n";
+               return s;
+           }();
+    fx.captureOutput();
+    fx.homeAll();
+    fx.f.emu_->defaultTriggerSteps = 800;
+
+    calibrateMesh(fx);
+}
+
+TEST(LevelingE2E, BedMeshZeroReferenceOutsideMeshProbesAndOffsets)
+{
+    // zrp outside the mesh -> ZrefMode::kProbe: one extra probe point is
+    // appended and its z replaces the mesh z-offset.
+    LevelFixture fx(bedMeshConfigWith("zero_reference_position = 39,29\n"),
+                    {"probe", "bed_mesh"}, &LevelFixture::registerAll);
+    fx.captureOutput();
+    fx.homeAll();
+    fx.f.emu_->defaultTriggerSteps = 800;
+
+    calibrateMesh(fx);
+    EXPECT_TRUE(fx.logHas("z-offset replaced with probed z value"))
+        << "logs: " << [&] {
+               std::string s;
+               for (const auto& m : fx.logs)
+                   s += m + "\n";
+               return s;
+           }();
+}
+
+TEST(LevelingE2E, BedMeshZeroReferenceInFaultyRegionIsConfigError)
+{
+    // kProbe zrp inside a faulty region is rejected at generatePoints.
+    HomingFixture f(
+        bedMeshConfigWith(
+            "faulty_region_1_min = 39,29\n"
+            "faulty_region_1_max = 41,31\n"
+            "zero_reference_position = 40,30\n"),
+        &LevelFixture::registerAll);
+    f.printer->addObject(
+        "configfile", std::make_shared<PrinterConfig>(f.printer.get()));
+    EXPECT_THROW(f.makeToolHead({"probe", "bed_mesh"}), ConfigError);
+}
+
+TEST(LevelingE2E, BedMeshFaultyRegionSubstitutesAndCompletes)
+{
+    // Mesh point (20,15) sits inside the faulty region; the probe path
+    // substitutes up to four edge coordinates and probeFinalize averages
+    // their z back onto the generated point.
+    LevelFixture fx(
+        bedMeshConfigWith(
+            "faulty_region_1_min = 17,12\n"
+            "faulty_region_1_max = 23,18\n"),
+        {"probe", "bed_mesh"}, &LevelFixture::registerAll);
+    EXPECT_TRUE(fx.logHas("bed_mesh: faulty region points"))
+        << "logs: " << [&] {
+               std::string s;
+               for (const auto& m : fx.logs)
+                   s += m + "\n";
+               return s;
+           }();
+    fx.captureOutput();
+    fx.homeAll();
+    fx.f.emu_->defaultTriggerSteps = 800;
+
+    calibrateMesh(fx);
+    EXPECT_TRUE(fx.logHas("bed_mesh: Replacing value at faulty index"))
+        << "logs: " << [&] {
+               std::string s;
+               for (const auto& m : fx.logs)
+                   s += m + "\n";
+               return s;
+           }();
+}
+
+TEST(LevelingE2E, BedMeshOverlappingFaultyRegionsIsConfigError)
+{
+    HomingFixture f(
+        bedMeshConfigWith(
+            "faulty_region_1_min = 10,10\n"
+            "faulty_region_1_max = 20,20\n"
+            "faulty_region_2_min = 15,15\n"
+            "faulty_region_2_max = 25,25\n"),
+        &LevelFixture::registerAll);
+    f.printer->addObject(
+        "configfile", std::make_shared<PrinterConfig>(f.printer.get()));
+    EXPECT_THROW(f.makeToolHead({"probe", "bed_mesh"}), ConfigError);
+}
+
+TEST(LevelingE2E, BedMeshAdaptiveMeshShrinksProbeGrid)
+{
+    // ADAPTIVE=1 with an exclude_object polygon shrinks the probed area
+    // to the object bounds (+ adaptive_margin) and rescales probe_count.
+    LevelFixture fx(
+        levelingConfig(
+            "[bed_mesh]\n"
+            "probe_count = 4,4\n"
+            "mesh_min = 2,2\n"
+            "mesh_max = 38,28\n"
+            "[exclude_object]\n"),
+        {"probe", "bed_mesh", "exclude_object"},
+        [](ModuleRegistry& r) {
+            LevelFixture::registerAll(r);
+            registerExcludeObjectModule(r);
+        });
+    fx.captureOutput();
+    fx.homeAll();
+    fx.f.emu_->defaultTriggerSteps = 800;
+
+    fx.send("EXCLUDE_OBJECT_DEFINE NAME=part "
+            "POLYGON=[[10,10],[30,10],[30,20],[10,20]]");
+    fx.f.pump(0.02);
+
+    fx.sendAndWait("BED_MESH_CALIBRATE ADAPTIVE=1",
+                   "Mesh Bed Leveling Complete");
+    ASSERT_NE(fx.output.find("Mesh Bed Leveling Complete"),
+              std::string::npos)
+        << "output was: " << fx.output;
+    EXPECT_NE(fx.output.find("Adapted mesh bounds:"), std::string::npos)
+        << "output was: " << fx.output;
+    // Polygon spans x 10..30 (20/36 of mesh width) and y 10..20
+    // (10/26 of mesh height): ceil(4*0.556)=3, ceil(4*0.385)->min 3.
+    EXPECT_NE(fx.output.find("Adapted probe count: (3, 3)"),
+              std::string::npos)
+        << "output was: " << fx.output;
+    EXPECT_EQ(fx.output.find("!!"), std::string::npos)
+        << "output was: " << fx.output;
+}
+
+// -- dump_mesh helpers (bed_mesh/dump_mesh webhooks endpoint) -------------
+
+class DumpMeshClient : public WebhookClient {
+public:
+    explicit DumpMeshClient(uint64_t id) : uid_(id) {}
+    uint64_t uid() const override { return uid_; }
+    bool isClosed() const override { return false; }
+    void send(const StatusMap& data) override { sent_ = cloneStatusMap(data); }
+    void setClientInfo(const StatusMap*) override {}
+
+    uint64_t uid_;
+    StatusMap sent_;
+};
+
+const StatusMap* asStatusMap(const StatusValue& v)
+{
+    const auto* p =
+        std::get_if<std::unique_ptr<StatusMap>>(&v.data);
+    return p ? p->get() : nullptr;
+}
+
+const StatusList* asStatusList(const StatusValue& v)
+{
+    const auto* p =
+        std::get_if<std::unique_ptr<StatusList>>(&v.data);
+    return p ? p->get() : nullptr;
+}
+
+double statusNum(const StatusValue& v)
+{
+    if (const auto* d = std::get_if<double>(&v.data))
+        return *d;
+    if (const auto* i = std::get_if<int64_t>(&v.data))
+        return static_cast<double>(*i);
+    return 0.;
+}
+
+/// Call bed_mesh/dump_mesh with empty mesh_args and return the
+/// calibration dump (points/config/probe_path/rapid_path).
+StatusMap dumpMeshCalibration(LevelFixture& fx)
+{
+    auto whObj = fx.f.printer->lookupObject("webhooks", nullptr);
+    auto* wh = dynamic_cast<Webhooks*>(whObj.get());
+    EXPECT_NE(wh, nullptr);
+    auto client = std::make_shared<DumpMeshClient>(1);
+    StatusMap params;
+    params.items["mesh_args"] = statusObject(StatusMap{});
+    auto resp = wh->handleRequest(client, "bed_mesh/dump_mesh",
+                                  std::move(params), statusInt(1));
+    if (!resp.has_value()) {
+        ADD_FAILURE() << "dump_mesh returned no response";
+        return {};
+    }
+    const StatusMap* result = asStatusMap(resp->items.at("result"));
+    if (!result) {
+        ADD_FAILURE() << "dump_mesh result is not an object";
+        return {};
+    }
+    const StatusMap* calib =
+        asStatusMap(result->items.at("calibration"));
+    EXPECT_NE(calib, nullptr);
+    return calib ? cloneStatusMap(*calib) : StatusMap{};
+}
+
+TEST(LevelingE2E, BedMeshScanOvershootExtendsRapidPath)
+{
+    // scan_overshoot makes the rapid (non-sample) path overshoot the
+    // mesh edge before the first probe point and at row changes.
+    LevelFixture fx(bedMeshConfigWith("scan_overshoot = 2\n"),
+                    {"probe", "bed_mesh"}, &LevelFixture::registerAll);
+    fx.captureOutput();
+    fx.homeAll();
+    fx.f.emu_->defaultTriggerSteps = 800;
+
+    calibrateMesh(fx);
+
+    StatusMap calib = dumpMeshCalibration(fx);
+    const StatusList* rapid =
+        asStatusList(calib.items.at("rapid_path"));
+    ASSERT_NE(rapid, nullptr);
+    ASSERT_FALSE(rapid->items.empty());
+    // First rapid entry is the pre-probe overshoot move: mesh_min_x=2
+    // minus overshoot=2 -> x=0, marked is_sample=false.
+    const auto* first = asStatusList(rapid->items.front());
+    ASSERT_NE(first, nullptr);
+    ASSERT_EQ(first->items.size(), 2u);
+    const auto* pt = asStatusList(first->items[0]);
+    ASSERT_NE(pt, nullptr);
+    ASSERT_EQ(pt->items.size(), 2u);
+    EXPECT_DOUBLE_EQ(statusNum(pt->items[0]), 0.)
+        << "first rapid point should be overshot to x=0";
+    EXPECT_DOUBLE_EQ(statusNum(pt->items[1]), 2.);
+    const auto* isSample =
+        std::get_if<bool>(&first->items[1].data);
+    ASSERT_NE(isSample, nullptr);
+    EXPECT_FALSE(*isSample);
 }

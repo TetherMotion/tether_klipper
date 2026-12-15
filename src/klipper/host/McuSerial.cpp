@@ -784,6 +784,5 @@ int64_t McuSerial::getConstantInt(const std::string& name) const
     throw McuError(warnPrefix_ + "Non-integer MCU constant '" + name + "'");
 }
 
-std::string McuSerial::kconfig() const { return ""; }
 
 } // namespace tether::klipper::host

@@ -9,6 +9,8 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <variant>
@@ -28,6 +30,7 @@
 #include "tether/klipper/host/Heaters.hpp"
 #include "tether/klipper/host/MotionSupport.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/host/UtilityModules.hpp"
 
 using namespace tether::klipper;
 using namespace tether::klipper::host;
@@ -83,10 +86,13 @@ std::string config()
 }
 
 struct Fixture {
-    Fixture() : f(config())
+    explicit Fixture(
+        std::initializer_list<const char*> thExtras = {},
+        std::function<void(ModuleRegistry&)> extraModules = {})
+        : f(config(), std::move(extraModules))
     {
         registerExcludeObjectModule(f.printer->moduleRegistry());
-        toolhead = f.makeToolHead({});
+        toolhead = f.makeToolHead(thExtras);
         auto* gcode = dynamic_cast<GcodeDispatch*>(
             f.printer->lookupObject("gcode", nullptr).get());
         if (!gcode)
@@ -483,4 +489,165 @@ TEST(ExcludeObjectMoveTransform, SkipsMovesAndCompensatesExtrusion)
     EXPECT_NEAR(after[1], 30., 0.01) << "Y must reach the target";
     EXPECT_NEAR(after[3], 6., 0.01)
         << "physical E = 9 - 3mm skipped extrusion";
+}
+
+namespace {
+
+/// MoveFixture variant that also loads tuning_tower (upstream loads it
+/// via toolhead's default module list) so the is_active transform checks
+/// in exclude_object are exercised.  Needs the real extruder because
+/// TUNING_TOWER only reacts to extrusion moves.
+struct TuningFixture {
+    TuningFixture()
+        : f(moveConfig() + extruderConfig(),
+             [](ModuleRegistry& reg) {
+                 registerHeaterModules(reg);
+                 registerUtilityModules(reg);
+                 registerExcludeObjectModule(reg);
+             })
+    {
+        printer = f.printer.get();
+        gcode_ = dynamic_cast<GcodeDispatch*>(
+            printer->lookupObject("gcode", nullptr).get());
+        gcode_->registerOutputHandler(
+            [this](const std::string& m) { out.push_back(m); });
+
+        ConfigWrapper root0 = f.rootSection();
+        auto pheaters = std::dynamic_pointer_cast<PrinterHeaters>(
+            printer->loadObject(root0, "heaters"));
+        pheaters->addSensorFactory(
+            "test_sensor",
+            [](ConfigWrapper&) {
+                return std::make_shared<FakeSensor>();
+            });
+
+        // Same load order as MoveFixture; tuning_tower joins the
+        // toolhead default modules (upstream loads it after the
+        // extruder objects, before klippy:connect).
+        ConfigWrapper toolheadCfg = f.section("toolhead");
+        toolhead_ = std::make_shared<ToolHead>(toolheadCfg);
+        printer->addObject("toolhead", toolhead_);
+        ConfigWrapper root = f.rootSection();
+        for (const char* name : {"gcode_move", "homing"})
+            if (printer->moduleRegistry().hasModule(name))
+                printer->loadObject(root, name);
+        addPrinterObjectsExtruder(root);
+        if (printer->moduleRegistry().hasModule("tuning_tower"))
+            printer->loadObject(root, "tuning_tower");
+        auto obj = printer->loadObject(root, "exclude_object");
+        exclude_ = dynamic_cast<ExcludeObject*>(obj.get());
+        excludeObj_ = obj;
+
+        f.connectPrinter();
+        printer->sendEvent("klippy:ready");
+        f.pump(0.01);
+
+        tower_ = dynamic_cast<TuningTower*>(
+            printer->lookupObject("tuning_tower", nullptr).get());
+        gcodeMove_ = dynamic_cast<GCodeMove*>(
+            printer->lookupObject("gcode_move", nullptr).get());
+        if (!tower_ || !gcodeMove_ || !exclude_)
+            throw std::runtime_error("tuning/exclude fixture objects "
+                                     "missing");
+    }
+
+    void send(const std::string& cmd)
+    {
+        gcode_->processCommands({cmd}, false);
+    }
+
+    HomingFixture f;
+    Printer* printer = nullptr;
+    GcodeDispatch* gcode_ = nullptr;
+    std::shared_ptr<ToolHead> toolhead_;
+    std::shared_ptr<PrinterObject> excludeObj_;
+    ExcludeObject* exclude_ = nullptr;
+    TuningTower* tower_ = nullptr;
+    GCodeMove* gcodeMove_ = nullptr;
+    std::vector<std::string> out;
+    std::vector<std::string> logs;
+};
+
+} // namespace
+
+TEST(ExcludeObjectTuningTower, ActiveTowerSkipsTransformRegistration)
+{
+    TuningFixture fx;
+    fx.printer->setLogSink(
+        [&fx](const std::string& m) { fx.logs.push_back(m); });
+
+    // Upstream tuning_tower.is_active() becomes true once TUNING_TOWER
+    // installs its transform.
+    fx.send("TUNING_TOWER COMMAND=ECHO PARAMETER=X FACTOR=1 START=0");
+    ASSERT_TRUE(fx.tower_->isActive());
+    EXPECT_EQ(fx.gcodeMove_->moveTransform(),
+              static_cast<MoveTransform*>(fx.tower_));
+
+    // Excluding still works logically (respond + excluded set) but the
+    // move transform is NOT installed while the tower is active.
+    fx.send("EXCLUDE_OBJECT_DEFINE NAME=part1 CENTER=0,0,0");
+    fx.send("EXCLUDE_OBJECT NAME=part1");
+    EXPECT_EQ(fx.gcodeMove_->moveTransform(),
+              static_cast<MoveTransform*>(fx.tower_));
+    bool sawSkipLog = false;
+    for (const auto& m : fx.logs)
+        if (m.find("not being loaded due to Tuning tower") !=
+            std::string::npos)
+            sawSkipLog = true;
+    EXPECT_TRUE(sawSkipLog);
+}
+
+TEST(ExcludeObjectTuningTower, UnregisterSkippedWhileTowerActive)
+{
+    TuningFixture fx;
+    fx.printer->setLogSink(
+        [&fx](const std::string& m) { fx.logs.push_back(m); });
+
+    // Register the exclude transform first (tower inactive).
+    fx.send("EXCLUDE_OBJECT_DEFINE NAME=part1 CENTER=0,0,0");
+    fx.send("EXCLUDE_OBJECT NAME=part1");
+    EXPECT_EQ(fx.gcodeMove_->moveTransform(),
+              static_cast<MoveTransform*>(fx.exclude_));
+
+    // Tower takes over the transform head; its normal_transform is the
+    // exclude_object transform.
+    fx.send("TUNING_TOWER COMMAND=ECHO PARAMETER=X FACTOR=1 START=0");
+    ASSERT_TRUE(fx.tower_->isActive());
+    EXPECT_EQ(fx.gcodeMove_->moveTransform(),
+              static_cast<MoveTransform*>(fx.tower_));
+
+    // Upstream _unregister_transform refuses while the tower is active:
+    // next_transform_ is kept (stale) and the transform head is
+    // untouched.
+    fx.send("EXCLUDE_OBJECT_DEFINE RESET=1");
+    EXPECT_EQ(fx.gcodeMove_->moveTransform(),
+              static_cast<MoveTransform*>(fx.tower_));
+    bool sawKeepLog = false;
+    for (const auto& m : fx.logs)
+        if (m.find("was not unregistered because it is not at the head") !=
+            std::string::npos)
+            sawKeepLog = true;
+    EXPECT_TRUE(sawKeepLog);
+
+    // A second TUNING_TOWER ends the previous test and starts a new
+    // one; the tower stays the transform head.
+    fx.send("TUNING_TOWER COMMAND=ECHO PARAMETER=Y FACTOR=1 START=0");
+    ASSERT_TRUE(fx.tower_->isActive());
+    EXPECT_EQ(fx.gcodeMove_->moveTransform(),
+              static_cast<MoveTransform*>(fx.tower_));
+
+    // Drive an extrusion move at a lower Z to trigger end_test
+    // (upstream: new z < last_z - CANCEL_Z_DELTA ends the test and
+    // restores the captured normal_transform = exclude_object).
+    fx.toolhead_->setPosition({0., 0., 0., 0.}, "xyz");
+    fx.send("G1 Z5 E1 F3000");
+    fx.send("G1 Z1 E2 F3000");
+    EXPECT_FALSE(fx.tower_->isActive());
+    EXPECT_EQ(fx.gcodeMove_->moveTransform(),
+              static_cast<MoveTransform*>(fx.exclude_));
+
+    // Now the tower is inactive, so RESET unregisters for real and the
+    // head returns to the toolhead.
+    fx.send("EXCLUDE_OBJECT_DEFINE RESET=1");
+    EXPECT_EQ(fx.gcodeMove_->moveTransform(), fx.toolhead_.get());
 }

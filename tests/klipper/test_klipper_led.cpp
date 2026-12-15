@@ -297,13 +297,16 @@ TEST(KlipperLedPwm, RequiresAtLeastOnePin)
     EXPECT_THROW(f.load("led lamp1"), ConfigError);
 }
 
-// TODO(KLIPPY-066): disabled pending wire-format/runtime fixes.
-TEST(KlipperLedPwm, DISABLED_SetLedUpdatesPwmPins)
+TEST(KlipperLedPwm, SetLedUpdatesPwmPins)
 {
+    // hardware_pwm=True selects the MCU_pwm hardware path
+    // (config_pwm_out/queue_pwm_out); the default False is upstream's
+    // software-PWM path (config_digital_out/set_digital_out_pwm_cycle).
     Fixture f("[led lamp1]\n"
               "red_pin = PA1\n"
               "green_pin = PA2\n"
               "blue_pin = PA3\n"
+              "hardware_pwm = True\n"
               "initial_RED = 0.5\n");
     f.connectMcu();
     auto obj = f.load("led lamp1");
@@ -339,12 +342,13 @@ TEST(KlipperLedPwm, DISABLED_SetLedUpdatesPwmPins)
     EXPECT_DOUBLE_EQ(std::get<double>(color->items[1].data), 0.25);
 }
 
-// TODO(KLIPPY-066): disabled pending wire-format/runtime fixes.
-TEST(KlipperLedPwm, DISABLED_SetLedIndexAndTransmit)
+TEST(KlipperLedPwm, SetLedIndexAndTransmit)
 {
     // Two LEDs share the helper? No — [led] is always 1 LED; INDEX is
     // only meaningful for chain_count>1 modules.  Here INDEX=2 must be
-    // rejected (maxval=led_count=1) via the mux error path.
+    // rejected (maxval=led_count=1): upstream gcmd.get_int raises a
+    // command error, _process_commands emits '!!' and rethrows when
+    // need_ack=False.
     Fixture f("[led lamp1]\nred_pin = PA1\n");
     f.connectMcu();
     f.load("led lamp1");
@@ -353,8 +357,12 @@ TEST(KlipperLedPwm, DISABLED_SetLedIndexAndTransmit)
     std::vector<std::string> output;
     f.gcode()->registerOutputHandler(
         [&output](const std::string& m) { output.push_back(m); });
-    f.gcode()->processCommands({"SET_LED LED=lamp1 INDEX=2 RED=1 SYNC=0"},
-                               false);
+    try {
+        f.gcode()->processCommands(
+            {"SET_LED LED=lamp1 INDEX=2 RED=1 SYNC=0"}, false);
+        FAIL() << "expected CommandError";
+    } catch (const CommandError&) {
+    }
     bool sawError = false;
     for (const auto& m : output)
         if (m.find("Error") != std::string::npos)
@@ -415,8 +423,7 @@ TEST(KlipperNeopixel, ConfigAndInitialTransmit)
     EXPECT_FALSE(f.neopixelSends.empty());
 }
 
-// TODO(KLIPPY-066): disabled pending wire-format/runtime fixes.
-TEST(KlipperNeopixel, DISABLED_SetLedDiffTransmit)
+TEST(KlipperNeopixel, SetLedDiffTransmit)
 {
     Fixture f("[neopixel strip1]\n"
               "pin = PA2\n"
@@ -440,15 +447,17 @@ TEST(KlipperNeopixel, DISABLED_SetLedDiffTransmit)
         },
         2000));
 
-    // GRB order: byte0=green(0.5->128), byte1=red(1->255), byte2=blue(0).
+    // Upstream send_data only transmits CHANGED framebuffer bytes:
+    // blue stays 0 (unchanged from the all-zero initial frame), so the
+    // GRB diff batches positions 0..1 into a single 2-byte update.
+    // GRB order: byte0=green(0.5->128), byte1=red(1->255).
     ASSERT_FALSE(f.neopixelUpdates.empty());
     const auto& last = f.neopixelUpdates.back();
     ASSERT_EQ(last.size(), 3u);
     const auto bytes = paramBytes(last[2]);
-    ASSERT_EQ(bytes.size(), 3u);
+    ASSERT_EQ(bytes.size(), 2u);
     EXPECT_EQ(bytes[0], 128); // green
     EXPECT_EQ(bytes[1], 255); // red
-    EXPECT_EQ(bytes[2], 0);   // blue
 }
 
 TEST(KlipperNeopixel, ColorOrderValidation)

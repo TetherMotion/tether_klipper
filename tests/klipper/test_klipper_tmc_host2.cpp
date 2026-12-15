@@ -19,6 +19,7 @@
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/Errors.hpp"
 #include "tether/klipper/host/GcodeDispatch.hpp"
+#include "tether/klipper/host/MotionSupport.hpp"
 #include "tether/klipper/host/ModuleRegistry.hpp"
 #include "tether/klipper/host/Mcu.hpp"
 #include "tether/klipper/host/Printer.hpp"
@@ -61,7 +62,7 @@ public:
     }
     Task<uint32_t> getRegister(std::string) override
     {
-        co_return 0;
+        co_return readValue_;
     }
     Task<void> setRegister(std::string regName, uint32_t value,
                            std::optional<double>) override
@@ -74,6 +75,8 @@ public:
         return 12000000.;
     }
     Mcu* getMcu() override { return nullptr; }
+
+    void setReadValue(uint32_t v) { readValue_ = v; }
 
     const std::vector<std::pair<std::string, uint32_t>>& setCalls() const
     {
@@ -88,6 +91,7 @@ private:
         {"SGCSCONF", 0xC},    {"DRVCONF", 0xE},
     };
     std::string name_ = "stepper_x";
+    uint32_t readValue_ = 0;
     std::vector<std::pair<std::string, uint32_t>> setCalls_;
 };
 
@@ -376,6 +380,161 @@ TEST(TmcModuleTest, DriversRegisteredAsPrefixModules) {
         EXPECT_EQ(e->kind, ModuleKind::PrefixRequired) << name;
         EXPECT_NE(e->loadConfigPrefix, nullptr) << name;
     }
+}
+
+// ---------------------------------------------------------------------------
+// TMCCommandHelper gcode commands (INIT_TMC / SET_TMC_FIELD /
+// SET_TMC_CURRENT / DUMP_TMC) driven through GcodeDispatch against a
+// FakeTmcDevice — no MCU traffic required.
+// ---------------------------------------------------------------------------
+
+/// fakeFields() plus DRV_STATUS: a readable register for DUMP_TMC.
+/// sg_result also activates the stallguard mux endpoint, which is why
+/// the fixture registers the webhooks object.
+AllFields cmdFields()
+{
+    AllFields f = fakeFields();
+    f["DRV_STATUS"] = {{"sg_result", 0x3ff}, {"cs_actual", 0x1f << 16}};
+    return f;
+}
+
+struct TmcCmdFixture {
+    TmcCmdFixture()
+    {
+        printer = std::make_unique<Printer>(reactor, args);
+        addEarlyPrinterObjects(*printer);
+        addEarlyPrinterObjectsWebhooks(*printer);
+        registerMotionSupportModules(printer->moduleRegistry());
+
+        fc = ConfigFileReader::buildFileconfig(
+            "[stepper_enable]\n"
+            "\n"
+            "[stepper_x]\n"
+            "microsteps = 16\n"
+            "\n"
+            "[tmc2209 stepper_x]\n"
+            "run_current = 0.7\n",
+            "test");
+        tracking = std::make_shared<ConfigAccessTracking>();
+        cfg = std::make_unique<ConfigWrapper>(printer.get(), &fc, tracking,
+                                              "tmc2209 stepper_x");
+        dev = std::make_unique<FakeTmcDevice>(cmdFields());
+        current = std::make_unique<Tmc2130CurrentHelper>(*cfg, *dev,
+                                                         dev->fields());
+        helper = std::make_unique<TmcCommandHelper>(*cfg, *dev, *current);
+        helper->setupRegisterDump({"DRV_STATUS"});
+
+        gcode = dynamic_cast<GcodeDispatch*>(
+            printer->lookupObject("gcode", nullptr).get());
+        if (!gcode)
+            throw std::runtime_error("gcode object missing");
+        gcode->registerOutputHandler(
+            [this](const std::string& m) { output += m; });
+        printer->sendEvent("klippy:ready");
+    }
+
+    void send(const std::string& cmd)
+    {
+        gcode->processCommands({cmd}, false);
+    }
+
+    bool wroteRegister(const std::string& regName) const
+    {
+        for (const auto& [r, v] : dev->setCalls())
+            if (r == regName)
+                return true;
+        return false;
+    }
+
+    Reactor reactor;
+    StartArgs args;
+    std::unique_ptr<Printer> printer;
+    ConfigFile fc;
+    std::shared_ptr<ConfigAccessTracking> tracking;
+    std::unique_ptr<ConfigWrapper> cfg;
+    std::unique_ptr<FakeTmcDevice> dev;
+    std::unique_ptr<Tmc2130CurrentHelper> current;
+    std::unique_ptr<TmcCommandHelper> helper;
+    GcodeDispatch* gcode = nullptr;
+    std::string output;
+};
+
+TEST(TmcCommandHelperTest, SetTmcFieldWritesRegister) {
+    TmcCmdFixture fx;
+    fx.send("SET_TMC_FIELD STEPPER=stepper_x FIELD=IHOLD VALUE=5");
+    ASSERT_FALSE(fx.dev->setCalls().empty());
+    const auto& [reg, val] = fx.dev->setCalls().back();
+    EXPECT_EQ(reg, "IHOLD_IRUN");
+    // ihold occupies bits 0-4 of IHOLD_IRUN.
+    EXPECT_EQ(val & 0x1f, 5u);
+}
+
+TEST(TmcCommandHelperTest, SetTmcFieldValidatesArguments) {
+    TmcCmdFixture fx;
+    EXPECT_THROW(
+        fx.send("SET_TMC_FIELD STEPPER=stepper_x FIELD=NOSUCH VALUE=1"),
+        CommandError);
+    EXPECT_THROW(
+        fx.send("SET_TMC_FIELD STEPPER=stepper_x FIELD=IHOLD"),
+        CommandError);
+    EXPECT_THROW(fx.send("SET_TMC_FIELD STEPPER=stepper_x FIELD=IHOLD "
+                         "VALUE=1 VELOCITY=2"),
+                 CommandError);
+    EXPECT_TRUE(fx.dev->setCalls().empty());
+}
+
+TEST(TmcCommandHelperTest, InitTmcWritesCachedRegisters) {
+    TmcCmdFixture fx;
+    const size_t before = fx.dev->setCalls().size();
+    fx.send("INIT_TMC STEPPER=stepper_x");
+    // initRegisters writes every register in the fields cache — the
+    // current/microstep helpers populated CHOPCONF + IHOLD_IRUN.
+    EXPECT_GT(fx.dev->setCalls().size(), before);
+    EXPECT_TRUE(fx.wroteRegister("IHOLD_IRUN"));
+    EXPECT_TRUE(fx.wroteRegister("CHOPCONF"));
+}
+
+TEST(TmcCommandHelperTest, SetTmcCurrentWritesRunRegister) {
+    TmcCmdFixture fx;
+    fx.send("SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.7");
+    EXPECT_NE(fx.output.find("Run Current: 0.70A"), std::string::npos)
+        << "output was: " << fx.output;
+    EXPECT_TRUE(fx.wroteRegister("IHOLD_IRUN"));
+}
+
+TEST(TmcCommandHelperTest, DumpTmcListsRegistersAndQueries) {
+    TmcCmdFixture fx;
+    fx.dev->setReadValue(0x0000ffff);
+    fx.send("DUMP_TMC STEPPER=stepper_x");
+    EXPECT_NE(fx.output.find("Write-only registers"),
+              std::string::npos)
+        << "output was: " << fx.output;
+    EXPECT_NE(fx.output.find("Queried registers"), std::string::npos)
+        << "output was: " << fx.output;
+    // DRV_STATUS read returns 0xffff: sg_result (mask 0x3ff) decodes
+    // to 1023, cs_actual (bits 16-20) decodes to 0 and is omitted.
+    EXPECT_NE(fx.output.find("DRV_STATUS: 0000ffff sg_result=1023"),
+              std::string::npos)
+        << "output was: " << fx.output;
+}
+
+TEST(TmcCommandHelperTest, DumpTmcRegisterParamWriteOnly) {
+    TmcCmdFixture fx;
+    fx.send("DUMP_TMC STEPPER=stepper_x REGISTER=IHOLD_IRUN");
+    EXPECT_NE(fx.output.find("IHOLD_IRUN:"), std::string::npos)
+        << "output was: " << fx.output;
+    EXPECT_EQ(fx.output.find("Queried registers"), std::string::npos)
+        << "output was: " << fx.output;
+}
+
+TEST(TmcCommandHelperTest, DumpTmcUnknownRegisterReportsError) {
+    TmcCmdFixture fx;
+    fx.send("DUMP_TMC STEPPER=stepper_x REGISTER=NOSUCH");
+    EXPECT_NE(fx.output.find("!!"), std::string::npos)
+        << "output was: " << fx.output;
+    EXPECT_NE(fx.output.find("Unknown register name 'NOSUCH'"),
+              std::string::npos)
+        << "output was: " << fx.output;
 }
 
 } // namespace

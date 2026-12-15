@@ -1739,9 +1739,9 @@ std::pair<bool, std::string> PrinterSensorCombined::stats(
 
 const char* defaultTemperatureSensorsConfig()
 {
-    // Upstream klippy/extras/temperature_sensors.cfg with the i2c /
-    // environment-sensor module sections removed (bme280, ds18b20,
-    // htu21d, sht3x, aht10, lm75 are KLIPPY-063 scope and not ported).
+    // Upstream klippy/extras/temperature_sensors.cfg verbatim: the
+    // environment-sensor module sections only register sensor factories
+    // (KLIPPY-063), so they load without i2c/spi configuration.
     return R"CFG(# This file loads the default temperature sensors.
 
 ########################################
@@ -1751,6 +1751,23 @@ const char* defaultTemperatureSensorsConfig()
 # Load "PT1000", "PT100 INA826", "AD595", "AD597", "AD8494", "AD8495",
 # "AD8496", and "AD8497" sensors
 [adc_temperature]
+
+# Load "BME280" sensor
+[bme280]
+
+# Load "DS18B20" sensor
+[ds18b20]
+
+# Load "SI7013", "SI7020", "SI7021", "SHT21", and "HTU21D" sensors
+[htu21d]
+
+[sht3x]
+
+# Load "AHT10"
+[aht10]
+
+# Load "LM75" sensor
+[lm75]
 
 # Load "MAX6675", "MAX31855", "MAX31856", and "MAX31865" sensors
 [spi_temperature]

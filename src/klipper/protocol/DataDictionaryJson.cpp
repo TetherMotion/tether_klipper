@@ -25,6 +25,8 @@ std::string DataDictionary::toJson() const {
     doc["version"] = version_;
     doc["build_versions"] = buildVersions_;
     doc["license"] = license_;
+    if (kconfig_)
+        doc["kconfig"] = *kconfig_;
 
     // operator[] auto-converts null to object_t on first key access.
     for (const auto& [id, e] : messages_) {
@@ -85,6 +87,10 @@ bool DataDictionary::fromJson(std::string_view json) {
     version_ = getString("version");
     buildVersions_ = getString("build_versions");
     license_ = getString("license");
+    if (doc.contains("kconfig")) {
+        if (auto* s = doc["kconfig"].get_if<std::string>())
+            kconfig_ = *s;
+    }
 
     auto loadMsgMap = [&](const char* key, MessageDirection dir) {
         if (!doc.contains(key)) return;

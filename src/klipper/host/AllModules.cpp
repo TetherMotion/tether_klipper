@@ -12,9 +12,11 @@
 #include "tether/klipper/host/AdcSensorModules.hpp"
 #include "tether/klipper/host/AdvancedProbes.hpp"
 #include "tether/klipper/host/AioExecutor.hpp"
+#include "tether/klipper/host/AxisTwistCompensation.hpp"
 #include "tether/klipper/host/BedLeveling.hpp"
 #include "tether/klipper/host/BedMesh.hpp"
 #include "tether/klipper/host/Buttons.hpp"
+#include "tether/klipper/host/DeltaCalibrate.hpp"
 #include "tether/klipper/host/DisplayModules.hpp"
 #include "tether/klipper/host/DisplayStatus.hpp"
 #include "tether/klipper/host/EndstopPhase.hpp"
@@ -24,6 +26,7 @@
 #include "tether/klipper/host/FilamentSensors.hpp"
 #include "tether/klipper/host/FirmwareRetraction.hpp"
 #include "tether/klipper/host/GcodeArcs.hpp"
+#include "tether/klipper/host/GcodeButton.hpp"
 #include "tether/klipper/host/GcodeMacro.hpp"
 #include "tether/klipper/host/GcodeMove.hpp"
 #include "tether/klipper/host/HeaterModules.hpp"
@@ -41,10 +44,12 @@
 #include "tether/klipper/host/Pins.hpp"
 #include "tether/klipper/host/PrintStats.hpp"
 #include "tether/klipper/host/Probe.hpp"
+#include "tether/klipper/host/Respond.hpp"
 #include "tether/klipper/host/SafeZHome.hpp"
 #include "tether/klipper/host/TmcDriver.hpp"
 #include "tether/klipper/host/UtilityModules.hpp"
 #include "tether/klipper/host/VirtualSdcard.hpp"
+#include "tether/klipper/host/ZThermalAdjust.hpp"
 
 namespace tether::klipper::host {
 
@@ -68,6 +73,11 @@ void registerAllKlipperModules(ModuleRegistry& registry)
     // KLIPPY-065 advanced probes: bltouch, smart_effector, load_cell,
     // load_cell_probe, probe_eddy_current, angle.
     registerAdvancedProbeModules(registry);
+    registerAxisTwistCompensationModule(registry);
+    registerDeltaCalibrateModule(registry);
+    // [z_thermal_adjust] — frame thermal expansion compensation via a
+    // gcode_move transform fed by a temperature sensor.
+    registerZThermalAdjustModule(registry);
     registerBedMeshModule(registry);
     registerBedLevelingModules(registry);
     registerSafeZHomeModule(registry);
@@ -82,6 +92,8 @@ void registerAllKlipperModules(ModuleRegistry& registry)
     registerGcodeArcsModule(registry);
     registerGcodeMacroModule(registry);
     registerFirmwareRetractionModule(registry);
+    // M118/RESPOND host-output commands (when_not_ready upstream).
+    registerRespondModule(registry);
 
     // Print lifecycle.
     registerAioExecutorModule(registry);
@@ -112,6 +124,8 @@ void registerAllKlipperModules(ModuleRegistry& registry)
     // registerFilamentSensorModules pulls in 'buttons' itself.
     registerFilamentSensorModules(registry);
     registerPalette2Module(registry);
+    // [gcode_button NAME] — needs 'buttons' + 'gcode_macro' at load time.
+    registerGcodeButtonModule(registry);
 
     // TMC stepper drivers + current-control DACs (KLIPPY-062).
     registerTmc2130Module(registry);

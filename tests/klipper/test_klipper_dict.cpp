@@ -88,6 +88,7 @@ TEST(KlipperDataDictionary, JsonRoundTrip) {
     dict.setVersion("1.0");
     dict.setApp("test_app");
     dict.setBuildVersions("build1");
+    dict.setKconfig("CONFIG_KLIPPER=y\nCONFIG_AVR_ATMEGA2560=y\n");
     dict.addCommand("test_cmd val=%u");
     dict.addResponse("test_resp result=%u");
     dict.addConstant("MY_CONST", 42);
@@ -100,11 +101,26 @@ TEST(KlipperDataDictionary, JsonRoundTrip) {
     ASSERT_TRUE(dict2.fromJson(json));
     EXPECT_EQ(dict2.version(), "1.0");
     EXPECT_EQ(dict2.app(), "test_app");
+    ASSERT_TRUE(dict2.kconfig().has_value());
+    EXPECT_EQ(*dict2.kconfig(),
+              "CONFIG_KLIPPER=y\nCONFIG_AVR_ATMEGA2560=y\n");
 
     auto cmd = dict2.lookupCommand("test_cmd val=%u");
     ASSERT_TRUE(cmd.has_value());
     auto resp = dict2.lookupResponse("test_resp result=%u");
     ASSERT_TRUE(resp.has_value());
+}
+
+TEST(KlipperDataDictionary, KconfigAbsentIsNullopt) {
+    // Real firmware dictionaries always carry "kconfig" (a defconfig
+    // string); dictionaries without the key must parse as absent —
+    // upstream msgproto kconfig defaults to None.
+    std::string json = R"({"app":"Klipper","version":"v1",
+        "commands":{"get_clock":5},"responses":{},"output":{},
+        "config":{},"enumerations":{}})";
+    DataDictionary dict;
+    ASSERT_TRUE(dict.fromJson(json));
+    EXPECT_FALSE(dict.kconfig().has_value());
 }
 
 TEST(KlipperDataDictionary, WireBlobRoundTrip) {

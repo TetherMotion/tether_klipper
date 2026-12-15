@@ -10,8 +10,9 @@
  * bus.py itself is already covered by McuSpi.hpp/McuI2c.hpp
  * (MCU_SPI/McuSpi, MCU_SPI_from_config/mcuSpiFromConfig,
  * resolve_bus_name/resolveBusName, MCU_I2C/McuI2c,
- * MCU_I2C_from_config/mcuI2cFromConfig); its MCU_bus_digital_out helper
- * has no host2 consumer yet and is intentionally not duplicated.
+ * MCU_I2C_from_config/mcuI2cFromConfig). Its MCU_bus_digital_out helper
+ * is ported locally as BusDigitalOut inside display/LcdChips.cpp (the
+ * only upstream consumer is the parallel-lcd bus path).
  */
 
 #include <cstdint>

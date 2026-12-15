@@ -29,6 +29,7 @@ namespace tether::klipper::host {
 class ConfigFile;
 class PrinterConfig;
 class ModuleRegistry;
+struct ProbeResult;
 
 /// Upstream klippy.py start_args keys (subset needed by host2).
 struct StartArgs {
@@ -141,8 +142,13 @@ public:
      */
     void readConfig();
 
-    /** The 'configfile' printer object (valid after readConfig()). */
-    std::shared_ptr<PrinterConfig> configObject() const { return config_; }
+    /**
+     * The 'configfile' printer object.  Set by readConfig(); falls back
+     * to the object registry so manually assembled printers (tests,
+     * embedders that addObject("configfile", ...) directly) resolve it
+     * too — matching upstream lookup_object('configfile').
+     */
+    std::shared_ptr<PrinterConfig> configObject() const;
 
     /// Module registry used by loadObject.
     ModuleRegistry& moduleRegistry() { return registry_; }
@@ -171,6 +177,19 @@ public:
     void sendEventWhile(const std::string& event,
                         const std::function<bool()>& continueWhile,
                         const EventArgs& args = {});
+
+    /**
+     * Upstream `probe:update_results` handlers may mutate the live
+     * ProbeResult list in place (axis_twist_compensation rewrites bed_z
+     * before the result is reported).  StatusValue EventArgs cannot
+     * carry mutable C++ objects, so probed results are offered to
+     * adjusters in registration order before the event snapshot is
+     * built and before callers consume them — matching upstream's
+     * post-dispatch state.
+     */
+    void addProbeResultAdjuster(
+        std::function<void(std::vector<ProbeResult>&)> adjuster);
+    void applyProbeResultAdjusters(std::vector<ProbeResult>& results) const;
 
     /// Upstream _set_state: replace startup/ready state message and apply
     /// the debuginput error_exit rule. Public for the host composition
@@ -260,6 +279,8 @@ private:
 
     std::unordered_map<std::string, std::vector<EventCallback>> eventHandlers_;
     std::vector<std::pair<int, ObjectProvider>> objectProviders_;
+    std::vector<std::function<void(std::vector<ProbeResult>&)>>
+        probeResultAdjusters_;
 
     std::string stateMessage_;
     bool inShutdown_ = false;

@@ -15,10 +15,12 @@
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/DisplayModules.hpp"
 #include "tether/klipper/host/DisplayStatus.hpp"
+#include "tether/klipper/host/Errors.hpp"
 #include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/GcodeMacro.hpp"
 #include "tether/klipper/host/ModuleRegistry.hpp"
 #include "tether/klipper/host/Printer.hpp"
+#include "tether/klipper/host/PrinterObject.hpp"
 #include "tether/klipper/host/Reactor.hpp"
 
 #include <deque>
@@ -166,6 +168,23 @@ public:
     int encoderSteps_ = 0;
 };
 
+/// Minimal stand-in for upstream's always-loaded idle_timeout default
+/// module (toolhead.add_printer_objects loads it unconditionally).
+/// menu.cfg enable templates do unguarded `printer.idle_timeout.state`
+/// access, which raises UndefinedError upstream when the object is
+/// missing — exactly what the real jinja2cpp port does.
+class StubIdleTimeout : public PrinterObject {
+public:
+    explicit StubIdleTimeout(Printer* p) : PrinterObject(p) {}
+    bool hasGetStatus() const override { return true; }
+    StatusMap getStatus(double /*eventtime*/) override
+    {
+        StatusMap st;
+        st.items["state"] = statusString("Ready");
+        return st;
+    }
+};
+
 // -- Fixture -------------------------------------------------------------------
 
 struct Fixture {
@@ -273,8 +292,7 @@ TEST(KlipperDisplay, KlippyReadyInitializesChipAndDraws)
     EXPECT_FALSE(chip->texts.empty());
 }
 
-// TODO(KLIPPY-066): disabled pending wire-format/runtime fixes.
-TEST(KlipperDisplay, DISABLED_SetDisplayGroupMuxCommand)
+TEST(KlipperDisplay, SetDisplayGroupMuxCommand)
 {
     Fixture f;
     FakeLcdChip* chip = nullptr;
@@ -301,19 +319,30 @@ TEST(KlipperDisplay, DISABLED_SetDisplayGroupMuxCommand)
     pump(f.reactor, 0.8);
     EXPECT_GT(chip->drawCalls, drawsBefore - 1);
 
-    // Unknown group -> upstream-style command error.
+    // Unknown group -> upstream-style command error.  Upstream
+    // _process_commands rethrows command errors when need_ack=False
+    // after emitting the '!!' response (same as gcode.py).
     f.output.clear();
-    gcode->processCommands({"SET_DISPLAY_GROUP GROUP=bogus_group"}, false);
+    try {
+        gcode->processCommands({"SET_DISPLAY_GROUP GROUP=bogus_group"},
+                               false);
+        FAIL() << "expected CommandError";
+    } catch (const CommandError&) {
+    }
     ASSERT_FALSE(f.output.empty());
     EXPECT_NE(f.output.front().find("!!"), std::string::npos);
     EXPECT_NE(f.output.front().find("Unknown display_data group"),
               std::string::npos);
 }
 
-// TODO(KLIPPY-066): disabled pending wire-format/runtime fixes.
-TEST(KlipperDisplay, DISABLED_MenuKeysDriveMenuNavigation)
+TEST(KlipperDisplay, MenuKeysDriveMenuNavigation)
 {
     Fixture f;
+    // menu.cfg __main enable templates access printer.idle_timeout
+    // unguarded; upstream guarantees the object via toolhead's default
+    // module list, so the fixture provides the equivalent stub.
+    f.printer.addObject(
+        "idle_timeout", std::make_shared<StubIdleTimeout>(&f.printer));
     FakeLcdChip* chip = nullptr;
     auto lcd = f.makeLcd(
         "[display]\n"
@@ -345,9 +374,18 @@ TEST(KlipperDisplay, DISABLED_MenuKeysDriveMenuNavigation)
     ASSERT_NE(menu, nullptr);
     EXPECT_FALSE(menu->isRunning());
 
-    // Encoder CW -> 'up' key -> menu enters and draws its root container.
+    // Upstream key_event: only click/long_click start the menu
+    // (_click_callback -> begin).  Encoder keys are gated on
+    // self.running, so a click must come first.
+    auto clickIt = f.buttons->buttonsCbs_.find("PA6");
+    ASSERT_NE(clickIt, f.buttons->buttonsCbs_.end());
     const double et = f.reactor.monotonic();
-    f.buttons->cwCb_(et);
+    clickIt->second(et, 1);        // press
+    clickIt->second(et + 0.01, 0); // release -> 'click' key
+    EXPECT_TRUE(menu->isRunning());
+
+    // Encoder CW -> 'up' key -> navigates within the running menu.
+    f.buttons->cwCb_(f.reactor.monotonic());
     EXPECT_TRUE(menu->isRunning());
 
     f.output.clear();

@@ -500,9 +500,9 @@ void PrinterHeaters::loadDefaultSensors()
     haveLoadSensors_ = true;
     // Upstream reads klippy/extras/temperature_sensors.cfg via
     // configfile.read_config and load_object's every section.  Tether
-    // embeds the equivalent file (only the KLIPPY-040 sensor modules —
-    // bme280/ds18b20/htu21d/sht3x/aht10/lm75 are not yet ported and are
-    // omitted; see the file header comment in TemperatureModules.cpp).
+    // embeds the equivalent file verbatim (the environment-sensor
+    // modules only register sensor factories; see the comment in
+    // TemperatureModules.cpp).
     ConfigFile fc = ConfigFileReader::buildFileconfig(
         defaultTemperatureSensorsConfig(), "temperature_sensors.cfg");
     ConfigFile* stored_fc = &fc;
@@ -517,8 +517,28 @@ void PrinterHeaters::loadDefaultSensors()
     ConfigWrapper dconfig(printer_, stored_fc, tracking, "",
                           printer_->configObject().get());
     try {
-        for (auto& c : dconfig.getPrefixSections(""))
-            printer_->loadObject(dconfig, c.getName());
+        for (auto& c : dconfig.getPrefixSections("")) {
+            // Mirror Printer::loadObjectImpl's module resolution: skip
+            // sections whose module is not registered in this host
+            // (upstream only reaches this point when the extras/*.py
+            // file exists; unregistered here means not compiled in).
+            const std::string sectionName = c.getName();
+            const auto sp = sectionName.find(' ');
+            const std::string moduleName =
+                sp == std::string::npos
+                    ? sectionName
+                    : sectionName.substr(0, sp);
+            const ModuleRegistry::Entry* mod =
+                printer_->moduleRegistry().find(moduleName);
+            if (!mod)
+                continue;
+            const auto& factory =
+                sp != std::string::npos ? mod->loadConfigPrefix
+                                        : mod->loadConfig;
+            if (!factory)
+                continue;
+            printer_->loadObject(dconfig, sectionName);
+        }
     } catch (const ConfigError&) {
         throw ConfigError("Cannot load config 'temperature_sensors.cfg'");
     }

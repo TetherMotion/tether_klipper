@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,8 +39,12 @@ class UdsConnection;
 // ============================================================================
 
 struct Subscription {
-    /**@brief Objects and fields the subscriber wants (empty = all). */
-    std::map<std::string, std::vector<std::string>> objects;
+    /**@brief Objects and fields the subscriber wants.
+     *  nullopt = all fields (upstream objects value null); an engaged
+     *  vector — possibly empty — is an explicit field list (upstream
+     *  objects value list, where [] subscribes the object but never
+     *  produces field updates). */
+    std::map<std::string, std::optional<std::vector<std::string>>> objects;
 
     /**@brief Response template for push messages. */
     JsonValue responseTemplate;

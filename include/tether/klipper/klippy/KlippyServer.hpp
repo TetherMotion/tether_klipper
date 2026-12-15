@@ -128,21 +128,23 @@ public:
         const std::map<std::string, std::vector<std::string>>& objects) const;
 
     /**
-     * @brief Query objects with upstream klippy objects/query semantics.
+     * @brief Query printer object status with upstream objects/query
+     * semantics (klippy/extras QueryStatusHelper).
      *
-     * Unlike queryObjects(), this normalises the result the way upstream
-     * klippy/extras QueryStatusHelper does:
-     *   - every requested object appears in the result, even unknown ones
-     *     (unknown objects produce an empty field map);
-     *   - a requested field that does not exist on the object is reported
-     *     as JSON null rather than omitted;
-     *   - an empty field list requests all fields (same as queryObjects).
+     * Each entry maps an object name to its requested fields:
+     * disengaged optional = all fields (upstream objects value null),
+     * engaged vector = explicit field list (upstream list; an empty list
+     * yields {} for that object).  Every requested object appears in the
+     * result — unknown objects produce an empty field map — and a
+     * requested field that does not exist on the object is reported as
+     * JSON null rather than omitted.
      *
      * Used by the native klippy UDS endpoints (objects/query,
      * objects/subscribe snapshot and subscription diffing).
      */
     std::map<std::string, std::map<std::string, JsonValue>> queryObjectsRequest(
-        const std::map<std::string, std::vector<std::string>>& objects) const;
+        const std::map<std::string,
+                       std::optional<std::vector<std::string>>>& objects) const;
 
     // ------------------------------------------------------------------
     // G-code output
@@ -548,6 +550,10 @@ private:
 
     // Endpoints
     std::map<std::string, EndpointHandler> endpoints_;
+    /// Insertion order of endpoints_ keys — upstream webhooks._endpoints
+    /// is a dict, so list_endpoints reports registration order, not
+    /// alphabetical.
+    std::vector<std::string> endpointOrder_;
 
     // Printer objects
     std::map<std::string, std::shared_ptr<PrinterObject>> objects_;

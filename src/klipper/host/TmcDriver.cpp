@@ -1180,7 +1180,9 @@ TmcCommandHelper::TmcCommandHelper(ConfigWrapper& config,
     , enableMutex_(printer_->reactor().mutex())
 {
     // Stepper enable/disable tracking
-    auto seObj = printer_->loadObject(config, "stepper_enable");
+    // Upstream: printer.load_object(config, 'stepper_enable', None)
+    auto seObj = printer_->loadObject(
+        config, "stepper_enable", std::shared_ptr<PrinterObject>{});
     stepperEnableObj_ = seObj;
     stepperEnable_ = dynamic_cast<PrinterStepperEnable*>(seObj.get());
     // Common tmc helpers

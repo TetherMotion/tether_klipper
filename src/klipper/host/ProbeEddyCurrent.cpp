@@ -1281,7 +1281,9 @@ public:
     std::vector<ProbeResult> pullProbedResults() override
     {
         // Allow axis_twist_compensation to update results (upstream
-        // send_event("probe:update_results", results)).
+        // send_event("probe:update_results", results) mutates the live
+        // list; Printer::applyProbeResultAdjusters is the host2 hook).
+        printer_->applyProbeResultAdjusters(pendingResults_);
         StatusList resList;
         for (const auto& r : pendingResults_) {
             StatusMap resObj;

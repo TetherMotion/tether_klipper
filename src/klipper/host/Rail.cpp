@@ -81,6 +81,9 @@ GenericPrinterRail::GenericPrinterRail(
                             "homing_speed", 5.0, std::nullopt, std::nullopt,
                             0., std::nullopt, true)
                             .value();
+    // Upstream get_homing_info() reports position_endstop; kinematics
+    // (delta abs_endstops/max_z, cartesian homePos) depend on it.
+    homingInfo_.positionEndstop = positionEndstop_;
     homingInfo_.secondHomingSpeed = config.getFloatOr(
                                         "second_homing_speed",
                                         homingInfo_.speed / 2.,

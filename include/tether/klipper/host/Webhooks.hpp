@@ -99,6 +99,17 @@ public:
     const std::optional<StatusValue>& response() const { return response_; }
 
     /**
+     * Mark this request as answered asynchronously (host2 extension —
+     * upstream endpoints are always synchronous because MCU queries
+     * block the reactor).  Webhooks::handleRequest() then skips
+     * finish()/send; the endpoint completes the request later through
+     * Webhooks::sendDeferredResponse / sendDeferredError using the
+     * client()/id() captured before this WebRequest is destroyed.
+     */
+    void defer() { deferred_ = true; }
+    bool isDeferred() const { return deferred_; }
+
+    /**
      * Upstream finish(): nullptr when the request had no id; otherwise the
      * {"id":..,"result":..} / {"id":..,"error":{..}} envelope.
      */
@@ -115,6 +126,7 @@ private:
     std::optional<StatusValue> id_;
     std::optional<StatusValue> response_;
     bool isError_ = false;
+    bool deferred_ = false;
     std::string errorMessage_;
 };
 
@@ -155,6 +167,20 @@ public:
         std::shared_ptr<WebhookClient> client, const std::string& method,
         StatusMap params, std::optional<StatusValue> id);
 
+    /**
+     * Complete a request whose endpoint called WebRequest::defer():
+     * delivers the {"id","result"} envelope over `client`.  No-op when
+     * `id` is disengaged (JSON-RPC notification) or the client is gone —
+     * matching WebRequest::finish()/handleRequest semantics.
+     */
+    void sendDeferredResponse(std::shared_ptr<WebhookClient> client,
+                              const std::optional<StatusValue>& id,
+                              StatusValue result);
+    /// Same, for the {"id","error":{WebRequestError,message}} envelope.
+    void sendDeferredError(std::shared_ptr<WebhookClient> client,
+                           const std::optional<StatusValue>& id,
+                           const std::string& message);
+
     // -- Remote methods ---------------------------------------------------------
     /// Upstream call_remote_method(method, **kwargs).
     void callRemoteMethod(const std::string& method, StatusMap kwargs) override;
@@ -189,6 +215,9 @@ private:
     // the maps below must not outlive the helpers they reference.
     std::vector<std::shared_ptr<void>> helpers_;
     std::map<std::string, EndpointCallback> endpoints_;
+    /// Insertion order of endpoints_ keys — upstream _endpoints is a
+    /// dict, so list_endpoints reports registration order.
+    std::vector<std::string> endpointOrder_;
     std::map<std::string, MuxEndpoint> muxEndpoints_;
     std::map<std::string, std::vector<RemoteMethodReg>> remoteMethods_;
 };
@@ -238,11 +267,15 @@ public:
 
 private:
     struct Subscription {
-        /// object name -> requested fields (nullopt entry = all keys,
-        /// expanded to the observed key set on first send, like upstream).
+        /// object name -> requested fields (nullopt entry = all fields,
+        /// kept live like upstream's None — fields added to or removed
+        /// from the object's status are diffed every tick).
         std::map<std::string, std::optional<std::vector<std::string>>> objects;
         StatusMap templ;
-        /// object name -> last full status snapshot (upstream last_query).
+        /// object name -> last observed full status, used as the diff
+        /// baseline for this subscription (upstream diffs against a
+        /// shared last_query; per-subscription baselines are equivalent
+        /// because every subscribed object is queried every tick).
         std::map<std::string, StatusMap> lastStatus;
     };
 
@@ -258,9 +291,9 @@ private:
     StatusMap collectStatus(
         const std::map<std::string,
                        std::optional<std::vector<std::string>>>& objects,
-        double eventtime,
-        std::map<std::string, std::vector<std::string>>* expandedFields);
-    /// Build the {'eventtime','status'} params payload.
+        double eventtime);
+    /// Build the {'eventtime','status'} result payload (upstream
+    /// completion.complete({'eventtime','status'})).
     static StatusValue statusParams(double eventtime, StatusMap status);
 
     Printer& printer_;

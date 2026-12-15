@@ -123,10 +123,24 @@ struct EddyEmu {
                           }
                       });
         dev.onCommand("query_ldc1612 oid=%c rest_ticks=%u",
-                      [this](const std::vector<protocol::ParamValue>& p) {
+                      [this, &dev](
+                          const std::vector<protocol::ParamValue>& p) {
                           if (p.size() >= 2) {
                               querySeen = true;
                               restTicks = p[1].integer;
+                              if (restTicks > 0) {
+                                  // Measurement session start: the
+                                  // 400 Hz sample stream begins now and
+                                  // frame/sequence numbering restarts
+                                  // (matches sensor_ldc1612.c, which
+                                  // resets `sequence` per session and
+                                  // the host's noteStart regression
+                                  // reset).
+                                  streamStartTicks_ =
+                                      dev.clock().ticks64();
+                                  sentFrames = 0;
+                                  dataSent = 0;
+                              }
                           }
                       });
         dev.onCommand("trigger_analog_set_raw_range oid=%c raw_min=%i"
@@ -152,15 +166,6 @@ struct EddyEmu {
                           const std::vector<protocol::ParamValue>& p) {
                           if (p.empty())
                               return;
-                          dev.sendResponse(
-                              "sensor_bulk_status oid=%c clock=%u"
-                              " query_ticks=%u next_sequence=%hu"
-                              " buffered=%u possible_overflows=%hu",
-                              {p[0],
-                               intParam(static_cast<int32_t>(
-                                   dev.clock().ticks32())),
-                               intParam(10000), intParam(sentFrames),
-                               intParam(0), intParam(0)});
                           // Firmware pushes sensor_bulk_data frames
                           // asynchronously; the emu produces
                           // framesPerQuery frames per status poll so
@@ -168,14 +173,37 @@ struct EddyEmu {
                           notePullbackPoll(framesPerQuery);
                           // Pullback mode emits a true 400 Hz stream:
                           // each frame's 12 samples cover a fixed
-                          // 30 ms slot, so sequence numbers map to
-                          // exact MCU-clock sample times on the host
-                          // (no burst/poll-rate distortion).
+                          // 30 ms slot measured from the measurement
+                          // start (query_ldc1612 rest_ticks>0), so
+                          // sequence numbers map to exact MCU-clock
+                          // sample times on the host (no
+                          // burst/poll-rate distortion).  Frames are
+                          // emitted BEFORE the status reply so
+                          // next_sequence counts samples through the
+                          // status clock — otherwise the host's
+                          // (mcuClock, chipClock) regression pairs lag
+                          // one poll interval and every reconstructed
+                          // sample time is shifted late.
                           int emit = framesPerQuery;
-                          if (pullbackMode) {
+                          if (pullbackMode && streamStartTicks_ != 0) {
+                              const uint64_t now =
+                                  dev.clock().ticks64();
+                              const uint64_t elapsed =
+                                  now > streamStartTicks_
+                                      ? now - streamStartTicks_
+                                      : 0;
                               const uint64_t slot =
-                                  dev.clock().ticks64() /
-                                  kFramePeriodTicks;
+                                  elapsed / kFramePeriodTicks;
+                              if (getenv("EDDY_EMU_DEBUG"))
+                                  std::fprintf(stderr,
+                                      "[emu] poll now=%llu start=%llu"
+                                      " elapsed=%llu slot=%llu sent=%d\n",
+                                      (unsigned long long)now,
+                                      (unsigned long long)
+                                          streamStartTicks_,
+                                      (unsigned long long)elapsed,
+                                      (unsigned long long)slot,
+                                      sentFrames);
                               const uint64_t next =
                                   slot > static_cast<uint64_t>(
                                              sentFrames)
@@ -217,6 +245,15 @@ struct EddyEmu {
                                   {p[0], intParam(sentFrames - 1),
                                    bytesParam(data)});
                           }
+                          dev.sendResponse(
+                              "sensor_bulk_status oid=%c clock=%u"
+                              " query_ticks=%u next_sequence=%hu"
+                              " buffered=%u possible_overflows=%hu",
+                              {p[0],
+                               intParam(static_cast<int32_t>(
+                                   dev.clock().ticks32())),
+                               intParam(10000), intParam(sentFrames),
+                               intParam(0), intParam(0)});
                       });
     }
 
@@ -280,6 +317,12 @@ struct EddyEmu {
                         eit->second.hitPos.find(oid) ==
                             eit->second.hitPos.end())
                         return;
+                    if (getenv("EDDY_EMU_DEBUG"))
+                        std::fprintf(stderr,
+                            "[emu] lift move oid=%d first=%llu"
+                            " int=%u add=%d cnt=%u dir=%d\n",
+                            oid, (unsigned long long)firstTicks,
+                            m.interval, m.add, m.count, m.dir);
                     liftMoves_.push_back(
                         {firstTicks, m.interval, m.add, m.count,
                          m.dir});
@@ -328,16 +371,17 @@ struct EddyEmu {
             eit->second.hitPos.empty())
             return 0x01000000;
         // Exact sample time: pullback mode emits a true 400 Hz stream
-        // (12 samples per 30 ms frame), so chip index * period is the
-        // sample's MCU-clock ticks — the same value the host's
-        // sequence->clock regression reconstructs.
-        // Host ptime lags this nominal sample time by the stream
-        // pipeline offset (~75 ms observed); pullbackTimeOffsetTicks_
-        // compensates so freq(z) lines up with the host's
-        // getPastMcuPosition reconstruction.
+        // anchored at the measurement start (streamStartTicks_), so
+        // streamStart + chip index * period is the sample's MCU-clock
+        // ticks — the same value the host's sequence->clock regression
+        // reconstructs once the (mcuClock, chipClock) pairs are
+        // collinear, which the streamStart-anchored emission guarantees.
+        // pullbackTimeOffsetTicks_ compensates any residual regression
+        // lag (default 0; tune with EDDY_TAP_OFFSET_TICKS).
         const uint64_t nominal =
+            streamStartTicks_ +
             (static_cast<uint64_t>(frameIdx) * 12 + sampleIdx) *
-            kSamplePeriodTicks;
+                kSamplePeriodTicks;
         const uint64_t sampleT =
             nominal > static_cast<uint64_t>(pullbackTimeOffsetTicks_)
                 ? nominal -
@@ -369,12 +413,17 @@ struct EddyEmu {
     bool pullbackMode = false;
     TrsyncEmu* motion = nullptr;
     double pullbackZContact = 0.12;       // mm above halt
-    /// Host-ptime lag compensation in MCU ticks (180 MHz); override
-    /// with EDDY_TAP_OFFSET_TICKS for tuning.
+    /// Host-ptime residual offset in MCU ticks (180 MHz); the
+    /// streamStart-anchored stream makes the host's chip->print-time
+    /// regression collinear, so this should be ~0 — override with
+    /// EDDY_TAP_OFFSET_TICKS only if a residual lag shows up.
     int64_t pullbackTimeOffsetTicks_ = [] {
         const char* e = getenv("EDDY_TAP_OFFSET_TICKS");
-        return e != nullptr ? std::atoll(e) : int64_t{13500000};
+        return e != nullptr ? std::atoll(e) : int64_t{0};
     }();
+    /// Device ticks64 when the current measurement session started
+    /// (query_ldc1612 rest_ticks>0); 0 before the first session.
+    uint64_t streamStartTicks_ = 0;
     double pullbackFContact = 1.5e6;      // Hz
     // Gentle slopes: freq must stay inside the valid LDC range over
     // the whole ~0.8 mm gather window or the fit sees a constant tail.
@@ -743,18 +792,6 @@ TEST(EddyProbe, ScanMethodGathersSamplesAtCurrentPosition)
 
 TEST(EddyProbe, TapMethodAnalyzesPullbackAndReportsZ)
 {
-    // TODO(KLIPPER-065): the EddyEmu pullback curve emits freq as a
-    // function of the MCU step schedule replayed at sequence-derived
-    // sample times, but the host correlates samples with
-    // getPastMcuPosition() — its own sequence->clock regression plus
-    // pipeline latency.  The two time bases diverge nonlinearly
-    // (~70 ms lead, varying with poll batching), so the emitted
-    // freq-vs-z pairs never present the slope kink EddyTapBestFit
-    // needs ("no contact found", zContact pinned at minZ for every
-    // offset tried).  Re-enable once sample timestamps can be tied
-    // to the host's ptime domain exactly (e.g. host exposes the
-    // regression or the emu stamps absolute clock per frame).
-    GTEST_SKIP() << "tap pullback freq/z alignment unresolved";
     // METHOD=tap (upstream EddyTap): descend to the trigger, lift
     // SAMPLE_RETRACT_DIST, and least-squares fit the freq-vs-z
     // pullback curve (EddyTapBestFit).  The emu emits a piecewise
@@ -782,6 +819,11 @@ TEST(EddyProbe, TapMethodAnalyzesPullbackAndReportsZ)
     auto client = fx.attachDumpClient();
     ASSERT_NE(client, nullptr);
 
+    std::string prlog;
+    fx.f.printer->setLogSink([&](const std::string& m) {
+        prlog += m;
+        prlog += '\n';
+    });
     gcode->processCommands({"PROBE METHOD=tap"}, false);
     fx.f.runUntil(
         [&]() {
@@ -789,6 +831,33 @@ TEST(EddyProbe, TapMethodAnalyzesPullbackAndReportsZ)
                    output.find("!!") != std::string::npos;
         },
         120000);
+    if (output.find("Result: at") == std::string::npos) {
+        const StatusMap* params = lastBatchParams(*client);
+        std::string dbg = "batches=" +
+            std::to_string(client->sent_.size()) +
+            " querySeen=" + std::to_string(fx.emu->querySeen ? 1 : 0) +
+            " sentFrames=" + std::to_string(fx.emu->sentFrames) +
+            " streamStart=" + std::to_string(fx.emu->streamStartTicks_) +
+            " trigHomes=" +
+            std::to_string(fx.f.emu_->trigAnalogHomes.size()) +
+            "\nLOG:\n" + prlog + "\n";
+        if (params) {
+            const StatusList* rows =
+                asStatusArray(params->items.at("data"));
+            if (rows && !rows->items.empty()) {
+                dbg += "first_t=" +
+                    std::to_string(asDouble(
+                        asStatusArray(rows->items.front())
+                            ->items[0])) +
+                    " last_t=" +
+                    std::to_string(asDouble(
+                        asStatusArray(rows->items.back())
+                            ->items[0])) +
+                    " nrows=" + std::to_string(rows->items.size());
+            }
+        }
+        FAIL() << "output was: " << output << "\n" << dbg;
+    }
     ASSERT_NE(output.find("Result: at"), std::string::npos)
         << "output was: " << output;
     EXPECT_EQ(output.find("!!"), std::string::npos)

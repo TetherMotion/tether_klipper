@@ -297,6 +297,10 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
     // src/*/adc.c DECL_CONSTANT — 12-bit ADC full scale (the common
     // case; hc32f460 derives it from ADC1_PRECISION).
     config.addConstant("ADC_MAX", 4095);
+    // src/*/hard_pwm.c DECL_CONSTANT("PWM_MAX", MAX_PWM) — the common
+    // 15-bit timer full scale (stm32/linux/hc32f460/rp2040 all use
+    // 1 << 15; avr uses 255).
+    config.addConstant("PWM_MAX", 32768);
     // Float constants travel as strings (ConstantValue has no double).
     config.addConstantString("STATS_SUMSQ_BASE", "0.000256");
     config.addConstant("STEPPER_BOTH_EDGE", 1);

@@ -14,9 +14,9 @@
 //   - G-code handlers stay synchronous: commands that need async work
 //     capture a durable GcodeCommand and schedule a guarded Task
 //     (same pattern as BedLeveling.cpp).
-//   - batch_bulk.add_mux_endpoint (webhooks dump endpoints) is not
-//     ported — the host2 webhooks object does not exist yet (same gap
-//     as motion_report).
+//   - batch_bulk.add_mux_endpoint dump endpoints are ported via
+//     BatchBulkHelper::addMuxEndpoint (wired for all five chips in
+//     AccelSensors.cpp).
 //   - AccelQueryHelper::write_to_file writes synchronously (upstream
 //     uses a niceness-lowered daemon process; the data volume is small).
 
