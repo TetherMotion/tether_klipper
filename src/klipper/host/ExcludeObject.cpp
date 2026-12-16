@@ -15,7 +15,7 @@
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
 #include "tether/klipper/host/UtilityModules.hpp"
-#include "tether/klipper/klippy/JsonValue.hpp"
+#include "tether/klipper/StatusJson.hpp"
 
 namespace tether::klipper::host {
 
@@ -45,66 +45,6 @@ TuningTower* lookupTuningTower(Printer* printer)
 {
     auto obj = printer->lookupObject("tuning_tower", nullptr);
     return dynamic_cast<TuningTower*>(obj.get());
-}
-
-/// json.loads -> StatusValue (for CENTER / POLYGON params).
-StatusValue jsonToStatus(const klippy::JsonValue& v)
-{
-    if (v.isNull())
-        return statusNull();
-    if (auto b = v.tryBool())
-        return statusBool(*b);
-    if (auto i = v.tryInt())
-        return statusInt(*i);
-    if (auto d = v.tryDouble())
-        return statusDouble(*d);
-    if (const auto* s = v.tryString())
-        return statusString(*s);
-    if (const auto* arr = v.tryArray()) {
-        StatusList l;
-        for (const auto& item : *arr)
-            l.items.push_back(jsonToStatus(item));
-        return statusArray(std::move(l));
-    }
-    if (const auto* obj = v.tryObject()) {
-        StatusMap m;
-        for (const auto& [k, item] : *obj)
-            m.items[k] = jsonToStatus(item);
-        return statusObject(std::move(m));
-    }
-    return statusNull();
-}
-
-/// StatusValue -> klippy::JsonValue (for EXCLUDE_OBJECT_DEFINE JSON=1).
-klippy::JsonValue statusToJson(const StatusValue& v)
-{
-    return std::visit(
-        [](const auto& x) -> klippy::JsonValue {
-            using T = std::decay_t<decltype(x)>;
-            if constexpr (std::is_same_v<T, std::monostate>)
-                return klippy::JsonValue();
-            else if constexpr (std::is_same_v<T, bool>)
-                return klippy::JsonValue(x);
-            else if constexpr (std::is_same_v<T, int64_t>)
-                return klippy::JsonValue(x);
-            else if constexpr (std::is_same_v<T, double>)
-                return klippy::JsonValue(x);
-            else if constexpr (std::is_same_v<T, std::string>)
-                return klippy::JsonValue(x);
-            else if constexpr (std::is_same_v<T,
-                                              std::unique_ptr<StatusList>>) {
-                std::vector<klippy::JsonValue> arr;
-                for (const auto& item : x->items)
-                    arr.push_back(statusToJson(item));
-                return klippy::JsonValue(std::move(arr));
-            } else {
-                std::map<std::string, klippy::JsonValue> obj;
-                for (const auto& [k, item] : x->items)
-                    obj[k] = statusToJson(item);
-                return klippy::JsonValue(std::move(obj));
-            }
-        },
-        v.data);
 }
 
 /// Upstream toolhead.get_extruder().get_name() ("" when absent).
@@ -465,7 +405,7 @@ void ExcludeObject::listObjects(GcodeCommand& gcmd)
         // Upstream json.dumps(self.objects)
         std::vector<klippy::JsonValue> arr;
         for (const auto& def : objects_)
-            arr.push_back(statusToJson(statusObject(cloneStatusMap(def.fields))));
+            arr.push_back(statusValueToJson(statusObject(cloneStatusMap(def.fields))));
         gcmd.responder()->respondInfo(
             std::format("Known objects: {}",
                         klippy::JsonValue(std::move(arr)).dump()));
@@ -586,12 +526,12 @@ void ExcludeObject::cmdExcludeObjectDefine(GcodeCommand& gcmd)
             // Upstream: json.loads('[%s]' % center)
             auto parsed = klippy::JsonValue::parse("[" + *center + "]");
             if (parsed)
-                def.fields.items["center"] = jsonToStatus(*parsed);
+                def.fields.items["center"] = jsonToStatusValue(*parsed);
         }
         if (const std::string* polygon = gcmd.params().find("POLYGON")) {
             auto parsed = klippy::JsonValue::parse(*polygon);
             if (parsed)
-                def.fields.items["polygon"] = jsonToStatus(*parsed);
+                def.fields.items["polygon"] = jsonToStatusValue(*parsed);
         }
         addObjectDefinition(std::move(def));
     } else {

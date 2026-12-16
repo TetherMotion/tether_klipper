@@ -557,6 +557,11 @@ private:
 
     // Printer objects
     std::map<std::string, std::shared_ptr<PrinterObject>> objects_;
+    /// Insertion order of objects_ keys — upstream objects/list reports
+    /// printer.lookup_objects() order (registration order), not
+    /// alphabetical.  Re-registering an existing name keeps its slot,
+    /// matching upstream dict assignment semantics.
+    std::vector<std::string> objectOrder_;
 
     // Callbacks (set by KlippyInstance)
     std::function<void(const std::string&)> gcodeScriptHandler_;

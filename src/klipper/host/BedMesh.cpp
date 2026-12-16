@@ -2829,7 +2829,7 @@ void BedMesh::cmdBedMeshOffset(GcodeCommand& gcmd)
     }
 }
 
-void BedMesh::handleDumpRequest(WebRequest& req)
+StatusMap BedMesh::dumpMeshResponse(const StatusMap& meshArgs)
 {
     const double eventtime = printer_->reactor().monotonic();
     StatusMap result;
@@ -2847,8 +2847,6 @@ void BedMesh::handleDumpRequest(WebRequest& req)
     result.items["current_mesh"] = statusObject(std::move(currentMesh));
     result.items["profiles"] = pmgr_->profilesStatus();
 
-    static const StatusMap kEmptyMeshArgs;
-    const StatusMap& meshArgs = req.getDict("mesh_args", &kEmptyMeshArgs);
     std::shared_ptr<GcodeCommand> gcmd;
     if (!meshArgs.items.empty()) {
         ParamMap params;
@@ -2890,7 +2888,14 @@ void BedMesh::handleDumpRequest(WebRequest& req)
             }
         }
     }
-    req.send(statusObject(std::move(result)));
+    return result;
+}
+
+void BedMesh::handleDumpRequest(WebRequest& req)
+{
+    static const StatusMap kEmptyMeshArgs;
+    const StatusMap& meshArgs = req.getDict("mesh_args", &kEmptyMeshArgs);
+    req.send(statusObject(dumpMeshResponse(meshArgs)));
 }
 
 void registerBedMeshModule(ModuleRegistry& registry)

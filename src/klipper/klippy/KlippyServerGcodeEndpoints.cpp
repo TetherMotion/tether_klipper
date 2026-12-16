@@ -145,7 +145,10 @@ JsonValue KlippyServer::handleObjectsList(const JsonValue& params) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::map<std::string, JsonValue> result;
     std::vector<JsonValue> objList;
-    for (const auto& [k, _] : objects_) {
+    // Upstream objects/list: printer.lookup_objects() registration
+    // order, filtered to objects exposing get_status.  Every facade
+    // PrinterObject is status-capable, so objectOrder_ suffices.
+    for (const auto& k : objectOrder_) {
         objList.emplace_back(k);
     }
     result["objects"] = JsonValue(objList);

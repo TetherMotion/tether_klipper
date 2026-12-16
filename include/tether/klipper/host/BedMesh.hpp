@@ -430,6 +430,11 @@ public:
     ProfileManager& profileManager() { return *pmgr_; }
     BedMeshCalibrate& calibrate() { return *bmc_; }
 
+    /// Upstream dump response body shared by the webhooks endpoint and
+    /// the KlippyServer bridge's bed_mesh/dump_mesh endpoint.  meshArgs
+    /// is the upstream optional "mesh_args" dict (empty = none).
+    StatusMap dumpMeshResponse(const StatusMap& meshArgs);
+
 private:
     void handleConnect();
     double getZFactor(double zPos) const;

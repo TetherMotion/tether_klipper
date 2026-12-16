@@ -39,6 +39,7 @@ public:
     ~GCodeMove() override = default;
 
     /// Upstream get_status(eventtime).
+    bool hasGetStatus() const override { return true; }
     StatusMap getStatus(double eventtime) override;
 
     /// Upstream set_move_transform(transform, force=False) — returns

@@ -416,6 +416,8 @@ std::vector<std::string> KlippyServer::listEndpoints() const {
 
 void KlippyServer::registerObject(std::shared_ptr<PrinterObject> obj) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (objects_.count(obj->name()) == 0)
+        objectOrder_.push_back(obj->name());
     objects_[obj->name()] = std::move(obj);
     // Native klippy module endpoints track object presence (upstream
     // registers pause_resume/*, bed_mesh/dump_mesh, query_endstops/status
@@ -426,14 +428,16 @@ void KlippyServer::registerObject(std::shared_ptr<PrinterObject> obj) {
 void KlippyServer::unregisterObject(const std::string& name) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     objects_.erase(name);
+    objectOrder_.erase(
+        std::remove(objectOrder_.begin(), objectOrder_.end(), name),
+        objectOrder_.end());
     syncModuleEndpoints();
 }
 
 std::vector<std::string> KlippyServer::listObjects() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    std::vector<std::string> result;
-    for (const auto& [k, _] : objects_) result.push_back(k);
-    return result;
+    // Upstream objects/list reports printer.lookup_objects() order.
+    return objectOrder_;
 }
 
 std::map<std::string, std::map<std::string, JsonValue>>
