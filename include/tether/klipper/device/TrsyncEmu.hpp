@@ -496,6 +496,20 @@ struct TrsyncEmu {
                               {detail::trsyncEmuIntParam(oid), detail::trsyncEmuIntParam(0),
                                detail::trsyncEmuIntParam(t.triggerReason), detail::trsyncEmuIntParam(0)});
                       });
+        // neopixel_send — host2 PrinterNeopixel flushes its color
+        // buffer with this query and awaits neopixel_result.  The emu
+        // has no LED chain, so report success immediately (upstream
+        // firmware sends success=1 once the bit-bang finishes).
+        dev.onCommand("neopixel_send oid=%c",
+                      [this, &dev](
+                          const std::vector<protocol::ParamValue>& p) {
+                          if (p.empty())
+                              return;
+                          neopixelSends.push_back(p);
+                          dev.sendResponse(
+                              "neopixel_result oid=%c success=%c",
+                              {p[0], detail::trsyncEmuIntParam(1)});
+                      });
     }
 
     /// Periodic trsync/endstop evaluation - call once per device pump.
@@ -639,48 +653,51 @@ struct TrsyncEmu {
             // no queued batches, quiet period covering batch gaps).
             // triggerSteps > 0 models a mid-move switch instead.
             const int64_t travelled = st.pos - e.motionStartPos;
+            auto hp = e.hitPos.find(e.motionSoid);
             bool fire;
-            if (e.triggerSteps > 0) {
+            if (hp != e.hitPos.end()) {
+                // A previously measured switch position is strictly
+                // better information than the triggerSteps heuristic —
+                // the second homing approach is deliberately shorter
+                // than triggerSteps, so the fixed-step model can never
+                // fire there while the physical switch is re-pressed.
+                // Interval containment plus direction, measured
+                // between consecutive endstop evaluations: the
+                // switch position must lie within [evalPos, pos]
+                // and the current position must be on the
+                // triggered side (or exactly on it).  Motion away
+                // toward the release side (the retract leg) does
+                // not fire even though the interval touches it.
+                int64_t& ep = e.evalPos[e.motionSoid];
+                const int64_t elo = std::min(ep, st.pos);
+                const int64_t ehi = std::max(ep, st.pos);
+                const bool contains =
+                    hp->second.pos >= elo && hp->second.pos <= ehi;
+                const int64_t beyond =
+                    (st.pos - hp->second.pos) * hp->second.dir;
+                fire = contains && beyond >= 0 && st.pos != ep;
+                ep = st.pos;
+                if (getenv("HOMING_DEBUG") &&
+                    st.pos - hp->second.pos >= -50 &&
+                    st.pos - hp->second.pos <= 50)
+                    std::fprintf(stderr,
+                                 "[emu] endstop %d near pos=%lld"
+                                 " prev=%lld hit=%lld fire=%d"
+                                 " act=%d pend=%zu nr=%d sch=%u\n",
+                                 oid,
+                                 (long long)st.pos,
+                                 (long long)st.prevPos,
+                                 (long long)hp->second.pos,
+                                 fire ? 1 : 0, st.active ? 1 : 0,
+                                 st.pending.size(),
+                                 st.needReset ? 1 : 0, st.sched32);
+            } else if (e.triggerSteps > 0) {
                 fire = travelled >= e.triggerSteps ||
                        travelled <= -e.triggerSteps;
             } else {
-                auto hp = e.hitPos.find(e.motionSoid);
-                if (hp != e.hitPos.end()) {
-                    // Interval containment plus direction, measured
-                    // between consecutive endstop evaluations: the
-                    // switch position must lie within [evalPos, pos]
-                    // and the current position must be on the
-                    // triggered side (or exactly on it).  Motion away
-                    // toward the release side (the retract leg) does
-                    // not fire even though the interval touches it.
-                    int64_t& ep = e.evalPos[e.motionSoid];
-                    const int64_t elo = std::min(ep, st.pos);
-                    const int64_t ehi = std::max(ep, st.pos);
-                    const bool contains =
-                        hp->second.pos >= elo && hp->second.pos <= ehi;
-                    const int64_t beyond =
-                        (st.pos - hp->second.pos) * hp->second.dir;
-                    fire = contains && beyond >= 0 && st.pos != ep;
-                    ep = st.pos;
-                    if (getenv("HOMING_DEBUG") &&
-                        st.pos - hp->second.pos >= -50 &&
-                        st.pos - hp->second.pos <= 50)
-                        std::fprintf(stderr,
-                                     "[emu] endstop %d near pos=%lld"
-                                     " prev=%lld hit=%lld fire=%d"
-                                     " act=%d pend=%zu nr=%d sch=%u\n",
-                                     oid,
-                                     (long long)st.pos,
-                                     (long long)st.prevPos,
-                                     (long long)hp->second.pos,
-                                     fire ? 1 : 0, st.active ? 1 : 0,
-                                     st.pending.size(),
-                                     st.needReset ? 1 : 0, st.sched32);
-                } else {
-                    fire = !st.active && st.pending.empty() &&
-                           (e.atDeadline ||
-                            now - st.lastActive64 >= kEndstopQuietTicks);
-                }
+                fire = !st.active && st.pending.empty() &&
+                       (e.atDeadline ||
+                        now - st.lastActive64 >= kEndstopQuietTicks);
             }
             if (!fire)
                 continue;
@@ -892,6 +909,7 @@ struct TrsyncEmu {
     std::vector<std::vector<protocol::ParamValue>> timeouts;
     std::vector<std::vector<protocol::ParamValue>> triggers;
     std::vector<std::vector<protocol::ParamValue>> stepperStops;
+    std::vector<std::vector<protocol::ParamValue>> neopixelSends;
     /// Steps of travel after motion start before the endstop hits;
     /// 0 = hit at move end (post-motion idle quiet period).
     int64_t defaultTriggerSteps = 0;

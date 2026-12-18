@@ -1,98 +1,95 @@
 /**
  * @file klipper_klippy_instance.cpp
- * @brief Example: full KlippyInstance integration demo.
+ * @brief Example: full host2 printer integration demo.
  *
  * @details
- * Demonstrates the integrated KlippyInstance facade:
- *   1. Create a KlippyInstance with custom config.
- *   2. Wire up heaters (extruder + bed) using Thermistor sensors.
- *   3. Wire up a Fan and a Probe.
- *   4. Execute G-code commands (G28 home, G1 move, M104 set temp, M109 wait).
- *   5. Query printer state via the UDS object model.
- *   6. Start and stop the server.
+ * Demonstrates a complete host2 printer running against the simulated
+ * MCU (device::SimulatedMcu + host::HostInstance via SimPrinter):
+ *   1. A printer.cfg with heaters (extruder + bed), a fan, and a probe.
+ *   2. Host2 loads the config and brings the printer to klippy:ready.
+ *   3. G-code execution: G28 home, G1 move, M104/M140 set temps,
+ *      M106 fan, M109 wait-for-temp.
+ *   4. Printer object status queries (the same objects Moonraker sees).
+ *
+ * Heater sensors are [temperature_host] devices reading files under the
+ * SimPrinter temp dir; SimPrinter::bindHeater drives a first-order
+ * thermal model so M109/M190 complete in real time.
  */
 
-#include "tether/klipper/klippy/KlippyInstance.hpp"
-#include "tether/klipper/objects/Thermal.hpp"
-#include "tether/klipper/objects/Peripherals.hpp"
-#include "tether/klipper/objects/Homing.hpp"
+#include "common/SimPrinter.hpp"
 
 #include <cstdio>
-#include <memory>
 
-using namespace tether::klipper;
-using namespace tether::klipper::klippy;
-using namespace tether::klipper::objects;
+using namespace Tether::Examples;
 
 int main() {
-    // 1. Create a KlippyInstance with a custom config
-    KlippyInstanceConfig cfg;
-    cfg.udsConfig.socketPath = "/tmp/tether_klippy_instance_uds";
-    cfg.sdcardDir = "/tmp/tether_klippy_instance_sd";
-    cfg.firmwareVersion = "tether-klippy-demo-1.0";
-    KlippyInstance inst(cfg);
+    // 1. printer.cfg: cartesian base + heaters + fan + probe.  Heater
+    // sensors are host-side temperature_host files; @SIM_TEMP@ expands
+    // to SimPrinter's private temp dir.
+    const std::string config = simBaseConfig() +
+        "\n[extruder]\n"
+        "heater_pin = mcu:PB0\n"
+        "sensor_type = temperature_host\n"
+        "sensor_path = @SIM_TEMP@/extruder\n"
+        "nozzle_diameter = 0.4\n"
+        "filament_diameter = 1.75\n"
+        "min_temp = 0\n"
+        "max_temp = 250\n"
+        "control = pid\n"
+        "pid_Kp = 26.0\n"
+        "pid_Ki = 1.8\n"
+        "pid_Kd = 90.0\n"
+        "\n[heater_bed]\n"
+        "heater_pin = mcu:PB1\n"
+        "sensor_type = temperature_host\n"
+        "sensor_path = @SIM_TEMP@/bed\n"
+        "min_temp = 0\n"
+        "max_temp = 120\n"
+        "control = pid\n"
+        "pid_Kp = 58.0\n"
+        "pid_Ki = 2.0\n"
+        "pid_Kd = 600.0\n"
+        "\n[fan]\n"
+        "pin = mcu:PC6\n"
+        "\n[probe]\n"
+        "pin = mcu:PC15\n"
+        "x_offset = 0\n"
+        "y_offset = 0\n"
+        "z_offset = 2.0\n"
+        "speed = 50\n"
+        "lift_speed = 50\n";
 
-    // 2. Set up heaters (extruder + bed) with Thermistor sensors
-    // Simulated ADC: returns a value corresponding to ~25°C at rest
-    auto extruderAdc = []() -> double { return 4095.0 * 0.5; };
-    auto bedAdc = []() -> double { return 4095.0 * 0.5; };
+    SimPrinter::Options opts;
+    opts.heaterTauSeconds = 3.0;  // brisk simulated heaters
+    SimPrinter printer(config, opts);
+    printer.bindHeater("extruder", "extruder");
+    printer.bindHeater("heater_bed", "bed");
 
-    Thermistor::Params thermParams;
-    auto extruderSensor = std::make_shared<Thermistor>(0, thermParams, extruderAdc);
-    auto bedSensor = std::make_shared<Thermistor>(1, thermParams, bedAdc);
+    // 2. Connect: config load, MCU identify/config, klippy:ready.
+    std::printf("Starting simulated printer...\n");
+    printer.start();
+    std::printf("Printer is ready (config: %s)\n\n",
+                printer.configPath().c_str());
 
-    auto extruderHeater = std::make_shared<Heater>(
-        0, [](double) {}, [&]() { return extruderSensor->read(); });
-    extruderHeater->setPIDParams({14.0, 0.1, 50.0, 100.0, 0.0, 1.0});
-
-    auto bedHeater = std::make_shared<Heater>(
-        1, [](double) {}, [&]() { return bedSensor->read(); });
-    bedHeater->setPIDParams({10.0, 0.05, 30.0, 100.0, 0.0, 1.0});
-
-    inst.setExtruderHeater(extruderHeater);
-    inst.setHeaterBed(bedHeater);
-
-    // 3. Set up a Fan and a Probe
-    auto fan = std::make_shared<Fan>(2, [](double) {});
-    inst.setFan(fan);
-
-    auto probe = std::make_shared<Probe>(3, []() { return false; });
-    inst.setProbe(probe);
-
-    // Register endstops for M119 / query_endstops
-    auto xEndstop = std::make_shared<Endstop>(4, []() { return false; });
-    auto yEndstop = std::make_shared<Endstop>(5, []() { return false; });
-    auto zEndstop = std::make_shared<Endstop>(6, []() { return false; });
-    inst.setEndstop("x", xEndstop);
-    inst.setEndstop("y", yEndstop);
-    inst.setEndstop("z", zEndstop);
-
-    // 4. Execute G-code commands
+    // 3. Execute G-code commands.
     std::printf("Executing G-code commands...\n");
-    inst.executeGcode("G28");                      // Home all axes
-    inst.executeGcode("G1 X50 Y50 F3000");         // Move to (50,50)
-    inst.executeGcode("M104 S200");                // Set extruder target to 200°C
-    inst.executeGcode("M140 S60");                 // Set bed target to 60°C
-    inst.executeGcode("M106 S128");                // Set fan to 50%
-    inst.executeGcode("M109 S200");                // Wait for extruder temp (returns quickly)
+    printer.execAndPrint("G28");                    // Home all axes
+    printer.execAndPrint("G1 X50 Y50 F3000");       // Move to (50,50)
+    printer.execAndPrint("M104 S200");              // Set extruder target
+    printer.execAndPrint("M140 S60");               // Set bed target
+    printer.execAndPrint("M106 S128");              // Fan at ~50%
+    printer.execAndPrint("M109 S200");              // Wait for extruder temp
 
-    std::printf("Extruder target: %.1f°C\n", extruderHeater->target());
-    std::printf("Bed target: %.1f°C\n", bedHeater->target());
-    std::printf("Fan speed: %.2f\n", fan->speed());
-
-    // 5. Query printer state via UDS objects
-    auto& server = inst.server();
-    auto status = server.queryObjects({{"toolhead", {}}, {"extruder", {}}, {"fan", {}}});
-    for (const auto& [objName, fields] : status) {
-        std::printf("Object '%s': %zu fields\n", objName.c_str(), fields.size());
+    // 4. Query printer state via the host2 object model.
+    std::printf("\nPrinter object status:\n");
+    for (const char* name :
+         {"toolhead", "extruder", "heater_bed", "fan", "probe",
+          "gcode_move", "print_stats"}) {
+        if (auto obj = printer.printer().lookupObject(name, nullptr))
+            printStatusObject(name, *obj,
+                              printer.instance().reactor().monotonic());
     }
 
-    // 6. Start and stop the server
-    bool started = inst.start();
-    std::printf("Server started: %s\n", started ? "OK" : "FAIL");
-    inst.stop();
-    std::printf("Server stopped\n");
-
-    std::printf("Done\n");
+    std::printf("\nDone\n");
     return 0;
 }

@@ -161,6 +161,9 @@ motion::MoveContext ToolHead::moveContext() const
 void ToolHead::processLookahead(bool lazy)
 {
     auto moves = lookahead_->flush(lazy);
+    if (getenv("HOMING_DEBUG"))
+        std::fprintf(stderr, "[th] processLookahead lazy=%d moves=%zu\n",
+                     lazy ? 1 : 0, moves.size());
     if (moves.empty())
         return;
     // Resync print_time if necessary
@@ -268,6 +271,10 @@ void ToolHead::move(const Coord& newPos, double speed)
 {
     auto move = std::make_unique<motion::Move>(moveContext(), commandedPos_,
                                                newPos, speed);
+    if (getenv("HOMING_DEBUG"))
+        std::fprintf(stderr, "[th] move d=%.3f to=[%.2f %.2f %.2f]"
+                     " speed=%.1f\n", move->moveD, newPos[0], newPos[1],
+                     newPos[2], speed);
     if (move->moveD == 0.)
         return;
     if (move->isKinematicMove)
@@ -326,6 +333,13 @@ void ToolHead::setPosition(const Coord& newPos,
                            const std::string& homingAxes)
 {
     flushStepGeneration();
+    // Upstream flush_all_steps is synchronous: moves flushed by
+    // _flush_lookahead are stepped before trapq.set_position moves
+    // them to history.  flushStepGeneration's coroutine suspends in
+    // awaitFlushTime, so generate steps now — otherwise the just-
+    // flushed moves (e.g. the G28 retract) land in trapq history
+    // unstepped and itersolve_generate_steps never sees them again.
+    motionQueuing_->flushAllStepsSync();
     if (newPos.size() >= 3)
         trapq_->setPosition(printTime_, newPos[0], newPos[1], newPos[2]);
     if (commandedPos_.size() >= 3 && newPos.size() >= 3)

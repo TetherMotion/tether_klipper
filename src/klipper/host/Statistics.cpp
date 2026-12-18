@@ -134,7 +134,10 @@ void PrinterStats::handleReady()
     // equivalent to upstream objects lacking the method.
     statsObjects_.clear();
     for (auto& [name, obj] : printer_->lookupObjects())
-        statsObjects_.push_back(obj);
+        // Upstream `hasattr(o, 'stats')` is False for the None entries
+        // side-effect-only modules leave in objects.
+        if (obj)
+            statsObjects_.push_back(obj);
     // Upstream only starts the stats timer when no debugoutput file was
     // requested (start_args['debugoutput'] is None).
     if (!printer_->startArgs().debugoutput.has_value())

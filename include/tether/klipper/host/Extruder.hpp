@@ -125,6 +125,7 @@ public:
 
     // -- PrinterObject --------------------------------------------------------
     /// Upstream get_status(eventtime).
+    bool hasGetStatus() const override { return true; }
     StatusMap getStatus(double eventtime) override;
     /// Upstream stats(eventtime) -> heater stats.
     std::pair<bool, std::string> stats(double eventtime) override;

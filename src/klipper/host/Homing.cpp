@@ -555,6 +555,20 @@ Coord Homing::retractMove(
         retractpos[i] = homepos[i] - ad * retractR;
         newStart[i] = retractpos[i] - ad * retractR;
     }
+    if (getenv("HOMING_DEBUG"))
+        std::fprintf(stderr,
+                     "[homing] retractMove moveD=%.3f r=%.4f"
+                     " start=[%.2f %.2f %.2f] home=[%.2f %.2f %.2f]"
+                     " retract=[%.2f %.2f %.2f] newStart=[%.2f %.2f %.2f]"
+                     " cmd=[%.2f %.2f %.2f]\n",
+                     moveD, retractR,
+                     startpos[0], startpos[1], startpos[2],
+                     homepos[0], homepos[1], homepos[2],
+                     retractpos[0], retractpos[1], retractpos[2],
+                     newStart[0], newStart[1], newStart[2],
+                     toolhead_->getPosition()[0],
+                     toolhead_->getPosition()[1],
+                     toolhead_->getPosition()[2]);
     toolhead_->move(retractpos, homingInfo.retractSpeed);
     toolhead_->setPosition(newStart, "");
     return homepos;
@@ -766,9 +780,11 @@ PrinterHoming::PrinterHoming(Printer* printer)
 {
     auto& gcode = dynamic_cast<GcodeDispatch&>(
         *printer_->lookupObject("gcode"));
-    gcode.registerCommand(
+    gcode.registerAsyncCommand(
         "G28",
-        [this](GcodeCommand& gcmd) { cmdG28(gcmd); },
+        [this](GcodeCommand& gcmd) -> Task<void> {
+            return cmdG28(gcmd);
+        },
         false, std::nullopt);
 }
 
@@ -833,7 +849,7 @@ Task<void> PrinterHoming::runHome(
     }
 }
 
-void PrinterHoming::cmdG28(GcodeCommand& gcmd)
+Task<void> PrinterHoming::cmdG28(GcodeCommand& gcmd)
 {
     if (getenv("HOMING_DEBUG"))
         std::fprintf(stderr, "[homing] cmdG28 enter line='%s'\n",
@@ -847,13 +863,20 @@ void PrinterHoming::cmdG28(GcodeCommand& gcmd)
     }
     if (axes.empty())
         axes = {0, 1, 2};
-    // Upstream blocks inside the gcode coroutine; Tether GcodeHandlers
-    // are synchronous, so the homing sequence runs as a detached
-    // reactor task (same pattern as ToolHead::waitMoves for M400).
+    // Upstream cmd_G28 blocks inside the gcode coroutine until homing
+    // completes (nested reactor waits).  The port registers G28 as an
+    // async command and awaits the per-invocation completion, so the
+    // gcode stream cannot interleave subsequent lines with the
+    // force-position homing moves — the same ordering upstream gives.
     // A fresh per-invocation completion lets G28-chaining modules
-    // (safe_z_home) sequence post-homing steps.
-    homeDone_ = std::make_shared<Completion<void>>(printer_->reactor());
-    homeTask_ = runHome(std::move(axes), homeDone_);
+    // (safe_z_home) sequence post-homing steps.  The local shared_ptr
+    // keeps the Completion alive across the suspension even if a
+    // concurrent G28 replaces the homeDone_ member.
+    auto done = std::make_shared<Completion<void>>(printer_->reactor());
+    homeDone_ = done;
+    homeTask_ = runHome(std::move(axes), done);
+    co_await *done;
+    co_return;
 }
 
 Task<Coord> PrinterHoming::manualHome(

@@ -9,6 +9,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/Errors.hpp"
@@ -43,6 +44,22 @@ std::string toUpper(std::string s)
     return s;
 }
 
+std::vector<std::string> splitLines(const std::string& s)
+{
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        const size_t nl = s.find('\n', pos);
+        if (nl == std::string::npos) {
+            out.push_back(s.substr(pos));
+            break;
+        }
+        out.push_back(s.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+    return out;
+}
+
 } // namespace
 
 HomingOverride::HomingOverride(ConfigWrapper& config)
@@ -68,20 +85,27 @@ HomingOverride::HomingOverride(ConfigWrapper& config)
     gcode_ = lookupGcodeObj(*printer_);
     if (!gcode_)
         throw ConfigError("gcode object not available");
-    prevG28_ = gcode_->registerCommand("G28", GcodeHandler{});
-    if (!prevG28_)
+    // Upstream: prev_G28 = gcode.register_command("G28", None) then
+    // register_command("G28", self.cmd_G28).  takeCommand returns the
+    // previous handler of either kind; the wrapper is async so the
+    // gcode stream waits for the override script to finish.
+    auto prev = gcode_->takeCommand("G28");
+    if (!prev)
         throw ConfigError("G28 command not registered");
-    gcode_->registerCommand(
-        "G28", [this](GcodeCommand& gcmd) { cmdG28(gcmd); },
+    prevG28_ = std::move(*prev);
+    gcode_->registerAsyncCommand(
+        "G28", [this](GcodeCommand& gcmd) -> Task<void> {
+            return cmdG28(gcmd);
+        },
         false, std::nullopt);
 }
 
-void HomingOverride::cmdG28(GcodeCommand& gcmd)
+Task<void> HomingOverride::cmdG28(GcodeCommand& gcmd)
 {
     if (inScript_) {
         // Was called recursively - invoke the real G28 command.
-        prevG28_(gcmd);
-        return;
+        co_await invokeCommandHandler(prevG28_, gcmd);
+        co_return;
     }
 
     // If no axis is given as parameter we assume the override.
@@ -105,8 +129,8 @@ void HomingOverride::cmdG28(GcodeCommand& gcmd)
     }
 
     if (!override) {
-        prevG28_(gcmd);
-        return;
+        co_await invokeCommandHandler(prevG28_, gcmd);
+        co_return;
     }
 
     // Calculate forced position (if configured).
@@ -124,19 +148,26 @@ void HomingOverride::cmdG28(GcodeCommand& gcmd)
     toolhead->setPosition(pos, homingAxes);
 
     // Perform homing: run the template with the command's params.
+    // Upstream run_script_from_command blocks until the script's
+    // commands finish; processCommands returns the batch completion
+    // which we await (no gcode mutex — the override may itself run
+    // inside a script that already holds it).
     auto rendered = gcodeMacro_->renderMacroTemplate(
         templateName_, {}, gcmd.params(), gcmd.rawParams());
     if (!rendered)
         throw CommandError(rendered.error().message());
     inScript_ = true;
     try {
-        gcode_->runScriptFromCommand(*rendered);
+        Completion<void> done =
+            gcode_->processCommands(splitLines(*rendered), false);
+        co_await done;
     }
     catch (...) {
         inScript_ = false;
         throw;
     }
     inScript_ = false;
+    co_return;
 }
 
 void registerHomingOverrideModule(ModuleRegistry& registry)

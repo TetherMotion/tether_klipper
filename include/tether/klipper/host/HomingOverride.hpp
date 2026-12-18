@@ -30,8 +30,9 @@ class HomingOverride : public PrinterObject {
 public:
     explicit HomingOverride(ConfigWrapper& config);
 
-    /// Upstream cmd_G28.
-    void cmdG28(GcodeCommand& gcmd);
+    /// Upstream cmd_G28 — async so the gcode stream waits for the
+    /// override script (and any nested real G28) to finish.
+    Task<void> cmdG28(GcodeCommand& gcmd);
 
 private:
     Printer* printer_ = nullptr;
@@ -41,7 +42,7 @@ private:
     std::string templateName_;
     bool inScript_ = false;
     GcodeDispatch* gcode_ = nullptr;
-    GcodeHandler prevG28_;
+    CommandRegistration prevG28_;
 };
 
 /// Upstream homing_override.load_config.

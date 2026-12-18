@@ -387,6 +387,11 @@ host::Task<void> MotionQueuing::flushAllSteps()
     advanceFlushTime(flushTime);
 }
 
+void MotionQueuing::flushAllStepsSync()
+{
+    advanceFlushTime(needStepGenTime_);
+}
+
 double MotionQueuing::calcStepGenRestart(double estPrintTime) const
 {
     const double kinTime =

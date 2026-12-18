@@ -212,8 +212,9 @@ class PrinterHoming : public PrinterObject {
 public:
     explicit PrinterHoming(Printer* printer);
 
-    /// Upstream cmd_G28.
-    void cmdG28(GcodeCommand& gcmd);
+    /// Upstream cmd_G28 — async so the gcode stream waits for homing
+    /// to finish, matching upstream's blocking handler.
+    Task<void> cmdG28(GcodeCommand& gcmd);
 
     /// Upstream manual_home — coroutine form.
     Task<Coord> manualHome(
@@ -240,10 +241,9 @@ public:
 
     /**
      * Completion for the most recent G28 invocation, replaced on every
-     * cmdG28.  Modules chaining off G28 (safe_z_home) await a snapshot
-     * of this to sequence post-homing steps — upstream G28 blocks
-     * inside the gcode handler; the port runs it as a detached reactor
-     * task, so dependents must explicitly wait for completion.
+     * cmdG28.  The async G28 handler awaits it before returning;
+     * modules chaining off G28 (safe_z_home) may also snapshot it to
+     * sequence post-homing steps.
      */
     std::shared_ptr<Completion<void>> homeDone() const
     {
@@ -251,9 +251,11 @@ public:
     }
 
 private:
-    /// The async body of cmd_G28 (upstream blocks the gcode coroutine;
-    /// Tether GcodeHandlers are synchronous so the move runs as a
-    /// detached reactor task — same pattern as ToolHead::waitMoves).
+    /// The async body of cmd_G28. Upstream cmd_G28 blocks the gcode
+    /// coroutine until homing completes; the port registers G28 as an
+    /// async command and awaits @p done here, giving the stream the
+    /// same ordering (subsequent lines cannot interleave with the
+    /// force-position homing moves).
     /// @p done is completed on every exit path (RAII inside).
     Task<void> runHome(std::vector<int> axes,
                        std::shared_ptr<Completion<void>> done);

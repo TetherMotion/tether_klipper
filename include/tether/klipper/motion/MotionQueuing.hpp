@@ -111,6 +111,21 @@ public:
     // -- Flush tracking --------------------------------------------------------
     /// Upstream flush_all_steps (coroutine: awaits flush catch-up first).
     host::Task<void> flushAllSteps();
+    /**
+     * Synchronously generate steps for everything up to
+     * needStepGenTime_ — the body of upstream's synchronous
+     * flush_all_steps, minus the estPrintTime catch-up wait (upstream
+     * blocks in reactor.pause; the serial req_clock gate already
+     * bounds how far ahead generated steps may transmit).  The
+     * coroutine form suspends in awaitFlushTime, so callers that must
+     * observe completed step generation before mutating the trapq
+     * (ToolHead::setPosition -> trapq.set_position) use this:
+     * upstream's ordering guarantee is that lookahead-flushed moves
+     * are stepped while still in trapq.moves — moves dumped to
+     * history early are invisible to itersolve_generate_steps and
+     * silently lose their steps.
+     */
+    void flushAllStepsSync();
     /// Upstream calc_step_gen_restart.
     double calcStepGenRestart(double estPrintTime) const;
 

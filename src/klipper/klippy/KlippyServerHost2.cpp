@@ -176,7 +176,9 @@ void KlippyServerHost2::syncObjects()
     const auto src = printer_.lookupObjects();
     std::unordered_set<std::string> hostNames;
     for (const auto& [name, obj] : src)
-        if (obj->hasGetStatus())
+        // Upstream hasattr(o, 'get_status') is False for the None
+        // entries side-effect-only modules leave in objects.
+        if (obj && obj->hasGetStatus())
             hostNames.insert(name);
 
     // Mirror semantics: objects_ ends up exactly the host2 get_status
@@ -187,7 +189,7 @@ void KlippyServerHost2::syncObjects()
             server_.unregisterObject(name);
 
     for (const auto& [name, obj] : src) {
-        if (!obj->hasGetStatus())
+        if (!obj || !obj->hasGetStatus())
             continue;
         // Unregister-then-register moves a same-named facade built-in
         // to the host2 registration-order slot.

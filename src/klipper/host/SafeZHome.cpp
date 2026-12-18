@@ -5,7 +5,6 @@
 
 #include "tether/klipper/host/SafeZHome.hpp"
 
-#include <format>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -60,86 +59,6 @@ std::string homedAxesString(Kinematics& kin, double eventtime)
     return {};
 }
 
-std::string trimCopy(const std::string& s)
-{
-    const size_t b = s.find_first_not_of(" \t\n\r\f\v");
-    if (b == std::string::npos)
-        return {};
-    const size_t e = s.find_last_not_of(" \t\n\r\f\v");
-    return s.substr(b, e - b + 1);
-}
-
-std::vector<std::string> splitLines(const std::string& s)
-{
-    std::vector<std::string> out;
-    size_t pos = 0;
-    while (pos <= s.size()) {
-        const size_t nl = s.find('\n', pos);
-        if (nl == std::string::npos) {
-            out.push_back(s.substr(pos));
-            break;
-        }
-        out.push_back(s.substr(pos, nl - pos));
-        pos = nl + 1;
-    }
-    return out;
-}
-
-/// Report an async command failure the way GcodeDispatch does for a
-/// synchronous CommandError (same mapping as BedLeveling.cpp).
-void reportAsyncCommandError(Printer& printer, GcodeDispatch& gcode,
-                             const std::string& msg)
-{
-    printer.log(msg);
-    const std::string stripped = trimCopy(msg);
-    const auto lines = splitLines(stripped);
-    if (lines.size() > 1) {
-        std::string joined;
-        for (size_t i = 0; i < lines.size(); ++i) {
-            if (i)
-                joined += '\n';
-            joined += lines[i];
-        }
-        gcode.respondInfo(joined, false);
-    }
-    gcode.respondRaw("!! " + (lines.empty() ? std::string() : lines.front()));
-    printer.sendEvent("gcode:command_error");
-}
-
-void reportAsyncInternalError(Printer& printer, GcodeDispatch& gcode,
-                              const std::string& cmdName,
-                              const std::string& msg)
-{
-    const std::string full =
-        "Internal error on command:\"" + cmdName + "\"";
-    printer.log(full);
-    printer.invokeShutdown(full);
-    printer.log(msg);
-    reportAsyncCommandError(printer, gcode, msg);
-}
-
-/// Await @p task inside a fire-and-forget reactor Task, mapping
-/// exceptions onto the synchronous-dispatcher error paths.
-Task<void> runGuarded(Task<void> task, Printer& printer,
-                      GcodeDispatch& gcode, std::string cmdName)
-{
-    try
-    {
-        co_await task;
-        co_return;
-    }
-    catch (const CommandError& e)
-    {
-        reportAsyncCommandError(printer, gcode, e.what());
-        co_return;
-    }
-    catch (const std::exception& e)
-    {
-        reportAsyncInternalError(printer, gcode, cmdName, e.what());
-        co_return;
-    }
-}
-
 } // namespace
 
 SafeZHoming::SafeZHoming(ConfigWrapper& config)
@@ -176,13 +95,17 @@ SafeZHoming::SafeZHoming(ConfigWrapper& config)
         throw ConfigError("gcode object not available");
 
     // Upstream: prev_G28 = gcode.register_command("G28", None) then
-    // register_command("G28", self.cmd_G28).  An empty handler
-    // unregisters and returns the previous handler.
-    prevG28_ = gcode_->registerCommand("G28", GcodeHandler{});
-    if (!prevG28_)
+    // register_command("G28", self.cmd_G28).  takeCommand removes and
+    // returns the previous handler of either kind; the wrapper is an
+    // async command so the gcode stream waits for the full sequence.
+    auto prev = gcode_->takeCommand("G28");
+    if (!prev)
         throw ConfigError("G28 command not registered");
-    gcode_->registerCommand(
-        "G28", [this](GcodeCommand& gcmd) { cmdG28(gcmd); },
+    prevG28_ = std::move(*prev);
+    gcode_->registerAsyncCommand(
+        "G28", [this](GcodeCommand& gcmd) -> Task<void> {
+            return cmdG28(gcmd);
+        },
         false, std::nullopt);
 
     if (config.hasSection("homing_override"))
@@ -190,7 +113,7 @@ SafeZHoming::SafeZHoming(ConfigWrapper& config)
                           " be used simultaneously");
 }
 
-void SafeZHoming::cmdG28(GcodeCommand& gcmd)
+Task<void> SafeZHoming::cmdG28(GcodeCommand& gcmd)
 {
     ToolHead* toolhead = requireToolHead(*printer_);
     const double curtime = printer_->reactor().monotonic();
@@ -226,7 +149,6 @@ void SafeZHoming::cmdG28(GcodeCommand& gcmd)
     const bool nz = anyAxis ? needZ : true;
 
     // -- Home XY axes if necessary ----------------------------------------
-    std::shared_ptr<Completion<void>> xyDone;
     if (nx || ny) {
         ParamMap newParams;
         if (nx)
@@ -234,27 +156,20 @@ void SafeZHoming::cmdG28(GcodeCommand& gcmd)
         if (ny)
             newParams.set("Y", "0");
         auto g28 = gcode_->createGcodeCommand("G28", "G28", newParams);
-        prevG28_(*g28);
-        xyDone = homing_->homeDone();
+        co_await invokeCommandHandler(prevG28_, *g28);
     }
 
     if (!nz)
-        return;
+        co_return;
 
-    // The Z sequence must run after the (detached) XY homing finishes —
+    // The Z sequence runs after the XY homing has fully completed —
     // upstream prev_G28 blocked inside this handler.
-    pendingTasks_.push_back(runGuarded(
-        runZHome(std::move(xyDone)), *printer_, *gcode_, "G28"));
+    co_await runZHome();
+    co_return;
 }
 
-Task<void> SafeZHoming::runZHome(
-    std::shared_ptr<Completion<void>> xyDone)
+Task<void> SafeZHoming::runZHome()
 {
-    // Wait for the XY homing kicked off in cmdG28 (null when the
-    // command named only Z — X/Y must already be homed).
-    if (xyDone)
-        co_await *xyDone;
-
     ToolHead* toolhead = requireToolHead(*printer_);
 
     // -- Home Z axis if necessary -----------------------------------------
@@ -274,9 +189,7 @@ Task<void> SafeZHoming::runZHome(
     ParamMap zParams;
     zParams.set("Z", "0");
     auto g28 = gcode_->createGcodeCommand("G28", "G28", zParams);
-    prevG28_(*g28);
-    if (auto zDone = homing_->homeDone())
-        co_await *zDone;
+    co_await invokeCommandHandler(prevG28_, *g28);
 
     // Perform Z Hop again for pressure-based probes.
     if (zHop_ != 0.0) {

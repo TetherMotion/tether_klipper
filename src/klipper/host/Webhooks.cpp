@@ -776,7 +776,9 @@ void QueryStatusHelper::handleList(WebRequest& req)
 {
     StatusList list;
     for (const auto& [name, obj] : printer_.lookupObjects(""))
-        if (obj->hasGetStatus())
+        // Upstream hasattr(o, 'get_status') is False for the None
+        // entries side-effect-only modules leave in objects.
+        if (obj && obj->hasGetStatus())
             list.items.push_back(statusString(name));
     StatusMap out;
     out.items["objects"] = statusArray(std::move(list));

@@ -948,13 +948,21 @@ ProbeCommandHelper::ProbeCommandHelper(
                               Task<void> (ProbeCommandHelper::*body)(
                                   std::shared_ptr<GcodeCommand>),
                               bool whenNotReady, std::optional<std::string> desc) {
-        gcode_->registerCommand(
+        // Upstream probe commands run synchronously inside the gcode
+        // dispatch, so the command stream waits for the probe session to
+        // finish before the next line is processed.  Registering them as
+        // async commands preserves that serialization — a detached
+        // schedule() would let later commands (e.g. QUERY_PROBE) interleave
+        // into the active probe session.
+        gcode_->registerAsyncCommand(
             cmd,
-            [this, body](GcodeCommand& gcmd) {
+            [this, body](GcodeCommand& gcmd) -> Task<void> {
                 auto durable = durableGcmd(*gcode_, gcmd);
                 const std::string cmdName = gcmd.command();
-                schedule(runGuarded((this->*body)(durable), *printer_,
-                                    *gcode_, cmdName));
+                // Return the Task rather than co_awaiting here: a
+                // coroutine lambda trips a GCC gimplify ICE.
+                return runGuarded((this->*body)(durable), *printer_,
+                                  *gcode_, cmdName);
             },
             whenNotReady, desc);
     };

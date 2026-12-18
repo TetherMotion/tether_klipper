@@ -51,18 +51,28 @@ void SimulatedMcu::pump()
     const double dt =
         std::chrono::duration<double>(now - lastPump_).count();
     lastPump_ = now;
+    advanceClockSeconds(dt);
+    pumpDevice();
+}
+
+void SimulatedMcu::pumpDevice()
+{
+    dev_->pump();
+    emu_->tick(*dev_);
+}
+
+void SimulatedMcu::advanceClockSeconds(double seconds)
+{
     // advanceClock takes uint32 ticks (~24 s at 180 MHz); chunk longer
     // stalls (debugger pause, heavily loaded CI) instead of wrapping.
-    uint64_t ticks =
-        static_cast<uint64_t>(dt * static_cast<double>(freq_));
+    uint64_t ticks = static_cast<uint64_t>(
+        seconds * static_cast<double>(freq_));
     while (ticks > 0) {
         const uint32_t chunk = static_cast<uint32_t>(
             ticks > 0xF0000000ull ? 0xF0000000ull : ticks);
         dev_->advanceClock(chunk);
         ticks -= chunk;
     }
-    dev_->pump();
-    emu_->tick(*dev_);
 }
 
 } // namespace tether::klipper::device

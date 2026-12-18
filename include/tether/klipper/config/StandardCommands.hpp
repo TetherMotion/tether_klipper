@@ -139,9 +139,21 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
           .addCommand("query_analog_in oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u bytes_per_report=%c min_value=%hu max_value=%hu range_check_count=%c")
           .addResponse("analog_in_state oid=%c next_clock=%u values=%*s");
 
-    // LED / Neopixel
-    config.addCommand("update_neopixel oid=%c data=%*s")
-          .addCommand("config_neopixel oid=%c pin=%u chain_count=%hu");
+    // LED / Neopixel — upstream firmware src/neopixel.c DECL_COMMANDs
+    // @ ce7002b (the host looks update/send up by exact format string).
+    config.addCommand("config_neopixel oid=%c pin=%u data_size=%hu"
+                      " bit_max_ticks=%u reset_min_ticks=%u")
+          .addCommand("neopixel_update oid=%c pos=%hu data=%*s")
+          .addCommand("neopixel_send oid=%c")
+          .addResponse("neopixel_result oid=%c success=%c");
+
+    // Buttons — upstream firmware src/buttons.c DECL_COMMANDs.
+    config.addCommand("config_buttons oid=%c button_count=%c")
+          .addCommand("buttons_add oid=%c pos=%c pin=%u pull_up=%c")
+          .addCommand("buttons_query oid=%c clock=%u rest_ticks=%u"
+                      " retransmit_count=%c invert=%c")
+          .addCommand("buttons_ack oid=%c count=%c")
+          .addResponse("buttons_state oid=%c ack_count=%c state=%*s");
 
     // Fan
     config.addCommand("set_fan_speed oid=%c speed=%hu")

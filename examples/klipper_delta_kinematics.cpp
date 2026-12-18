@@ -11,13 +11,12 @@
  *   5. Set endstop adjustments via M666 G-code parameters.
  */
 
-#include "tether/klipper/klippy/AdvancedObjects.hpp"
-#include "tether/klipper/klippy/KlippyInstanceConfig.hpp"
+#include "tether/kinematics/DeltaPrinter.hpp"
 
 #include <cstdio>
 #include <cmath>
 
-using namespace tether::klipper::klippy;
+using namespace tether::kinematics;
 
 int main() {
     // 1. Create a DeltaPrinter with custom geometry

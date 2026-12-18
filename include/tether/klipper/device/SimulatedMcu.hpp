@@ -99,6 +99,23 @@ public:
      */
     void pump();
 
+    /**
+     * @brief Pump the device and emu WITHOUT advancing the virtual
+     * clock.  Pair with advanceClockSeconds() so the caller can slave
+     * the device clock to an external timebase — e.g. the reactor
+     * monotonic delta in synchronous pumps (the host2 fixture's
+     * syncDeviceClock pattern).  With wall-clock advance, a pump loop
+     * faster than real time lets monotonic outrun the device clock,
+     * inflating estPrintTime enough to skip stepgen windows.
+     */
+    void pumpDevice();
+
+    /**
+     * @brief Advance the virtual clock by @p seconds (chunked; does
+     * not pump the device).
+     */
+    void advanceClockSeconds(double seconds);
+
 private:
     protocol::DataDictionary dict_;
     uint32_t freq_;

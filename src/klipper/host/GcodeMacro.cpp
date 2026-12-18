@@ -279,13 +279,13 @@ std::map<std::string, StatusValue> GCodeMacro::cloneVariables() const
 void GCodeMacro::handleConnect()
 {
     // Upstream: prev_cmd = gcode.register_command(alias, None)
-    GcodeHandler prev = gcode_->registerCommand(alias_, GcodeHandler{});
-    if (!prev)
+    //           gcode.register_command(rename_existing, prev_cmd)
+    // moveCommand preserves the handler's sync/async kind — PAUSE and
+    // CANCEL_PRINT are async commands, which the sync-only
+    // registerCommand lookup cannot return.
+    if (!gcode_->moveCommand(alias_, *renameExisting_))
         throw ConfigError("Existing command '" + alias_ +
                           "' not found in gcode_macro rename");
-    gcode_->registerCommand(
-        *renameExisting_, prev,
-        false, "Renamed builtin of '" + alias_ + "'");
     gcode_->registerCommand(
         alias_, [this](GcodeCommand& gcmd) { cmd(gcmd); }, false,
         description_);

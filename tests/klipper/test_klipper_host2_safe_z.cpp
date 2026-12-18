@@ -133,12 +133,12 @@ TEST(SafeZHoming, G28ZRequiresXYHomedFirst)
     gcode->registerOutputHandler(
         [&](const std::string& msg) { out += msg; });
 
-    // Z-only G28 with nothing homed: runZHome rejects it.
-    gcode->processCommands({"G28 Z"}, false);
-    fx.f.runUntil([&]() {
-        return out.find("Must home X and Y axes first") !=
-               std::string::npos;
-    });
+    // Z-only G28 with nothing homed: runZHome rejects it.  The
+    // command error propagates through dispatch like any other
+    // command error (respondError emits "!!", then the batch rethrows
+    // for needAck=false callers).
+    EXPECT_THROW(gcode->processCommands({"G28 Z"}, false),
+                 CommandError);
     EXPECT_NE(out.find("Must home X and Y axes first"),
               std::string::npos);
     EXPECT_EQ(fx.homedAxes(), "");

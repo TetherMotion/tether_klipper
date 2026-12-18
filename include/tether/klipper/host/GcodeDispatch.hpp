@@ -33,6 +33,24 @@ using AsyncGcodeHandler = std::function<Task<void>(GcodeCommand& gcmd)>;
 /// Registered output callback (upstream output_callbacks).
 using GcodeOutputCallback = std::function<void(const std::string& msg)>;
 
+/**
+ * @brief Either-kind handler bundle returned by takeCommand — the port
+ * of upstream register_command(name, None)'s kind-agnostic return
+ * value. Exactly one of sync/async is set.
+ */
+struct CommandRegistration {
+    GcodeHandler sync;
+    AsyncGcodeHandler async;
+    /// True when the taken registration also lived in the not-ready
+    /// (base) handler maps (upstream when_not_ready=True).
+    bool whenNotReady = false;
+};
+
+/// Invoke a handler obtained from takeCommand: async handlers are
+/// awaited, sync handlers run inline (matching dispatch precedence).
+Task<void> invokeCommandHandler(const CommandRegistration& h,
+                                GcodeCommand& gcmd);
+
 /// Upstream GCodeDispatch — the 'gcode' printer object.
 class GcodeDispatch : public PrinterObject, public IGcodeResponder {
 public:
@@ -78,6 +96,28 @@ public:
         const std::string& cmd, const std::string& key,
         std::optional<std::string> value, AsyncGcodeHandler func,
         std::optional<std::string> desc = std::nullopt);
+
+    /**
+     * Move the handler registered for @p from to @p to, preserving its
+     * sync/async kind and ready/base placement.  This is the
+     * rename_existing primitive (upstream register_command(name, None)
+     * followed by register_command(new_name, old_cmd)): the sync-only
+     * registerCommand lookup cannot return async handlers such as
+     * PAUSE/CANCEL_PRINT.  Throws ConfigError if @p to is already
+     * registered (upstream duplicate-command error); returns false when
+     * @p from has no handler.
+     */
+    bool moveCommand(const std::string& from, const std::string& to);
+
+    /**
+     * Remove @p cmd's handler — of either kind, from the ready or the
+     * not-ready maps — and return it. This is the unregister half of
+     * upstream register_command(name, None) for wrappers that need the
+     * previous handler regardless of sync/async kind (the sync-only
+     * registerCommand lookup cannot return async handlers). Returns
+     * std::nullopt when @p cmd has no handler.
+     */
+    std::optional<CommandRegistration> takeCommand(const std::string& cmd);
 
     const std::map<std::string, std::string>& getCommandHelp() const
     {

@@ -338,6 +338,72 @@ void GcodeDispatch::registerMuxCommand(
                             wrapSyncHandler(std::move(func)), std::move(desc));
 }
 
+bool GcodeDispatch::moveCommand(const std::string& from,
+                                const std::string& to)
+{
+    if (from == to)
+        return false;
+    if (readyHandlers_.count(to) || readyAsyncHandlers_.count(to) ||
+        baseHandlers_.count(to) || baseAsyncHandlers_.count(to))
+        throw ConfigError("gcode command " + to + " already registered");
+    bool moved = false;
+    auto moveEntries = [&](auto& readyMap, auto& baseMap) {
+        for (auto* map : {&readyMap, &baseMap}) {
+            auto it = map->find(from);
+            if (it != map->end()) {
+                (*map)[to] = std::move(it->second);
+                map->erase(it);
+                moved = true;
+            }
+        }
+    };
+    moveEntries(readyHandlers_, baseHandlers_);
+    moveEntries(readyAsyncHandlers_, baseAsyncHandlers_);
+    if (!moved)
+        return false;
+    buildStatusCommands();
+    return true;
+}
+
+std::optional<CommandRegistration> GcodeDispatch::takeCommand(
+    const std::string& cmd)
+{
+    CommandRegistration out;
+    bool found = false;
+    // when_not_ready registrations live in BOTH the ready and base
+    // maps; take from whichever holds the handler and clear the twin.
+    auto takeFrom = [&](auto& ready, auto& base, auto& dst) {
+        auto it = ready.find(cmd);
+        if (it == ready.end())
+            return;
+        dst = std::move(it->second);
+        ready.erase(it);
+        if (base.erase(cmd) != 0)
+            out.whenNotReady = true;
+        found = true;
+    };
+    takeFrom(readyHandlers_, baseHandlers_, out.sync);
+    takeFrom(readyAsyncHandlers_, baseAsyncHandlers_, out.async);
+    if (!found)
+        return std::nullopt;
+    buildStatusCommands();
+    return out;
+}
+
+Task<void> invokeCommandHandler(const CommandRegistration& h,
+                                GcodeCommand& gcmd)
+{
+    // Dispatch precedence: async handlers win over sync (see
+    // processCommandsAsync).
+    if (h.async) {
+        co_await h.async(gcmd);
+        co_return;
+    }
+    if (h.sync)
+        h.sync(gcmd);
+    co_return;
+}
+
 void GcodeDispatch::registerAsyncMuxCommand(
     const std::string& cmd, const std::string& key,
     std::optional<std::string> value, AsyncGcodeHandler func,

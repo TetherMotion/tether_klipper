@@ -465,13 +465,18 @@ GenericProbeCommandHelper::GenericProbeCommandHelper(
                            Task<void> (GenericProbeCommandHelper::*body)(
                                std::shared_ptr<GcodeCommand>),
                            const std::string& desc) {
-        gcode_->registerCommand(
+        // See Probe.cpp: upstream probe commands serialize with the
+        // gcode stream — async registration keeps later commands from
+        // interleaving into the active probe session.
+        gcode_->registerAsyncCommand(
             cmd,
-            [this, body](GcodeCommand& gcmd) {
+            [this, body](GcodeCommand& gcmd) -> Task<void> {
                 auto durable = advDurableGcmd(*gcode_, gcmd);
                 const std::string cmdName = gcmd.command();
-                schedule(runGuardedL((this->*body)(durable), *printer_,
-                                     *gcode_, cmdName));
+                // Return the Task rather than co_awaiting here: a
+                // coroutine lambda trips a GCC gimplify ICE.
+                return runGuardedL((this->*body)(durable), *printer_,
+                                   *gcode_, cmdName);
             },
             false, desc);
     };
