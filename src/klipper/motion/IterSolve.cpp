@@ -1,6 +1,7 @@
 #include "tether/klipper/motion/IterSolve.hpp"
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 #include "tether/klipper/motion/StepCompress.hpp"
@@ -155,12 +156,29 @@ int32_t itersolveGenerateSteps(StepperKinematics& sk, StepCompress& sc,
     sk.lastFlushTime = flushTime;
     if (!sk.tq)
         return 0;
+    const bool dbg = std::getenv("HOMING_DEBUG") != nullptr;
     auto mIt = sk.tq->moves().begin();
     // Skip head sentinel and fully-expired moves.
     while (lastFlushTime >= mIt->printTime + mIt->moveT) {
+        if (dbg && mIt->moveT > 0.)
+            std::fprintf(stderr,
+                         "[itersolve] SKIPEXPIRED pt=%.4f t=%.4f"
+                         " lastFlush=%.4f flush=%.4f\n",
+                         mIt->printTime, mIt->moveT, lastFlushTime,
+                         flushTime);
         ++mIt;
         if (mIt == sk.tq->moves().end())
             return 0;
+    }
+    if (dbg) {
+        for (auto it = mIt; it != sk.tq->moves().end() &&
+             it->printTime < flushTime + 0.5; ++it)
+            if (it->moveT > 0.)
+                std::fprintf(stderr,
+                             "[itersolve] move pt=%.4f t=%.4f"
+                             " lastFlush=%.4f flush=%.4f\n",
+                             it->printTime, it->moveT, lastFlushTime,
+                             flushTime);
     }
     double forceStepsTime = sk.lastMoveTime + sk.genStepsPostActive;
     int skipCount = 0;
@@ -308,12 +326,15 @@ StepperKinematics* cartesianStepperAlloc(char axis)
     if (axis == 'x') {
         sk->calcPositionCb = cartXPos;
         sk->activeFlags = kAfX;
+        sk->cartProj[0] = 1.;
     } else if (axis == 'y') {
         sk->calcPositionCb = cartYPos;
         sk->activeFlags = kAfY;
+        sk->cartProj[1] = 1.;
     } else if (axis == 'z') {
         sk->calcPositionCb = cartZPos;
         sk->activeFlags = kAfZ;
+        sk->cartProj[2] = 1.;
     }
     return sk;
 }

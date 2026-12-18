@@ -70,6 +70,9 @@ void genericCartesianSetCoeffs(StepperKinematics* sk, double aX, double aY,
     cs->a[0] = aX;
     cs->a[1] = aY;
     cs->a[2] = aZ;
+    cs->sk.cartProj[0] = aX;
+    cs->sk.cartProj[1] = aY;
+    cs->sk.cartProj[2] = aZ;
     cs->sk.activeFlags = 0;
     if (aX)
         cs->sk.activeFlags |= motion::kAfX;
@@ -84,10 +87,14 @@ void genericCartesianSetCoeffs(StepperKinematics* sk, double aX, double aY,
 motion::StepperKinematics* corexyStepperAlloc(char type)
 {
     auto* sk = new StepperKinematics();
-    if (type == '+')
+    if (type == '+') {
         sk->calcPositionCb = corexyPlusPos;
-    else if (type == '-')
+        sk->cartProj[0] = sk->cartProj[1] = 1.;
+    } else if (type == '-') {
         sk->calcPositionCb = corexyMinusPos;
+        sk->cartProj[0] = 1.;
+        sk->cartProj[1] = -1.;
+    }
     sk->activeFlags = motion::kAfX | motion::kAfY;
     return sk;
 }
@@ -100,10 +107,14 @@ void corexyStepperFree(motion::StepperKinematics* sk)
 motion::StepperKinematics* corexzStepperAlloc(char type)
 {
     auto* sk = new StepperKinematics();
-    if (type == '+')
+    if (type == '+') {
         sk->calcPositionCb = corexzPlusPos;
-    else if (type == '-')
+        sk->cartProj[0] = sk->cartProj[2] = 1.;
+    } else if (type == '-') {
         sk->calcPositionCb = corexzMinusPos;
+        sk->cartProj[0] = 1.;
+        sk->cartProj[2] = -1.;
+    }
     sk->activeFlags = motion::kAfX | motion::kAfZ;
     return sk;
 }

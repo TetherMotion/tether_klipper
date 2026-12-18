@@ -31,6 +31,10 @@ struct TrapqMove {
     double halfAccel = 0.;
     Coord startPos;
     Coord axesR;
+    /// Optional dispatch tag: when non-null, the owning kinematics'
+    /// calc_position_cb interprets it (IRMotionRouter stores the
+    /// IrBlock* here). Travels with the move into trapq history.
+    const void* irBlock = nullptr;
 };
 
 /// Flattened move record for history extraction (upstream `struct pull_move`).

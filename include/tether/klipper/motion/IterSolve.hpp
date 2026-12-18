@@ -45,6 +45,20 @@ struct StepperKinematics {
 
     SkCalcPositionCb calcPositionCb = nullptr;
     SkPostCallback postCb = nullptr;
+    /// Optional extension slot for kinematics variants (e.g. the IR
+    /// motion runtime) that need per-stepper context beyond the stock
+    /// trapezoid fields. Upstream has no such field; owned and freed by
+    /// the allocating factory (see irStepperFree).
+    void* userData = nullptr;
+    /// Tether extension: linear projection of the cartesian move
+    /// coordinate onto this stepper's actuator coordinate, i.e. the
+    /// stepper position is cartProj[0]*x + cartProj[1]*y + cartProj[2]*z.
+    /// Filled by the cartesian-family allocators (cartesian {1,0,0} etc.,
+    /// corexy/corexz {±1,±1,0} pairs, generic cartesian {aX,aY,aZ}).
+    /// {0,0,0} marks kinematics whose position is NOT a linear cartesian
+    /// projection (delta/polar/winch/idex forward kinematics) — the IR
+    /// motion router refuses those.
+    double cartProj[3] = {0., 0., 0.};
 };
 
 /// Generate step times for moves up to `flushTime`.

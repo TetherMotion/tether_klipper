@@ -33,6 +33,7 @@
 #include "tether/klipper/host/Heaters.hpp"
 #include "tether/klipper/host/Homing.hpp"
 #include "tether/klipper/host/HomingOverride.hpp"
+#include "tether/klipper/host/IrTexec.hpp"
 #include "tether/klipper/host/LedModules.hpp"
 #include "tether/klipper/host/ManualProbe.hpp"
 #include "tether/klipper/host/MiscModules.hpp"
@@ -59,6 +60,7 @@ void registerAllKlipperModules(ModuleRegistry& registry)
     registerMotionSupportModules(registry);
     registerGcodeMoveModule(registry);
     registerHomingModule(registry);
+    registerIrTexecModule(registry);
 
     // Temperature / heaters / fans (pulls temperature modules, heater
     // extras, and fan modules).
