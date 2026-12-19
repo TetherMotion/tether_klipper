@@ -18,7 +18,7 @@ conformance section).
 | `tests/klipper/parity/fixtures/minimal_cartesian.cfg` | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | Foundation fixture |
 | `tests/klipper/parity/fixtures/corexy.cfg` | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | CoreXY kinematics |
 | `tests/klipper/parity/fixtures/delta.cfg` | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | Delta kinematics; G28 homes to Z=250 top endstop |
-| `tests/klipper/parity/fixtures/bed_mesh_probe.cfg` | PASS | PASS | PASS | PASS | PASS | PASS | PASS | FAIL | Probe/bed-mesh; G28 fails under sim — issue #40 |
+| `tests/klipper/parity/fixtures/bed_mesh_probe.cfg` | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | Probe/bed-mesh; G28 homes via probe after endstop fix (issue #40 closed) |
 | `tests/klipper/parity/fixtures/macros.cfg` | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | Jinja macro corpus |
 | `tests/klipper/parity/fixtures/multi_extruder.cfg` | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | Multi-extruder |
 | `tests/klipper/parity/fixtures/input_shaper_adxl.cfg` | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | Input shaping/ADXL |
@@ -55,11 +55,10 @@ after `klippy:ready`; host2 emits the upstream-exact lines
 pinned by `gcode.py` and host2 dispatch unit tests).
 
 Motion cell: `G28` + `GET_POSITION` under `SimulatedMcu`/`TrsyncEmu`.
-Seven fixtures home and report positions in upstream format (delta
-correctly reports Z=250 for top endstops).  `bed_mesh_probe.cfg` fails
-with `!! No trigger on stepper_y after full movement` → shutdown —
-tracked as issue #40 (suspected safe_z_home/probe ordering vs endstop
-emulation, possibly related to the SafeZHoming flake #8).
+All eight fixtures home and report positions in upstream format
+(delta correctly reports Z=250 for top endstops).  `bed_mesh_probe.cfg`
+homes via probe after the endstop motion-start fix (issue #40,
+commit bd9026d) — verified `motion_probe: ok` at 3498a03.
 
 ## Per-fixture evidence
 
@@ -87,10 +86,10 @@ emulation, possibly related to the SafeZHoming flake #8).
 ### bed_mesh_probe.cfg
 
 - Startup: READY both sides. Objects: 36 (+19 module-only). Commands: 81.
-- Motion: G28 → `!! No trigger on stepper_y after full movement` →
-  `// Klipper state: Shutdown`.  Kinematics/endstop block identical to
-  minimal_cartesian; delta is [safe_z_home]/[probe]/[bed_mesh].
-- Result: FAIL — issue #40.
+- Motion: G28 homes via probe; GET_POSITION reports the homed position.
+  Previously failed with `!! No trigger on stepper_y` (issue #40) —
+  fixed by the endstop motion-start detection change (bd9026d).
+- Result: PASS.
 
 ### macros.cfg
 
