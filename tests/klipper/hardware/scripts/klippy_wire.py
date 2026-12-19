@@ -16,15 +16,32 @@ at the pinned commit (fetched during KLIPPY-074 authoring).  The framing,
 CRC, VLQ parameter encoding, msgid encoding (signed VLQ via PT_int32),
 identify handshake, and zlib+JSON data dictionary all match upstream.
 
-Known limitation vs upstream klippy: the upstream serialqueue (C code in
-chelper) implements windowed retransmission, adaptive RTO, and precise
-reqclock/minclock scheduling.  This client implements a *simplified*
-reliable sender: blocks are retransmitted until acked (empty-content
-blocks), with a small in-flight window.  It does not implement
-reqclock/minclock gating (all commands are sent immediately) and does
-not implement trsync deadline scheduling.  That is enough for the
-message-level validation scenarios; full motion soak still requires a
-real host (see README "Known gaps").
+Reliable sender: this client ports the upstream klippy serialqueue
+(chelper/serialqueue.c) send-side semantics:
+
+  * send window: at most MAX_PENDING_BLOCKS (12) unacked blocks in
+    flight, plus the optional RECEIVE_WINDOW byte gate
+    (check_send_command, serialqueue.c:603-614);
+  * cumulative acks: every valid MCU->host block advances receive_seq
+    and retires sent blocks up to that sequence; a repeated ack seq is
+    a NAK and triggers fast retransmit (handle_message,
+    serialqueue.c:255-295; update_receive_seq, :190-247);
+  * adaptive RTO: RFC6298 srtt/rttvar estimator, rto = srtt + 4*rttvar
+    clamped to [MIN_RTO, MAX_RTO]; timeout retransmits double the RTO,
+    NAK retransmits do not (update_receive_seq :217-246,
+    retransmit_event :422-469);
+  * reqclock/minclock gating: messages can be queued against MCU clock
+    ticks and are released/sent per check_upcoming_queues /
+    check_send_command (:537-660) using a clock_estimate fed by
+    clock_sync() or set_clock_est().  When no clock estimate is known
+    the gate degrades to send-immediately (documented deviation).
+
+Remaining divergences from upstream serialqueue: no trsync deadline
+scheduling, no per-message notify_id completion tracking, no CAN
+bittime model, no command_queue priority classes (single FIFO), and
+no packing of multiple messages into one wire block.  That is enough
+for message-level validation and wire-level motion soak; full g-code
+motion timing still requires a real host (see README "Known gaps").
 
 Usage as a library:
     from klippy_wire import KlippyPeer, Transport
@@ -47,6 +64,7 @@ import sys
 import termios
 import time
 import zlib
+from collections import deque
 
 # ---------------------------------------------------------------------------
 # Protocol constants (upstream klippy/msgproto.py)
@@ -71,6 +89,18 @@ DEFAULT_MESSAGES = {
 
 INT_TYPES = {"%u", "%i", "%hu", "%hi", "%c"}
 STR_TYPES = {"%s", "%.*s", "%*s"}
+
+# ---------------------------------------------------------------------------
+# serialqueue.c tunables (klippy/chelper/serialqueue.c)
+# ---------------------------------------------------------------------------
+
+SQ_MIN_RTO = 0.025          # serialqueue.c:107  MIN_RTO
+SQ_MAX_RTO = 5.000          # serialqueue.c:108  MAX_RTO
+SQ_MAX_PENDING_BLOCKS = 12  # serialqueue.c:109  MAX_PENDING_BLOCKS
+SQ_MIN_REQTIME_DELTA = 0.100   # serialqueue.c:110  MIN_REQTIME_DELTA
+SQ_MIN_BACKGROUND_DELTA = 0.005  # serialqueue.c:111  MIN_BACKGROUND_DELTA
+SQ_MAX_CLOCK = 0x7FFFFFFFFFFFFFFF          # serialqueue.h:8
+SQ_BACKGROUND_PRIORITY_CLOCK = 0x7FFFFFFF00000000  # serialqueue.h:9
 
 
 class WireError(Exception):
@@ -557,10 +587,31 @@ def open_transport(spec):
 # KlippyPeer: framing, identify, commands, simplified reliable sender
 # ---------------------------------------------------------------------------
 
+class _SentBlock:
+    """One unacked outgoing block (serialqueue.c 'struct queue_message')."""
+    __slots__ = ("seq", "wire", "receive_time")
+
+    def __init__(self, seq, wire, receive_time):
+        self.seq = seq                # unbounded send_seq value
+        self.wire = wire              # canonical block bytes (for retransmit)
+        self.receive_time = receive_time  # est. monotonic time block finished TX
+
+
+class _ClockEstimate:
+    """Port of 'struct clock_estimate' (msgblock.h:37) + clock_fill."""
+    __slots__ = ("est_freq", "conv_time", "conv_clock")
+
+    def __init__(self):
+        self.est_freq = 0.0
+        self.conv_time = 0.0
+        self.conv_clock = 0
+
+
 class KlippyPeer:
     def __init__(self, transport, verbose=False,
                  loss_rate=0.0, delay_s=0.0, corrupt_rate=0.0,
-                 rto=0.10, max_retries=30):
+                 rto=None, max_retries=30, window_timeout=10.0,
+                 baud=None):
         self.transport = transport
         self.verbose = verbose
         self.dict = Dictionary()
@@ -569,19 +620,46 @@ class KlippyPeer:
         self.loss_rate = loss_rate
         self.delay_s = delay_s
         self.corrupt_rate = corrupt_rate
-        # Simplified serialqueue state.
-        self._seq = 0
-        self._unacked = []          # list of seq numbers awaiting ack
-        self._last_send = 0.0
-        self._rto = rto
-        self._max_retries = max_retries
+        # Reliable-sender state (serialqueue.c 'struct serialqueue').
+        # Sequence numbers are unbounded counters; only the low 4 bits go
+        # on the wire.  send_seq starts at 0 (first block seq nibble 0),
+        # which both upstream firmware (command.c next_sequence=0x10) and
+        # KlipperDevice accept immediately; upstream klippy instead
+        # starts send_seq=1 and resyncs via the init-ack path
+        # (serialqueue.c:199-200,261) - same steady-state semantics.
+        self._send_seq = 0
+        self._receive_seq = 0
+        self._sent = deque()          # _SentBlock queue (sent_queue)
+        self._need_ack_bytes = 0
+        self._last_ack_bytes = 0
+        self._last_ack_seq = 0
+        self._ignore_nak_seq = 0
+        self._retransmit_seq = 0
+        self._rtt_sample_seq = None
+        self._srtt = 0.0
+        self._rttvar = 0.0
+        self._rto = SQ_MIN_RTO if rto is None else float(rto)
+        self._max_retries = max_retries  # kept for API compat; upstream
+        # retransmits indefinitely, so this is currently unused.
+        self._idle_time = 0.0
+        self._retransmit_deadline = None
+        self._nak_pending = False
+        self._wire_freq = float(baud) if baud else 0.0
+        self._receive_window = 0       # bytes; 0 = disabled until dict
+        self._window_timeout = window_timeout
+        # reqclock/minclock gating state.
+        self._ce = _ClockEstimate()
+        self._upcoming = []            # gated messages awaiting min_clock
+        self._gated_ready = []         # released, awaiting req_clock send
+        self._servicing_gated = False
         self._rxbuf = b""
         self._pending = []          # decoded messages awaiting consumers
         self._waiters = []          # (predicate, deadline, result)
         self._output_handler = None
         self._stats = {"tx_blocks": 0, "rx_blocks": 0, "rx_acks": 0,
                        "retries": 0, "bad_crc": 0, "dropped": 0,
-                       "unknown_msgs": 0}
+                       "unknown_msgs": 0, "window_waits": 0,
+                       "invalid_seq": 0}
 
     # -- construction helpers ---------------------------------------------
 
@@ -629,29 +707,209 @@ class KlippyPeer:
             block = bytes(b)
         return block, delay
 
-    def _send_block(self, content):
+    # -- serialqueue send-side port -----------------------------------------
+    #
+    # The methods below mirror klippy/chelper/serialqueue.c.  Line numbers
+    # refer to the pinned upstream checkout.
+
+    def _bittime(self, nbytes):
+        """calculate_bittime (:176-186), UART 8N1 only (no CAN tunnel)."""
+        if self._wire_freq <= 0.0 or nbytes == 0:
+            return 0.0
+        return nbytes * 10.0 / self._wire_freq
+
+    def _window_full(self):
+        """check_send_command window gates (:603-614)."""
+        if self._send_seq - self._receive_seq >= SQ_MAX_PENDING_BLOCKS:
+            return True
+        if self._send_seq > self._receive_seq and self._receive_window:
+            need_ack_bytes = self._need_ack_bytes + MAX_BLOCK
+            if self._last_ack_seq < self._receive_seq:
+                need_ack_bytes += self._last_ack_bytes
+            if need_ack_bytes > self._receive_window:
+                return True
+        return False
+
+    def _wait_window(self, timeout=None):
+        """Block until the send window opens (upstream defers instead)."""
+        if not self._window_full():
+            return
+        limit = self._window_timeout if timeout is None else timeout
+        deadline = time.monotonic() + max(0.0, limit)
+        self._stats["window_waits"] += 1
+        while self._window_full():
+            if time.monotonic() >= deadline:
+                raise WireError(
+                    "send window full: send_seq=%d receive_seq=%d "
+                    "pending=%d need_ack_bytes=%d"
+                    % (self._send_seq, self._receive_seq,
+                       len(self._sent), self._need_ack_bytes))
+            self._pump_rx(timeout=0.01)
+
+    def _send_block(self, content, timeout=None):
+        """Queue one block for transmission (build_and_send_command :472)."""
         if len(content) > MAX_CONTENT:
             raise WireError("content too large for one block")
-        block = self._build_block(self._seq, content)
-        sent_seq = self._seq
-        self._seq = (self._seq + 1) & SEQ_MASK
-        block, delay = self._inject_faults(block)
-        self._unacked.append((sent_seq, content))
-        if block is not None:
-            if delay:
-                time.sleep(delay)
-            self.transport.write(block)
+        self._wait_window(timeout)
+        now = time.monotonic()
+        seq = self._send_seq
+        block = self._build_block(seq, content)
+        self._send_seq += 1
+        # Wire-time model: receive_time = when this block finishes TX
+        # (:519-525).  idle_time tracks cumulative bit time on the link.
+        finish = max(now, self._idle_time) + self._bittime(len(block))
+        self._idle_time = finish
+        was_empty = not self._sent
+        self._sent.append(_SentBlock(seq, block, finish))
+        self._need_ack_bytes += len(block)
+        # Arm retransmit timer only when the queue was empty (:526-527);
+        # deadline = wire-finish + rto.
+        if was_empty:
+            self._retransmit_deadline = finish + self._rto
+        # First unacked block of a burst becomes the RTT sample (:528-529).
+        if self._rtt_sample_seq is None:
+            self._rtt_sample_seq = seq
+        # First transmission goes through the fault injector; entry.wire
+        # keeps the canonical bytes for retransmission.
+        tx, delay = self._inject_faults(block)
+        if delay:
+            time.sleep(delay)
+        if tx is not None:
+            self.transport.write(tx)
             self._stats["tx_blocks"] += 1
-            self._last_send = time.monotonic()
+
+    def _update_receive_seq(self, rseq, now):
+        """update_receive_seq (:190-247): retire acked blocks + RFC6298."""
+        sent_seq = self._receive_seq
+        last_receive_sent_time = 0.0
+        while True:
+            if not self._sent:
+                # Ack for a message not sent: connection init resync
+                # (:197-201).  receive_seq still advances to rseq.
+                self._send_seq = rseq
+                last_receive_sent_time = 0.0
+                break
+            head = self._sent.popleft()
+            self._need_ack_bytes -= len(head.wire)
+            sent_seq += 1
+            if rseq == sent_seq:
+                # Found the sent block corresponding to rseq (:207-211).
+                last_receive_sent_time = head.receive_time
+                self._last_ack_bytes = len(head.wire)
+                break
+        self._receive_seq = rseq
+
+        # RTT sampling -> adaptive RTO (:217-238).
+        if (self._rtt_sample_seq is not None
+                and rseq > self._rtt_sample_seq
+                and last_receive_sent_time):
+            delta = now - last_receive_sent_time
+            if not self._srtt:
+                self._rttvar = delta / 2.0
+                self._srtt = delta * 10.0  # higher start default (:224)
+            else:
+                self._rttvar = (3.0 * self._rttvar
+                                + abs(self._srtt - delta)) / 4.0
+                self._srtt = (7.0 * self._srtt + delta) / 8.0
+            rttvar4 = self._rttvar * 4.0
+            if rttvar4 < 0.001:
+                rttvar4 = 0.001
+            self._rto = self._srtt + rttvar4
+            if self._rto < SQ_MIN_RTO:
+                self._rto = SQ_MIN_RTO
+            elif self._rto > SQ_MAX_RTO:
+                self._rto = SQ_MAX_RTO
+            self._rtt_sample_seq = None
+
+        # Re-arm retransmit timer (:239-246).
+        if not self._sent:
+            self._retransmit_deadline = None
+        else:
+            self._retransmit_deadline = (now + self._rto
+                                         + self._bittime(len(self._sent[0].wire)))
+
+    def _retransmit_event(self, now, nak=False):
+        """retransmit_event (:422-469): resend all pending blocks."""
+        # Upstream does tcflush(TCOFLUSH) for UART first (:426-430); our
+        # transports write synchronously so there is no kernel TX queue
+        # to flush - skipped.
+        parts = [bytes([SYNC_BYTE])]
+        buflen = 1
+        first_buflen = 0
+        nblocks = 0
+        for entry in self._sent:
+            # Canonical bytes; fault injector re-applied per round so the
+            # campaign's loss/corrupt model still exercises retransmits.
+            tx, _delay = self._inject_faults(entry.wire)
+            if tx is None:
+                continue
+            parts.append(tx)
+            buflen += len(tx)
+            nblocks += 1
+            if not first_buflen:
+                first_buflen = len(tx) + 1  # +1 leading SYNC (:442-443)
+        if nblocks:
+            try:
+                self.transport.write(b"".join(parts))
+            except WireError:
+                raise
+            self._stats["tx_blocks"] += nblocks
+            self._stats["retries"] += 1
+        # RTO update (:448-463).
+        if nak:
+            # Retransmit due to nak: no RTO backoff (:449-454).
+            self._ignore_nak_seq = self._receive_seq
+            if self._receive_seq < self._retransmit_seq:
+                # Second nak for this retransmit - don't allow third.
+                self._ignore_nak_seq = self._retransmit_seq
+        else:
+            # Retransmit due to timeout: exponential backoff (:455-460).
+            self._rto *= 2.0
+            if self._rto > SQ_MAX_RTO:
+                self._rto = SQ_MAX_RTO
+            self._ignore_nak_seq = self._send_seq
+        self._retransmit_seq = self._send_seq
+        self._rtt_sample_seq = None
+        self._idle_time = now + self._bittime(buflen)
+        self._retransmit_deadline = (now + self._rto
+                                     + self._bittime(first_buflen or MIN_BLOCK))
+
+    def _check_retransmit(self):
+        """Fire retransmit_event when the deadline or a NAK requests it."""
+        now = time.monotonic()
+        if not self._sent:
+            self._retransmit_deadline = None
+            self._nak_pending = False
+            return
+        nak = self._nak_pending
+        due = (nak or (self._retransmit_deadline is not None
+                       and now >= self._retransmit_deadline))
+        if not due:
+            return
+        self._nak_pending = False
+        self._retransmit_event(now, nak=nak)
+
+    def _rx_timeout(self, timeout):
+        """Cap the rx wait so retransmit deadlines are not overslept."""
+        if self._retransmit_deadline is None:
+            return timeout
+        remain = self._retransmit_deadline - time.monotonic()
+        if remain <= 0.0:
+            return 0.0
+        if timeout <= 0.0 or remain < timeout:
+            return remain
+        return timeout
 
     def _pump_rx(self, timeout=0.0):
-        """Read transport bytes, extract complete blocks, decode content."""
+        """Read transport bytes, extract blocks, drive sender timers."""
+        self._service_gated()
         try:
-            data = self.transport.read_ready(timeout)
+            data = self.transport.read_ready(self._rx_timeout(timeout))
         except WireError:
             raise
         if data:
             self._rxbuf += data
+        now = time.monotonic()
         # Extract blocks: len byte at [0], trailer at [len-3:].
         while True:
             buf = self._rxbuf
@@ -666,7 +924,6 @@ class KlippyPeer:
                 break
             block = buf[:msglen]
             self._rxbuf = buf[msglen:]
-            seq = block[1] & SEQ_MASK
             if block[msglen - 1] != SYNC_BYTE:
                 self._stats["bad_crc"] += 1
                 continue
@@ -677,30 +934,30 @@ class KlippyPeer:
                 continue
             self._stats["rx_blocks"] += 1
             content = block[HEADER:msglen - TRAILER]
+            # Sequence tracking for EVERY valid block
+            # (handle_message :255-268).  MCU->host seq = last received
+            # host seq + 1, shared counter space.
+            rseq_delta = (((block[1] & SEQ_MASK)
+                           - (self._receive_seq & SEQ_MASK)) & SEQ_MASK)
+            rseq = self._receive_seq + rseq_delta
+            if rseq != self._receive_seq:
+                if rseq > self._send_seq and self._receive_seq != 0:
+                    # Ack for a message not sent / out of order: drop the
+                    # whole block, content included (:261-266).
+                    self._stats["invalid_seq"] += 1
+                    continue
+                self._update_receive_seq(rseq, now)
             if not content:
-                # ACK block: acknowledge matching (or oldest) sent block.
+                # ACK/NAK block (:289-295).
                 self._stats["rx_acks"] += 1
-                self._ack(seq)
+                if self._last_ack_seq < rseq:
+                    self._last_ack_seq = rseq
+                elif rseq > self._ignore_nak_seq and self._sent:
+                    # Duplicate ack is a Nak - fast retransmit (:293-295).
+                    self._nak_pending = True
                 continue
             self._handle_content(content)
-
-    def _ack(self, seq):
-        # Upstream acks echo the seq of the acknowledged block.  Be lenient:
-        # prefer an exact seq match, else drop the oldest unacked.
-        for i, (s, _c) in enumerate(self._unacked):
-            if s == seq:
-                del self._unacked[i]
-                return
-        if self._unacked:
-            self._unacked.pop(0)
-
-    def _retransmit_check(self):
-        now = time.monotonic()
-        if self._unacked and now - self._last_send > self._rto:
-            self._stats["retries"] += 1
-            # Resend all unacked contents? We only kept seqs; store contents.
-            # (Handled by caller keeping _unacked as (seq, content) pairs.)
-            pass
+        self._check_retransmit()
 
     # -- message decode ------------------------------------------------------
 
@@ -750,6 +1007,118 @@ class KlippyPeer:
                             params[pname + "_name"] = en
                 self._pending.append(params)
 
+    # -- clock estimate + reqclock/minclock gating ----------------------------
+    #
+    # Ports of clock_to_time/clock_from_time/clock_fill (msgblock.c:204-227)
+    # and the upcoming->ready->send gating of check_upcoming_queues /
+    # check_send_command (serialqueue.c:537-660).
+
+    def set_clock_est(self, est_freq, conv_time, conv_clock):
+        """serialqueue_set_clock_est (:1009-1018): install the MCU clock
+        estimate used for reqclock/minclock gating."""
+        self._ce.est_freq = float(est_freq)
+        self._ce.conv_time = float(conv_time)
+        self._ce.conv_clock = int(conv_clock)
+
+    def _clock_to_time(self, clock):
+        """clock_to_time (msgblock.c:203-208)."""
+        if self._ce.est_freq <= 0.0:
+            return self._ce.conv_time
+        return (self._ce.conv_time
+                + (int(clock) - self._ce.conv_clock) / self._ce.est_freq)
+
+    def _clock_from_time(self, when):
+        """clock_from_time (msgblock.c:210-214)."""
+        if self._ce.est_freq <= 0.0:
+            return self._ce.conv_clock
+        return (int((when - self._ce.conv_time) * self._ce.est_freq + 0.5)
+                + self._ce.conv_clock)
+
+    def _enqueue_gated(self, content, minclock, reqclock):
+        """Queue a message for clock-gated transmission.
+
+        min_clock releases the message from upcoming->ready once the
+        estimated MCU clock passes it (check_upcoming_queues :537-576);
+        req_clock gates the actual send until it is within
+        MIN_REQTIME_DELTA of the estimated ack clock (:629-646).
+        BACKGROUND_PRIORITY_CLOCK / 0 reqclock means 'send ASAP'.
+        """
+        reqclock = max(minclock, reqclock)
+        self._upcoming.append({"content": content,
+                               "min_clock": int(minclock),
+                               "req_clock": int(reqclock)})
+        self._stats["gated_queued"] = (self._stats.get("gated_queued", 0) + 1)
+
+    def _gated_req_clock(self, msg, now):
+        """Effective req_clock; background priority -> soon (:637-640)."""
+        rc = msg["req_clock"]
+        if rc == SQ_BACKGROUND_PRIORITY_CLOCK or rc == 0:
+            return self._clock_from_time(
+                now + SQ_MIN_REQTIME_DELTA + SQ_MIN_BACKGROUND_DELTA)
+        return rc
+
+    def _service_gated(self):
+        """Release/send clock-gated messages (command_event path)."""
+        if self._servicing_gated:
+            return
+        if not self._upcoming and not self._gated_ready:
+            return
+        self._servicing_gated = True
+        try:
+            now = time.monotonic()
+            if self._upcoming:
+                if self._ce.est_freq <= 0.0:
+                    # No clock estimate: degrade gracefully and release
+                    # everything (upstream would stall upcoming messages
+                    # until serialqueue_set_clock_est arrives).
+                    self._gated_ready.extend(self._upcoming)
+                    self._upcoming = []
+                else:
+                    # ack_clock: estimated MCU clock when the next ack for
+                    # in-flight data arrives (:597-600).
+                    idle = max(now, self._idle_time)
+                    ack_clock = self._clock_from_time(
+                        idle + self._bittime(MIN_BLOCK))
+                    still = []
+                    for m in self._upcoming:
+                        if m["min_clock"] <= ack_clock:
+                            self._gated_ready.append(m)
+                        else:
+                            still.append(m)
+                    self._upcoming = still
+            if not self._gated_ready:
+                return
+            if self._ce.est_freq <= 0.0:
+                send_all = True
+            else:
+                idle = max(now, self._idle_time)
+                ack_clock = self._clock_from_time(
+                    idle + self._bittime(MIN_BLOCK))
+                min_req = min(self._gated_req_clock(m, now)
+                              for m in self._gated_ready)
+                reqdelta = int(SQ_MIN_REQTIME_DELTA * self._ce.est_freq)
+                # Send when earliest req_clock is within MIN_REQTIME_DELTA
+                # of the ack clock (:644-646); once open, upstream drains
+                # the whole ready set.
+                send_all = min_req <= ack_clock + reqdelta
+            if not send_all:
+                return
+            ready = sorted(self._gated_ready,
+                           key=lambda m: self._gated_req_clock(m, now))
+            self._gated_ready = []
+            for i, m in enumerate(ready):
+                try:
+                    content = m["content"]
+                    for j in range(0, len(content), MAX_CONTENT):
+                        self._send_block(content[j:j + MAX_CONTENT])
+                except WireError:
+                    # Window timeout / dead peer: requeue this and the
+                    # remaining messages rather than dropping them.
+                    self._gated_ready = ready[i:] + self._gated_ready
+                    raise
+        finally:
+            self._servicing_gated = False
+
     # -- identify handshake ----------------------------------------------------
 
     def _identify_request_content(self, offset, count):
@@ -775,10 +1144,11 @@ class KlippyPeer:
         deadline = time.monotonic() + timeout
         while True:
             content = self._identify_request_content(len(blob), chunk)
-            block = self._build_block(self._seq, content)
-            self._seq = (self._seq + 1) & SEQ_MASK
-            self.transport.write(block)
-            self._stats["tx_blocks"] += 1
+            # identify goes through the reliable sender like upstream
+            # (serialhdl._get_identify_data uses send_with_response); the
+            # per-try resend below is the application-level retry.
+            remaining = max(0.05, deadline - time.monotonic())
+            self._send_block(content, timeout=remaining)
             # Wait for identify_response; resend on a short per-try timeout
             # (upstream serialqueue retransmits unacked blocks similarly).
             got = None
@@ -809,38 +1179,52 @@ class KlippyPeer:
                 break
             blob += data
         self.dict.process_identify(blob)
+        # Upstream _start_session reads SERIAL_BAUD / RECEIVE_WINDOW from
+        # the dictionary and configures the serialqueue (serialhdl.py).
+        try:
+            baud = float(self.dict.config.get("SERIAL_BAUD") or 0)
+            if baud > 0:
+                self._wire_freq = baud
+        except (TypeError, ValueError):
+            pass
+        try:
+            rw = int(self.dict.config.get("RECEIVE_WINDOW") or 0)
+            if rw > 0:
+                self._receive_window = rw
+        except (TypeError, ValueError):
+            pass
         self.connected = True
         return self.dict
 
     # -- command sending ------------------------------------------------------
 
-    def send_command(self, msgname, **params):
-        content = self.dict.create_command(msgname, params)
-        # Content may exceed one block; split into <=MAX_CONTENT chunks and
-        # track all seqs for ack.
+    def _send_content(self, content, minclock=0, reqclock=0):
+        """Send encoded content, clock-gated when minclock/reqclock set."""
+        if minclock or reqclock:
+            self._enqueue_gated(content, minclock, reqclock)
+            return
+        # Content may exceed one block; split into <=MAX_CONTENT chunks.
         for i in range(0, len(content), MAX_CONTENT):
             self._send_block(content[i:i + MAX_CONTENT])
+
+    def send_command(self, msgname, minclock=0, reqclock=0, **params):
+        """Send a dict command.  minclock/reqclock are MCU clock ticks
+        (see _enqueue_gated); 0/0 sends immediately like before.
+
+        Clock-gated sends are asynchronous: they go out on the next
+        _pump_rx()/pump()/query() call once their clocks are due."""
+        content = self.dict.create_command(msgname, params)
+        self._send_content(content, minclock, reqclock)
+
+    def pump(self, timeout=0.0):
+        """Service gated sends, rx blocks, and retransmit timers once."""
+        self._pump_rx(timeout=timeout)
 
     def _pump_until(self, predicate, timeout):
         """Pump rx + retransmit until predicate(msg) or timeout."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self._pump_rx(timeout=0.02)
-            # Retransmit unacked blocks on RTO.
-            now = time.monotonic()
-            if self._unacked and now - self._last_send > self._rto:
-                # Resend stored contents.
-                for seq, content in list(self._unacked):
-                    block = self._build_block(seq, content)
-                    block, _d = self._inject_faults(block)
-                    if block is not None:
-                        try:
-                            self.transport.write(block)
-                            self._stats["tx_blocks"] += 1
-                        except WireError:
-                            raise
-                self._stats["retries"] += 1
-                self._last_send = now
             for p in list(self._pending):
                 if predicate(p):
                     self._pending.remove(p)
@@ -853,11 +1237,12 @@ class KlippyPeer:
         raise NotImplementedError
 
     def query(self, msgname, params=None, response=None, timeout=3.0,
-              retries=5):
+              retries=5, minclock=0, reqclock=0):
         """Send a command and wait for its response message.
 
         Retries the command on timeout like upstream SerialRetryCommand.
-        Returns the decoded params dict.
+        minclock/reqclock are optional MCU clock ticks forwarded to the
+        gated sender.  Returns the decoded params dict.
         """
         params = params or {}
         response = response or msgname
@@ -869,15 +1254,13 @@ class KlippyPeer:
             except WireError as e:
                 last_err = e
                 break
-            # Send in blocks; remember contents for potential resend.
-            for i in range(0, len(content), MAX_CONTENT):
-                self._send_block(content[i:i + MAX_CONTENT])
+            self._send_content(content, minclock, reqclock)
             def pred(p, _r=response):
                 return p.get("#name") == _r
             got = self._pump_until(pred, timeout)
             if got is not None:
                 return got
-            # Backoff then resend (fresh seq numbers).
+            # Backoff then resend (fresh seq numbers / re-gated).
             time.sleep(delay)
             delay *= 2.0
         raise WireError("no '%s' response to '%s' %s (last: %s)"
@@ -944,6 +1327,11 @@ class KlippyPeer:
             nominal = float(self.dict.config.get("CLOCK_FREQ", ""))
         except (TypeError, ValueError):
             nominal = None
+        # Feed the serialqueue clock estimate (serialqueue_set_clock_est)
+        # so reqclock/minclock gating can engage.  conv point = last sample.
+        if est_freq and samples_data:
+            t_last, c_last = samples_data[-1]
+            self.set_clock_est(est_freq, t_last, c_last)
         return {
             "uptime": up, "samples": samples_data,
             "est_freq": est_freq, "nominal_freq": nominal,
@@ -962,10 +1350,310 @@ class KlippyPeer:
             pass
 
     def stats(self):
-        return dict(self._stats)
+        s = dict(self._stats)
+        # Live serialqueue state for soak monitoring.
+        s.update({
+            "pending_blocks": len(self._sent),
+            "send_seq": self._send_seq,
+            "receive_seq": self._receive_seq,
+            "srtt": self._srtt,
+            "rttvar": self._rttvar,
+            "rto": self._rto,
+            "gated_upcoming": len(self._upcoming),
+            "gated_ready": len(self._gated_ready),
+        })
+        return s
 
     def set_output_handler(self, fn):
         self._output_handler = fn
+
+
+# ---------------------------------------------------------------------------
+# Self-test: in-process fake MCU exercising windowing, retransmit, gating
+# ---------------------------------------------------------------------------
+
+def _build_wire_block(seq, content):
+    """Device-side block builder (same framing as _build_block)."""
+    msglen = MIN_BLOCK + len(content)
+    seqbyte = (seq & SEQ_MASK) | SEQ_DEST
+    out = bytearray([msglen, seqbyte])
+    out.extend(content)
+    crc = crc16_ccitt(out)
+    out.append(crc[0])
+    out.append(crc[1])
+    out.append(SYNC_BYTE)
+    return bytes(out)
+
+
+class FakeMcuDevice:
+    """Minimal device-side peer for --selftest.
+
+    Implements upstream firmware ack semantics (src/command.c): a single
+    next_sequence counter incremented per *received* host block; every
+    response/ack block carries that counter (last received + 1).  An
+    out-of-order or duplicate host block gets a NAK (empty block with the
+    current expected seq).  Optional faults: silently drop the next N
+    valid blocks (no ack), or inject duplicate acks.
+    """
+
+    def __init__(self, with_dict=True):
+        self.next_seq = 0          # expected host seq / our TX seq (nibble)
+        self.to_host = bytearray() # bytes the host should read
+        self.rx_contents = []      # decoded contents of accepted blocks
+        self.bad_blocks = 0
+        self._inbuf = bytearray()
+        self.drop = 0              # silently drop next N valid blocks
+        self.identify_blob = b""
+        if with_dict:
+            doc = {
+                "commands": {"get_uptime": 100, "get_clock": 101,
+                             "queue_step": 102},
+                "responses": {"uptime high=%u clock=%u": 200,
+                              "clock clock=%u": 201},
+                "output": {},
+                "enumerations": {},
+                "config": {"CLOCK_FREQ": "50000000",
+                           "SERIAL_BAUD": "250000"},
+                "version": "selftest",
+            }
+            self.identify_blob = zlib.compress(json.dumps(doc).encode())
+        self.clock32 = 123456
+
+    # -- host->device direction -------------------------------------------
+
+    def feed(self, data):
+        self._inbuf += data
+        while True:
+            buf = self._inbuf
+            if len(buf) < MIN_BLOCK:
+                break
+            msglen = buf[0]
+            if msglen < MIN_BLOCK or msglen > MAX_BLOCK:
+                self._inbuf = buf[1:]
+                continue
+            if len(buf) < msglen:
+                break
+            block = bytes(buf[:msglen])
+            del self._inbuf[:msglen]
+            if block[msglen - 1] != SYNC_BYTE:
+                self.bad_blocks += 1
+                continue
+            stored = (block[msglen - 3] << 8) | block[msglen - 2]
+            crc = crc16_ccitt(block[:msglen - TRAILER])
+            if ((crc[0] << 8) | crc[1]) != stored:
+                self.bad_blocks += 1
+                continue
+            self._handle_block(block[1] & SEQ_MASK,
+                               block[HEADER:msglen - TRAILER])
+
+    def _queue_block(self, content):
+        self.to_host += _build_wire_block(self.next_seq, content)
+
+    def _queue_ack(self):
+        self._queue_block(b"")
+
+    def _handle_block(self, seq, content):
+        if self.drop > 0:
+            # Silent loss: the block never arrived - next_seq must NOT
+            # advance (a real UART drop is invisible to the device).
+            self.drop -= 1
+            return
+        if seq != self.next_seq:
+            # Out-of-order/duplicate: NAK with current expected seq
+            # (upstream command_find_block 'nak' path).
+            self._queue_ack()
+            return
+        self.next_seq = (self.next_seq + 1) & SEQ_MASK
+        self.rx_contents.append(content)
+        self._respond(content)
+        self._queue_ack()
+
+    def _respond(self, content):
+        if not content:
+            return
+        pos = 0
+        try:
+            msgid, pos = decode_int(content, pos)
+        except WireError:
+            return
+        msgid &= 0xFFFFFFFF
+        if msgid == MSGID_IDENTIFY:
+            offset, pos = decode_int(content, pos)
+            count, _pos = decode_int(content, pos)
+            chunk = self.identify_blob[offset:offset + count]
+            resp = bytearray()
+            resp.extend(encode_int(MSGID_IDENTIFY_RESPONSE))
+            resp.extend(encode_int(offset))
+            resp.append(len(chunk))
+            resp.extend(chunk)
+            self._queue_block(bytes(resp))
+        elif msgid == 101:  # get_clock
+            resp = bytearray()
+            resp.extend(encode_int(201))
+            resp.extend(encode_int(self.clock32))
+            self._queue_block(bytes(resp))
+        elif msgid == 100:  # get_uptime
+            resp = bytearray()
+            resp.extend(encode_int(200))
+            resp.extend(encode_int(7))    # high
+            resp.extend(encode_int(42))   # clock
+            self._queue_block(bytes(resp))
+        # queue_step (102) and anything else: ack only.
+
+    # -- test hooks ---------------------------------------------------------
+
+    def dup_ack(self):
+        """Inject a duplicate ack (empty block, current seq)."""
+        self.to_host += _build_wire_block(self.next_seq, b"")
+
+    def pending_rx(self):
+        data = bytes(self.to_host)
+        self.to_host.clear()
+        return data
+
+
+class _FakeTransport:
+    """KlippyPeer transport backed by a FakeMcuDevice (in-process)."""
+
+    def __init__(self, device):
+        self.device = device
+
+    def open(self):
+        return self
+
+    def close(self):
+        pass
+
+    def fileno(self):
+        return -1
+
+    def read_ready(self, timeout=0.0):
+        return self.device.pending_rx()
+
+    def write(self, data):
+        self.device.feed(data)
+
+    def reopen(self):
+        return self.open()
+
+
+def _selftest():
+    """Plain-assert self test: windowing, retransmit, gating, identify."""
+    failures = []
+
+    def check(name, cond, detail=""):
+        if cond:
+            print("  ok   %s" % name)
+        else:
+            failures.append(name)
+            print("  FAIL %s  %s" % (name, detail))
+
+    # -- 1. identify + query over the reliable sender ------------------------
+    dev = FakeMcuDevice(with_dict=True)
+    peer = KlippyPeer.for_transport(_FakeTransport(dev))
+    peer.connect(timeout=5.0)
+    check("identify", peer.connected and "get_clock" in peer.dict.messages_by_name)
+    r = peer.query("get_clock", {}, "clock", timeout=2.0, retries=1)
+    check("query_get_clock", r.get("clock") == dev.clock32, repr(r))
+    st = peer.stats()
+    check("adaptive_rto_bounds",
+          SQ_MIN_RTO <= st["rto"] <= SQ_MAX_RTO, "rto=%s" % st["rto"])
+    check("rtt_sampled", st["srtt"] >= 0.0 and st["pending_blocks"] == 0,
+          repr({k: st[k] for k in ("srtt", "rttvar", "rto", "pending_blocks")}))
+    check("wire_freq_from_dict", peer._wire_freq == 250000.0,
+          repr(peer._wire_freq))
+    peer.close()
+
+    # -- 2. windowing: silent device fills the 12-block window --------------
+    dev2 = FakeMcuDevice(with_dict=False)
+    dev2.drop = 1000   # never ack anything
+    peer2 = KlippyPeer.for_transport(_FakeTransport(dev2),
+                                     window_timeout=0.4)
+    peer2.transport.open()
+    sent = 0
+    try:
+        for i in range(SQ_MAX_PENDING_BLOCKS):
+            peer2._send_block(b"\x63")
+            sent += 1
+        peer2._send_block(b"\x63")   # 13th must wait, then time out
+        check("window_blocks_13th", False, "no WireError raised")
+    except WireError as e:
+        check("window_blocks_13th", "window" in str(e), str(e))
+    check("window_wait_counted", peer2.stats()["window_waits"] >= 1,
+          repr(peer2.stats()["window_waits"]))
+    check("window_pending", len(peer2._sent) == SQ_MAX_PENDING_BLOCKS,
+          repr(len(peer2._sent)))
+
+    # -- 3. retransmit on timeout + adaptive RTO -----------------------------
+    dev3 = FakeMcuDevice(with_dict=False)
+    dev3.drop = 1       # first block transmission is silently lost
+    peer3 = KlippyPeer.for_transport(_FakeTransport(dev3))
+    peer3.transport.open()
+    peer3._send_block(b"\x63")
+    # First copy dropped; RTO (starts at MIN_RTO) retransmits verbatim.
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and peer3._sent:
+        peer3._pump_rx(timeout=0.01)
+        time.sleep(0.005)
+    check("retransmit_recovers",
+          not peer3._sent and len(dev3.rx_contents) == 1,
+          "pending=%d rx=%d retries=%d"
+          % (len(peer3._sent), len(dev3.rx_contents),
+             peer3.stats()["retries"]))
+    check("retries_counted", peer3.stats()["retries"] >= 1,
+          repr(peer3.stats()))
+    st3 = peer3.stats()
+    check("rto_adapted_or_bounded",
+          SQ_MIN_RTO <= st3["rto"] <= SQ_MAX_RTO, "rto=%s" % st3["rto"])
+
+    # -- 4. NAK / duplicate ack -> fast retransmit ---------------------------
+    dev4 = FakeMcuDevice(with_dict=False)
+    peer4 = KlippyPeer.for_transport(_FakeTransport(dev4))
+    peer4.transport.open()
+    peer4._send_block(b"\x63")
+    peer4._pump_rx(timeout=0.05)          # let the ack arrive
+    check("baseline_acked", not peer4._sent, repr(len(peer4._sent)))
+    dev4.drop = 1                        # second block lost in transit
+    peer4._send_block(b"\x63")           # new unacked block, never acked
+    # Inject a stale-seq ack (empty block) while the new block is still
+    # pending: rseq == receive_seq -> duplicate ack -> NAK -> fast
+    # retransmit (handle_message :291-295).
+    peer4._rxbuf += _build_wire_block(peer4._receive_seq & SEQ_MASK, b"")
+    retries_before = peer4.stats()["retries"]
+    t0 = time.monotonic()
+    peer4._pump_rx(timeout=0.2)
+    check("nak_fast_retransmit",
+          peer4.stats()["retries"] > retries_before
+          and time.monotonic() - t0 < 0.5,
+          "retries %d->%d" % (retries_before, peer4.stats()["retries"]))
+
+    # -- 5. reqclock/minclock gating ------------------------------------------
+    dev5 = FakeMcuDevice(with_dict=False)
+    peer5 = KlippyPeer.for_transport(_FakeTransport(dev5))
+    peer5.transport.open()
+    # No clock estimate: gated message flushes immediately (degraded mode).
+    peer5._send_content(b"\x63", minclock=5000, reqclock=5000)
+    peer5.pump(0.05)
+    check("gating_degraded_flush", len(dev5.rx_contents) == 1,
+          repr(len(dev5.rx_contents)))
+    # With a clock estimate: future min_clock holds the message.
+    dev5.rx_contents.clear()
+    peer5.set_clock_est(1000.0, time.monotonic(), 0)
+    peer5._send_content(b"\x63", minclock=10 ** 9, reqclock=10 ** 9)
+    peer5.pump(0.05)
+    peer5.pump(0.05)
+    check("gating_holds_future", len(dev5.rx_contents) == 0,
+          repr(len(dev5.rx_contents)))
+    # Move the conversion point so 'now' maps past min_clock (clock_from
+    # # time ~= (now - conv_time) * freq >= 1e9 needs conv_time ~2e6 s back).
+    peer5.set_clock_est(1000.0, time.monotonic() - 2.0e6, 0)
+    peer5.pump(0.05)
+    check("gating_releases_when_due", len(dev5.rx_contents) >= 1,
+          repr(len(dev5.rx_contents)))
+
+    print("selftest: %s" % ("PASS" if not failures else
+                            "FAIL %s" % failures))
+    return 0 if not failures else 1
 
 
 # ---------------------------------------------------------------------------
@@ -984,6 +1672,7 @@ def _cli():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("identify")
+    sub.add_parser("selftest", help="run in-process fake-MCU self test")
     p_send = sub.add_parser("send")
     p_send.add_argument("--command", required=True)
     p_send.add_argument("--response", default=None)
@@ -995,6 +1684,9 @@ def _cli():
     p_oids.add_argument("count", type=int, nargs="?", default=16)
 
     args = ap.parse_args()
+
+    if args.cmd == "selftest":
+        sys.exit(_selftest())
 
     if ":" in args.transport and args.transport.split(":")[0] in ("serial", "tcp", "file"):
         spec = args.transport

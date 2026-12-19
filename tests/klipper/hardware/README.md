@@ -147,7 +147,9 @@ scripts cannot guess (pin names/numbers, cycle ticks, sample counts).
 A minimal stdlib-only klippy wire-protocol peer: block framing
 (0x7e-synced, CRC-16/CCITT), signed-VLQ msgids/params, zlib+JSON data
 dictionary, identify handshake, enumerate-aware command encode/decode,
-and a simplified reliable sender (retransmit-until-ack).  It is **not**
+and a reliable sender porting upstream serialqueue send semantics (send
+window, cumulative ack/NAK, adaptive RTO, reqclock/minclock gating —
+see "Known gaps" item 2 for the remaining deltas).  It is **not**
 host2 and **not** klippy — it exists so the campaign can exercise the
 wire protocol against both real firmware and `KlipperDevice` today.
 
@@ -203,12 +205,20 @@ They are **documented, not fixed** — the campaign scaffolding made no
    until a scenario mode drives `tether_klippy` (or equivalent host2
    wiring) against the rig.
 
-2. **Simplified reliable sender.**  `klippy_wire.py` retransmits
-   unacked blocks on a fixed RTO and does not implement upstream's
-   serialqueue windowing, adaptive RTO, or reqclock/minclock gating.
-   Adequate for message-level validation; NOT adequate for timing-
-   sensitive motion.  Motion soak (group 5) is therefore a wire-level
-   approximation; true g-code soak needs the host path in gap 1.
+2. **Reliable sender: serialqueue send semantics ported, host-side
+   scheduling still absent.**  `klippy_wire.py` now implements upstream
+   `serialqueue.c` send-side behavior: a 12-block unacked send window
+   plus the `RECEIVE_WINDOW` byte gate, cumulative acks with duplicate-
+   ack NAK fast retransmit, RFC6298 adaptive RTO (`srtt + 4*rttvar`,
+   clamped [25 ms, 5 s]) with timeout backoff, and reqclock/minclock
+   gating driven by `clock_sync()`/`set_clock_est()` (degrades to
+   send-immediately when no clock estimate is known).  Remaining
+   divergences: no trsync deadline scheduling, no notify_id completion
+   tracking, no CAN bittime model, single FIFO (no command_queue
+   priorities), no packing of multiple messages per wire block, and
+   fault-injected drops still occupy window slots.  Motion soak
+   (group 5) remains a wire-level approximation; true g-code soak with
+   planner-side timing needs the host path in gap 1.
 
 3. **KlipperDevice peripheral coverage.**  `KlipperDevice` core handles
    identify/clock/oids/config/shutdown/stepper commands;
