@@ -195,6 +195,14 @@ public:
     /**@return True if the device is in shutdown state. */
     bool isShutdown() const { return shutdown_; }
 
+    /**
+     * @brief Request shutdown (firmware `try_shutdown`/`sched_shutdown`
+     *        equivalent, src/sched.c @ ce7002b).  Used by peripheral
+     *        emulations for safety timeouts (PWM/digital-out max_duration,
+     *        ADC out-of-range).  Latched until reset().
+     */
+    void requestShutdown() { shutdown_ = true; }
+
     /**@return True if finalize_config has been received. */
     bool isConfigFinalized() const { return configFinalized_; }
 

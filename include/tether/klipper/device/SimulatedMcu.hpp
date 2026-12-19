@@ -37,6 +37,7 @@
  */
 
 #include "tether/klipper/device/KlipperDevice.hpp"
+#include "tether/klipper/device/PeripheralEmu.hpp"
 #include "tether/klipper/device/TrsyncEmu.hpp"
 #include "tether/klipper/protocol/DataDictionary.hpp"
 #include "tether/klipper/transport/IByteStreamTransport.hpp"
@@ -89,6 +90,15 @@ public:
     TrsyncEmu& emu() { return *emu_; }
     const TrsyncEmu& emu() const { return *emu_; }
 
+    /// GPIO peripheral emulation (config_*/query for endstop, ADC, PWM,
+    /// digital-out, fan).  Constructed BEFORE emu_ so TrsyncEmu's
+    /// motion-aware endstop_query_state/endstop_home handlers overwrite
+    /// PeripheralEmu's simple pin-level fallback (CommandTable is
+    /// last-write-wins).  Tests can inject pin levels / ADC values via
+    /// periph().setEndstopLevel / setAnalogValue.
+    PeripheralEmu& periph() { return *periph_; }
+    const PeripheralEmu& periph() const { return *periph_; }
+
     const protocol::DataDictionary& dictionary() const { return dict_; }
     uint32_t clockFreqHz() const { return freq_; }
 
@@ -122,6 +132,10 @@ private:
     std::shared_ptr<transport::LoopbackTransport::SharedBuffer> h2d_, d2h_;
     std::shared_ptr<transport::LoopbackTransport> hostT_, devT_;
     std::unique_ptr<KlipperDevice> dev_;
+    // Declaration order matters: periph_ registers its handlers before
+    // emu_ so TrsyncEmu's endstop/trsync handlers take precedence, and
+    // both are ticked after dev_->pump() in pumpDevice().
+    std::unique_ptr<PeripheralEmu> periph_;
     std::unique_ptr<TrsyncEmu> emu_;
     std::chrono::steady_clock::time_point lastPump_;
 };

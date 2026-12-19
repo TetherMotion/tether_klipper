@@ -39,6 +39,9 @@ SimulatedMcu::SimulatedMcu(protocol::DataDictionary dict,
     dcfg.clockFreqHz = freq_;
     dev_ = std::make_unique<KlipperDevice>(devT_, dict_, dcfg);
     dev_->start();
+    // PeripheralEmu first: TrsyncEmu's endstop_query_state/endstop_home
+    // handlers must overwrite its simple pin-level fallback.
+    periph_ = std::make_unique<PeripheralEmu>(*dev_);
     emu_ = std::make_unique<TrsyncEmu>(*dev_);
     lastPump_ = std::chrono::steady_clock::now();
 }
@@ -58,6 +61,7 @@ void SimulatedMcu::pump()
 void SimulatedMcu::pumpDevice()
 {
     dev_->pump();
+    periph_->tick(*dev_);
     emu_->tick(*dev_);
 }
 
