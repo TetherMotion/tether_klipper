@@ -581,6 +581,28 @@ struct TrsyncEmu {
             auto bit = stopBindings_.find(e.trsyncOid);
             if (bit == stopBindings_.end())
                 continue;
+            if (getenv("HOMING_DEBUG2")) {
+                std::fprintf(stderr,
+                             "[emu2] endstop %d eval now=%llu mstart=%llu"
+                             " msoid=%d atDl=%d binds=",
+                             oid, (unsigned long long)now,
+                             (unsigned long long)e.motionStart,
+                             e.motionSoid, e.atDeadline ? 1 : 0);
+                for (int b : bit->second) {
+                    const StepperState& bs = steppers_[b];
+                    auto ap = e.armEnq.find(b);
+                    std::fprintf(stderr, " %d(pos=%lld prev=%lld enq=%lld"
+                                 " tgt=%lld act=%d pend=%zu nr=%d)",
+                                 b, (long long)bs.pos,
+                                 (long long)bs.prevPos,
+                                 (long long)bs.enqPos,
+                                 ap == e.armEnq.end() ? -999999 :
+                                     (long long)ap->second,
+                                 bs.active ? 1 : 0, bs.pending.size(),
+                                 bs.needReset ? 1 : 0);
+                }
+                std::fprintf(stderr, "\n");
+            }
             if (e.motionStart == 0) {
                 // Motion start: the first post-arm step is the one
                 // that executes once the pre-arm backlog drains —
@@ -598,22 +620,37 @@ struct TrsyncEmu {
                     if (pit == e.armEnq.end())
                         continue;
                     const int64_t tgt = pit->second;
-                    // Strict crossing covers folds that jump past
-                    // tgt; the equality clause covers pos landing
-                    // exactly on tgt (full pre-arm backlog drained)
-                    // — without it a move fully enqueued before the
-                    // arm would never register a motion start.
+                    // Eval-to-eval interval containment: several step
+                    // folds can run between endstop evaluations, and
+                    // prevPos/pos only bracket the LAST fold — a tgt
+                    // crossing in an earlier fold of the same gap is
+                    // invisible there (the Y-homing failure: pos jumped
+                    // 0 -> -13 across three folds and the 0 crossing
+                    // was never observed).  evalPos holds the executed
+                    // position at the previous evaluation (armPos at
+                    // arm time), so [evalPos,pos] spans every fold.
+                    // pos == tgt exactly (full pre-arm backlog drained,
+                    // move fully enqueued before the arm) is covered
+                    // because the arrival eval sees ep != pos == tgt.
+                    int64_t& ep = e.evalPos[soid];
+                    const int64_t lo = std::min(ep, st.pos);
+                    const int64_t hi = std::max(ep, st.pos);
                     const bool crossed =
-                        (st.prevPos <= tgt && st.pos > tgt) ||
-                        (st.prevPos >= tgt && st.pos < tgt) ||
-                        (st.pos == tgt && st.pos != st.prevPos);
+                        st.pos != ep && lo <= tgt && tgt <= hi;
                     if (crossed) {
                         e.motionStart = now;
                         e.motionSoid = soid;
                         e.motionStartPos = tgt;
+                        // Anchor the hitPos eval interval at the motion
+                        // start point, not the detection position: pos
+                        // may already be past tgt (and past a recorded
+                        // switch position) by the time an eval observes
+                        // the crossing, and the first hitPos check must
+                        // still span everything traversed since arm.
                         e.evalPos[soid] = tgt;
                         break;
                     }
+                    ep = st.pos;
                 }
                 // A move fully enqueued before the arm lands exactly on
                 // armEnq and stops there, so the crossing above fires on
