@@ -673,8 +673,23 @@ struct TrsyncEmu {
                 const int64_t ehi = std::max(ep, st.pos);
                 const bool contains =
                     hp->second.pos >= elo && hp->second.pos <= ehi;
+                // The approach direction belongs to THIS arm's
+                // motion, not to the arm that first measured the
+                // switch: a degenerate first homing (zero-step
+                // move — the toolhead already sits at the target)
+                // records dir=+1 by default while the real
+                // approach may run the other way, which would
+                // leave beyond < 0 forever and expire the trsync.
+                // travelled is measured from motionStartPos — the
+                // backlog-drain point on the release side — so its
+                // sign is the direction leaving that side.  The
+                // recorded dir is only a fallback for an arm that
+                // has produced no net travel yet.
+                const int dir = travelled > 0 ? 1
+                                : travelled < 0 ? -1
+                                                : hp->second.dir;
                 const int64_t beyond =
-                    (st.pos - hp->second.pos) * hp->second.dir;
+                    (st.pos - hp->second.pos) * dir;
                 fire = contains && beyond >= 0 && st.pos != ep;
                 ep = st.pos;
                 if (getenv("HOMING_DEBUG") &&
