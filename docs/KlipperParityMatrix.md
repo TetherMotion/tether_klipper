@@ -1,10 +1,17 @@
 # Klipper parity matrix
 
 Baseline: see `dependencies/reference/klipper-upstream.VERSION`.
-Plan source: `KLIPPER-PLAN.md` section 7.
+Plan source: GitHub issues — parent #4 (P5 parity-fixture campaign) and
+its children (#25–#29); the Jinja-dialect decisions live under closed
+parent #3 (#22–#24).  (Formerly `KLIPPER-PLAN.md` §7, migrated to
+issues.)
 
-Status values: `PENDING`, `PASS`, `FAIL`, `N/A`. Do not mark `PASS` merely
-because a command/object exists; the row must match behavior/output/status.
+Status values: `PENDING`, `PASS`, `FAIL`, `N/A`, `DEVIATION`. Do not mark
+`PASS` merely because a command/object exists; the row must match
+behavior/output/status.  `DEVIATION` marks behavior that intentionally
+differs from upstream — it requires a recorded reason in the row's
+Notes column (e.g. the `{{ ... }}` Jinja extension, see the template
+conformance section).
 
 | Fixture | Config parse | Startup result | Objects | Commands | Status | Output | Errors | Motion | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

@@ -1,9 +1,11 @@
 # Pinned Klipper upstream reference for host2 parity work.
 #
-# This file records the read-only behavioral baseline described in
-# KLIPPER-PLAN.md.  It is intentionally not a git submodule and is not linked
-# into Tether.  Upstream Klipper is GPL-licensed; Tether host2 code must be
-# implemented from observed behavior, not copied from upstream sources.
+# This file records the read-only behavioral baseline described in the
+# klippy parity tracking issues (GitHub issue #4 and children; formerly
+# KLIPPER-PLAN.md).  It is intentionally not a git submodule and is not
+# linked into Tether.  Upstream Klipper is GPL-licensed; Tether host2
+# code must be implemented from observed behavior, not copied from
+# upstream sources — see the "Upstream parity" section of AGENTS.md.
 #
 # Source repository: https://github.com/Klipper3d/klipper.git
 # Upstream branch inspected: master
@@ -17,5 +19,5 @@
 #   git -C <klipper-checkout> archive --format=tar ce7002bedf37e938bb483572949f3703ac6476cb | sha256sum
 # SHA256 (tar): aeab8ec1744bde76f6949ba64e9d2d41e6af093937956d1f7ad1ecae84a8865b
 #
-# Licensing note: see KLIPPER-PLAN.md section 2.2 before copying any upstream
-# text, tests, fixtures, or documentation into this repository.
+# Licensing note: upstream Klipper is GPL — implement from observed
+# behavior only; see AGENTS.md "Upstream parity" and issue #4.
