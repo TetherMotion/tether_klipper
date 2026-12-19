@@ -117,7 +117,7 @@ McuI2c::McuI2c(Mcu& mcu, std::optional<std::string> bus, int addr,
     mcu_.registerConfigCallback([this] { buildConfig(); });
     // Upstream registers klippy:connect -> _handle_connect so i2c_write
     // calls issued during config init flush after the bus is configured.
-    // host2's config exchange is async, so klippy:connect fires before
+    // master's config exchange is async, so klippy:connect fires before
     // build_config ran; the post-init callback is the point where the
     // config commands are already on the wire (upstream ordering).
     mcu_.registerPostInitCallback([this] { handleConnect(); });
@@ -327,7 +327,7 @@ Task<ResponseParams> McuI2c::i2cTransfer(std::vector<uint8_t> write,
     // Upstream i2c_transfer has no _configured gate: its config exchange
     // runs synchronously ahead of the klippy:connect handlers, so reads
     // issued at connect time are already ordered after i2c_set_bus on
-    // the wire.  host2's exchange is async — hold the transfer until
+    // the wire.  master's exchange is async — hold the transfer until
     // build_config ran.  configured_ flips inside finalizeConfig, and
     // the config commands are sent later in the same reply callback,
     // so no i2c command can overtake i2c_set_bus.

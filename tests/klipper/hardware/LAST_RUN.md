@@ -19,5 +19,5 @@ Notes for the first run:
   see README "Required hardware".
 - Group 2 needs `klipper_posdrive_sim` (or a future standalone
   `tether_klipper` device binary) listening on TCP.
-- Groups with SKIP rows are expected until the host2 gaps in README
+- Groups with SKIP rows are expected until the master gaps in README
   "Known gaps" are closed; record accepted SKIPs here.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""host2 <-> upstream "linux process" MCU firmware smoke test (issue #6 / P7).
+"""master <-> upstream "linux process" MCU firmware smoke test (issue #6 / P7).
 
 End-to-end check that the production host (``tether_klippy``, a
 HostInstance + reactor port of upstream ``klippy/klippy.py``) can connect
@@ -22,7 +22,7 @@ pseudo-terminal pair and symlinks a well-known path
 On the host side, upstream ``klippy/mcu.py`` treats any ``[mcu] serial``
 path starting with ``/dev/rpmsg_`` or ``/tmp/klipper_host_`` as a "pipe"
 connection (``serialhdl.SerialReader.connect_pipe`` — plain
-``O_RDWR|O_NOCTTY`` open, no termios/baud).  host2 mirrors this in
+``O_RDWR|O_NOCTTY`` open, no termios/baud).  master mirrors this in
 ``Mcu``/``PipeTransport`` (``noTermios`` mode), so the same config works:
 
     [mcu]
@@ -285,7 +285,7 @@ def main():
         log("firmware up: %s -> %s"
             % (HOST_MCU_PATH, os.readlink(HOST_MCU_PATH)))
 
-        # -- start host2 ------------------------------------------------------
+        # -- start master ------------------------------------------------------
         host_log_f = open(host_log, "wb")
         host = subprocess.Popen(
             [tether_klippy, "-I", GCODE_TTY_PATH, cfg_path],
@@ -337,7 +337,7 @@ def main():
             if line.startswith("Loaded MCU"):
                 ver = line.strip()
                 break
-        print("PASS: host2 reached klippy:ready against upstream linux "
+        print("PASS: master reached klippy:ready against upstream linux "
               "MCU firmware")
         print("      %s" % ver)
         print("      M115 -> %s" % " | ".join(reply.splitlines()))

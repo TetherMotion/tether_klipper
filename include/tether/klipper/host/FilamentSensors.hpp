@@ -2,7 +2,7 @@
 
 /**
  * @file FilamentSensors.hpp
- * @brief Host2 filament sensor modules (KLIPPY-064), porting
+ * @brief Master filament sensor modules (KLIPPY-064), porting
  * klippy/extras/filament_switch_sensor.py, filament_motion_sensor.py,
  * tsl1401cl_filament_width_sensor.py and hall_filament_width_sensor.py
  * (pinned Klipper commit ce7002b).

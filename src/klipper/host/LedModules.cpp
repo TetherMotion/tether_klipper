@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 /**
  * @file LedModules.cpp
- * @brief Host2 port of the upstream LED modules (KLIPPY-066), pinned
+ * @brief Master port of the upstream LED modules (KLIPPY-066), pinned
  *        Klipper commit ce7002bedf37e938bb483572949f3703ac6476cb:
  *
  *  - klippy/extras/led.py       — LEDHelper + PrinterPWMLED ([led <name>])
@@ -154,7 +154,7 @@ bool paramTruthy(const ResponseParams& params, const char* name)
 /**
  * Defer `fn` until the module's MCU configuration commands exist —
  * models upstream's blocking klippy:connect ordering (which runs after
- * the whole config exchange) in the asynchronous host2 connect flow.
+ * the whole config exchange) in the asynchronous master connect flow.
  * Fires exactly once: immediately when the MCU is already configured,
  * otherwise on klippy:connect once finalized or via the MCU post-init
  * callback (whichever lands first).

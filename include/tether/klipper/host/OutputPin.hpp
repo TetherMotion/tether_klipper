@@ -2,7 +2,7 @@
 
 /**
  * @file OutputPin.hpp
- * @brief Host2 port of the shared support machinery of upstream
+ * @brief Master port of the shared support machinery of upstream
  *        klippy/extras/output_pin.py (pinned Klipper commit ce7002b):
  *        GCodeRequestQueue (motion-queue-aware deferred pin updates) and
  *        PrinterTemplateEvaluator (display_template-driven fan/output

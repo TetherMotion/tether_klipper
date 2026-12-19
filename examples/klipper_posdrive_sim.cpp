@@ -78,7 +78,7 @@ int main(int argc, char* argv[]) {
     // values are static unless changed through the emu API.
     kl::device::PeripheralEmu periph(device);
     // Motion-aware trsync/endstop/stepper emulation (same model the
-    // host2 test fixture uses) so a klippy host can run real homing and
+    // master test fixture uses) so a klippy host can run real homing and
     // stepping flows, not just posdrive.  Registered after PeripheralEmu
     // so its endstop_query_state/queue_step handlers take precedence.
     kl::device::TrsyncEmu motionEmu(device);

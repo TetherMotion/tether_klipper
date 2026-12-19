@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// AdvancedProbes.cpp — host2 ports of klippy/extras probe modules
+// AdvancedProbes.cpp — master ports of klippy/extras probe modules
 // (KLIPPY-065, pinned Klipper commit ce7002bedf37e938bb483572949f3703ac6476cb):
 //
 //   - generic probe-session helpers (probe.py generic forms)

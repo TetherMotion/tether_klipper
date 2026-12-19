@@ -2,7 +2,7 @@
 
 /**
  * @file PrinterObject.hpp
- * @brief Base class for all host2 Klipper printer objects (port of the
+ * @brief Base class for all master Klipper printer objects (port of the
  * PrinterObject concept in klippy.py / extras modules).
  *
  * Every object registered in Printer::objects derives from this.  Objects

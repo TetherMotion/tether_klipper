@@ -2,7 +2,7 @@
 
 /**
  * @file WebhookServerSocket.hpp
- * @brief Host2 port of klippy/webhooks.py ServerSocket + ClientConnection:
+ * @brief Master port of klippy/webhooks.py ServerSocket + ClientConnection:
  * the AF_UNIX 'apiserver' transport carrying WebRequest frames
  * (compact JSON + 0x03) between external clients and the Webhooks object.
  *

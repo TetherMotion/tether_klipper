@@ -2,7 +2,7 @@
 
 /**
  * @file Webhooks.hpp
- * @brief Host2 port of klippy/webhooks.py: the 'webhooks' printer object,
+ * @brief Master port of klippy/webhooks.py: the 'webhooks' printer object,
  * endpoint + mux-endpoint registry, remote-method calls, and the G-code /
  * object-query helpers (GCodeHelper / QueryStatusHelper).
  *
@@ -100,7 +100,7 @@ public:
     const std::optional<StatusValue>& response() const { return response_; }
 
     /**
-     * Mark this request as answered asynchronously (host2 extension —
+     * Mark this request as answered asynchronously (master extension —
      * upstream endpoints are always synchronous because MCU queries
      * block the reactor).  Webhooks::handleRequest() then skips
      * finish()/send; the endpoint completes the request later through

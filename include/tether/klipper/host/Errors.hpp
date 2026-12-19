@@ -2,7 +2,7 @@
 
 /**
  * @file Errors.hpp
- * @brief Exception types for the Klipper host2 compatibility layer.
+ * @brief Exception types for the Klipper master compatibility layer.
  *
  * Mirrors the distinct error classes used by upstream klippy: command
  * errors (gcode.CommandError), config errors (configfile.error),

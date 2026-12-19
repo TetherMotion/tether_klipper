@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// BedMesh.cpp — host2 port of klippy/extras/bed_mesh.py (KLIPPY-042)
+// BedMesh.cpp — master port of klippy/extras/bed_mesh.py (KLIPPY-042)
 
 #include "tether/klipper/host/BedMesh.hpp"
 

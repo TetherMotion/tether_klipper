@@ -256,7 +256,7 @@ Task<void> EnvSensorBase::initRoutine()
         co_await initSensor();
     } catch (const std::exception& e) {
         // Upstream lets connect-time init errors propagate to klippy's
-        // connect error path; host2 logs and leaves the sensor idle.
+        // connect error path; master logs and leaves the sensor idle.
         if (printer_)
             printer_->log(std::string("env sensor init failed: ") +
                           e.what());

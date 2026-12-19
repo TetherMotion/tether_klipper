@@ -1,0 +1,57 @@
+{
+  "scenario": "host-path",
+  "timestamp": "2026-12-19T21:57:54+0100",
+  "results": [
+    {
+      "name": "startup->ready",
+      "status": "PASS",
+      "detail": "klippy:ready against klipper_posdrive_sim:55533"
+    },
+    {
+      "name": "mcu identify+config",
+      "status": "PASS",
+      "detail": "Loaded MCU 'mcu' 137 commands (1.0.0 / tether_klipper)"
+    },
+    {
+      "name": "M115 info query",
+      "status": "PASS",
+      "detail": "ok FIRMWARE_NAME:Klipper FIRMWARE_VERSION:tether_klipper 0.1.0"
+    },
+    {
+      "name": "M114 position report",
+      "status": "PASS",
+      "detail": "X:0.000 Y:0.000 Z:0.000 E:0.000"
+    },
+    {
+      "name": "G4 dwell",
+      "status": "PASS",
+      "detail": "ok"
+    },
+    {
+      "name": "status polling",
+      "status": "PASS",
+      "detail": "3x M114 ok"
+    },
+    {
+      "name": "homing G28 X",
+      "status": "PASS",
+      "detail": "endstop triggered, axis homed"
+    },
+    {
+      "name": "motion (FORCE_MOVE stepper_x)",
+      "status": "PASS",
+      "detail": "host queued steps to device MCU"
+    },
+    {
+      "name": "post-motion status",
+      "status": "PASS",
+      "detail": "M114 ok after homing+move"
+    },
+    {
+      "name": "host log clean",
+      "status": "PASS",
+      "detail": "no exception/config markers"
+    }
+  ],
+  "stats_extra": {}
+}

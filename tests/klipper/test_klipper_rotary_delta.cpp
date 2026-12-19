@@ -4,8 +4,8 @@
  *        known-position verification, and KinematicsTransform integration.
  *
  * The [rotary_delta] config-parsing tests were dropped with the facade
- * (settings()-dump coverage); host2 config coverage lives in
- * test_klipper_host2_kinematics.cpp.
+ * (settings()-dump coverage); master config coverage lives in
+ * test_klipper_master_kinematics.cpp.
  */
 
 #include <gtest/gtest.h>

@@ -866,7 +866,7 @@ void GcodeDispatch::cmdHelp(GcodeCommand& gcmd)
     if (!isPrinterReady_)
         lines.push_back("Printer is not ready - not all commands available.");
     lines.push_back("Available extended commands:");
-    // Upstream iterates sorted(self.gcode_handlers); host2 keeps sync and
+    // Upstream iterates sorted(self.gcode_handlers); master keeps sync and
     // async handler maps separate, so merge them into one sorted pass.
     std::set<std::string> cmds;
     for (const auto& [cmd, handler] : *activeHandlers_)

@@ -2,7 +2,7 @@
 
 /**
  * @file Palette2.hpp
- * @brief Host2 '[palette2]' module (KLIPPY-064) — port of
+ * @brief Master '[palette2]' module (KLIPPY-064) — port of
  * klippy/extras/palette2.py (pinned Klipper commit ce7002b, Palette 2
  * firmware 9.0.9+ Omega protocol).
  *
@@ -12,7 +12,7 @@
  * blocking reads become non-blocking drains inside reactor timers, and
  * the reactor.pause()-based _wait_for_heartbeat becomes a coroutine —
  * upstream's in-callback pause is not expressible (and would deadlock)
- * on the host2 reactor, which runs gcode handlers and timers on one
+ * on the master reactor, which runs gcode handlers and timers on one
  * thread.
  */
 

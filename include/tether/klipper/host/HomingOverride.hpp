@@ -2,7 +2,7 @@
 
 /**
  * @file HomingOverride.hpp
- * @brief Host2 port of klippy/extras/homing_override.py (KLIPPY-044).
+ * @brief Master port of klippy/extras/homing_override.py (KLIPPY-044).
  *
  * [homing_override] replaces G28 with a user gcode_macro template,
  * optionally forcing the toolhead position first (set_position_x/y/z).

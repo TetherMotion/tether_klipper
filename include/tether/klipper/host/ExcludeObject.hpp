@@ -2,7 +2,7 @@
 
 /**
  * @file ExcludeObject.hpp
- * @brief Host2 exclude_object — port of klippy/extras/exclude_object.py
+ * @brief Master exclude_object — port of klippy/extras/exclude_object.py
  * (KLIPPY-037): cancel moves toward/inside named objects via a
  * gcode_move transform.
  *

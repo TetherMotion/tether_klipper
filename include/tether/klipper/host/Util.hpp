@@ -34,7 +34,7 @@ std::string getLinuxVersion();
 /**
  * @brief Resolved path of the running executable (/proc/self/exe).
  *        Used for the webhooks `info` python_path field — upstream sends
- *        sys.executable; host2's meaningful equivalent is the host binary.
+ *        sys.executable; master's meaningful equivalent is the host binary.
  */
 std::string executablePath();
 

@@ -1,6 +1,6 @@
 /**
  * @file matrix_teststand_host.cpp
- * @brief Example: tether_klipper host2 host for the matrix_teststand firmware.
+ * @brief Example: tether_klipper master host for the matrix_teststand firmware.
  *
  * @details
  * This example connects to a running `matrix_teststand` firmware (the
@@ -8,7 +8,7 @@
  * protocol endpoint — the PTY that the firmware creates at
  * /tmp/klipper_host_mcu (override with --mcu-path).
  *
- * It runs the host2 stack directly — no KlippyInstance facade:
+ * It runs the master stack directly — no KlippyInstance facade:
  *
  *   - host::HostInstance owns the Printer/Reactor; the [mcu] transport
  *     is a PipeTransport onto the firmware PTY (dictionary download,
@@ -20,7 +20,7 @@
  *     The E axis (and any XYZ slot beyond --axes) is bound to a firmware
  *     *dummy* stepper so stray E moves are swallowed instead of
  *     triggering the firmware's "unknown stepper oid" shutdown.
- *   - klippy::KlippyServer + KlippyServerHost2 mirror the host2 object
+ *   - klippy::KlippyServer + KlippyServerMaster mirror the master object
  *     registry into the Moonraker-compatible API, and KlippyHttpServer
  *     serves it to Fluidd/Mainsail.
  *
@@ -84,7 +84,7 @@
 #include "tether/klipper/host/StatusTypes.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
 #include "tether/klipper/klippy/KlippyServer.hpp"
-#include "tether/klipper/klippy/KlippyServerHost2.hpp"
+#include "tether/klipper/klippy/KlippyServerMaster.hpp"
 #include "tether/klipper/http/KlippyHttpServer.hpp"
 #include "tether/klipper/protocol/CommandTable.hpp"
 #include "tether/klipper/transport/PipeTransport.hpp"
@@ -164,7 +164,7 @@ std::string fwDirPinName(int slot, bool real)
     return "PIN_DUMMY_" + std::to_string(slot % 3) + "_DIR";
 }
 
-/// @brief Write a cartesian printer.cfg for the host2 stack.
+/// @brief Write a cartesian printer.cfg for the master stack.
 ///
 /// Three [stepper_*] sections (X/Y/Z) plus an [extruder] give
 /// kinematics, the planner and MCUStepper objects real motion.
@@ -456,7 +456,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    std::printf("=== matrix_teststand host (host2 + Fluidd/Mainsail) ===\n\n");
+    std::printf("=== matrix_teststand host (master + Fluidd/Mainsail) ===\n\n");
     std::printf("Configuration:\n");
     std::printf("  MCU endpoint:    %s\n", mcuPath.c_str());
     std::printf("  Real axes:       %d\n", axisCount);
@@ -528,7 +528,7 @@ int main(int argc, char* argv[]) {
             return host::statusNull();
         });
 
-    // KlippyServer is the Moonraker API service layer; the host2 bridge
+    // KlippyServer is the Moonraker API service layer; the master bridge
     // mirrors printer objects/endpoints into it once klippy is ready.
     klipsrv::KlippyServer server;
     server.registerFileRoot("gcodes", gcodesRoot, true);
@@ -607,7 +607,7 @@ int main(int argc, char* argv[]) {
     }
 
     // Post-connect wiring must run on the reactor thread.
-    std::unique_ptr<klipsrv::KlippyServerHost2> bridge;
+    std::unique_ptr<klipsrv::KlippyServerMaster> bridge;
     std::atomic<bool> wired{false};
     reactor.post([&] {
         mcu = dynamic_cast<host::Mcu*>(
@@ -795,8 +795,8 @@ int main(int argc, char* argv[]) {
                 });
         }
 
-        // KlippyServerHost2 bridge: touches reactor state in its ctor.
-        bridge = std::make_unique<klipsrv::KlippyServerHost2>(server,
+        // KlippyServerMaster bridge: touches reactor state in its ctor.
+        bridge = std::make_unique<klipsrv::KlippyServerMaster>(server,
                                                            printer);
         wired = true;
     });

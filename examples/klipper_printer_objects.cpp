@@ -1,12 +1,12 @@
 /**
  * @file klipper_printer_objects.cpp
- * @brief Example: printer object model and status queries (host2).
+ * @brief Example: printer object model and status queries (master).
  *
  * @details
  * This example demonstrates the printer object model exposed by
- * Tether's Klipper layer. A SimPrinter (host2 HostInstance +
+ * Tether's Klipper layer. A SimPrinter (master HostInstance +
  * device::SimulatedMcu) loads a printer.cfg covering most module
- * families; a klippy::KlippyServer + KlippyServerHost2 bridge then
+ * families; a klippy::KlippyServer + KlippyServerMaster bridge then
  * serves the Moonraker objects/* surface, and the example queries it
  * the same way Moonraker does:
  *
@@ -33,7 +33,7 @@
 #include "common/SimPrinter.hpp"
 
 #include "tether/klipper/klippy/KlippyServer.hpp"
-#include "tether/klipper/klippy/KlippyServerHost2.hpp"
+#include "tether/klipper/klippy/KlippyServerMaster.hpp"
 
 #include <cstdio>
 #include <map>
@@ -230,10 +230,10 @@ int main() {
     SimPrinter printer(config, opts);
     printer.bindHeater("extruder", "extruder");
     printer.bindHeater("heater_bed", "bed");
-    // Deep probe descends: same trigger-step budget the host2 tests use.
+    // Deep probe descends: same trigger-step budget the master tests use.
     printer.sim().emu().defaultTriggerSteps = 800;
 
-    std::printf("Tether Klipper Printer Object Model (host2)\n");
+    std::printf("Tether Klipper Printer Object Model (master)\n");
     std::printf("=============================================\n");
     std::printf("Config file: %s\n", printer.configPath().c_str());
 
@@ -241,10 +241,10 @@ int main() {
     printer.start();
     std::printf("Printer is ready\n");
 
-    // Bridge the host2 object registry into a Moonraker-facing
+    // Bridge the master object registry into a Moonraker-facing
     // KlippyServer — the same path the UDS/HTTP layers use.
     KlippyServer server;
-    KlippyServerHost2 bridge(server, printer.printer());
+    KlippyServerMaster bridge(server, printer.printer());
 
     const auto allObjects = server.listObjects();
     std::printf("Registered printer objects: %zu\n", allObjects.size());
@@ -303,7 +303,7 @@ int main() {
     printSection("Summary");
     std::printf("Total registered printer objects: %zu\n",
                 allObjects.size());
-    std::printf("\nObject categories (host2 modules):\n");
+    std::printf("\nObject categories (master modules):\n");
     std::printf("  Core:        toolhead, gcode_move, print_stats,\n"
                 "               virtual_sdcard, display_status, webhooks\n");
     std::printf("  Heaters:     extruder, heater_bed, heaters,\n"

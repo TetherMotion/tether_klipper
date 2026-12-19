@@ -1,6 +1,6 @@
 /**
  * @file test_klipper_utilities.cpp
- * @brief Tests for host2 utility modules (KLIPPY-067):
+ * @brief Tests for master utility modules (KLIPPY-067):
  * save_variables, delayed_gcode, sdcard_loop, tuning_tower,
  * idle_timeout, garbage_collection.
  */

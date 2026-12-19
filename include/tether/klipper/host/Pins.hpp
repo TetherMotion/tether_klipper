@@ -2,7 +2,7 @@
 
 /**
  * @file Pins.hpp
- * @brief Host2 pin name handling (KLIPPY-020), porting klippy/pins.py and
+ * @brief Master pin name handling (KLIPPY-020), porting klippy/pins.py and
  * klippy/extras/board_pins.py: pin description parsing, alias/reservation
  * resolution, command translation, and pin sharing rules.
  */

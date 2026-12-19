@@ -5,7 +5,7 @@ KLIPPER-PLAN.md section 25.7 item 5: run representative print files for
 extended periods and monitor buffer time, retransmits, missed deadlines,
 step positions, and shutdowns.
 
-Reality check: a true g-code-driven soak requires the host2 planner +
+Reality check: a true g-code-driven soak requires the master planner +
 klippy instance (G-code -> MotionPlan -> queue_step scheduling with
 reqclock/minclock gating).  This script implements the wire-level
 equivalent it *can* do today:
@@ -17,8 +17,8 @@ equivalent it *can* do today:
   * FAIL on transport errors, unknown-message storms, or stalled
     stepper position while commands are being accepted
 
-A host2-driven g-code soak is documented as a gap in README.md; when a
-host2 binary exists this script's --gcode hook can be replaced by driving
+A master-driven g-code soak is documented as a gap in README.md; when a
+master binary exists this script's --gcode hook can be replaced by driving
 klippy's virtual SD instead.
 """
 
@@ -137,10 +137,10 @@ def run(args):
 
     # Full g-code soak — documented gap.
     checks.skip("gcode_soak",
-                "representative-print soak needs host2 planner + virtual "
+                "representative-print soak needs master planner + virtual "
                 "SD; see README gaps")
     checks.skip("buffer_time_missed_deadlines",
-                "reqclock/minclock gating + trsync deadlines are host2 "
+                "reqclock/minclock gating + trsync deadlines are master "
                 "serialqueue semantics not implemented by klippy_wire")
 
     peer.close()

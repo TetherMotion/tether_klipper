@@ -1,4 +1,4 @@
-// OutputPin.cpp — host2 port of the shared support machinery of
+// OutputPin.cpp — master port of the shared support machinery of
 // klippy/extras/output_pin.py (pinned Klipper commit ce7002b):
 // GCodeRequestQueue and PrinterTemplateEvaluator.
 

@@ -8,7 +8,7 @@ from the Tether monorepo (full git history preserved). It implements the
 Klipper wire protocol, the klippy host object model, G-code execution, the
 Moonraker-compatible UDS/HTTP APIs, and the native HTTP/WebSocket server for
 Mainsail/Fluidd — so stock Klipper frontends work against Tether-driven
-machines, and Klipper MCU firmware (incl. host2) can be hosted/emulated.
+machines, and Klipper MCU firmware (incl. master) can be hosted/emulated.
 
 Tether provides the motion kernel, fieldbus stacks (EtherCAT/CiA/Modbus/FSoE),
 g-code pipeline, and export components via `find_package(Tether)`.
@@ -51,7 +51,7 @@ ctest -j8 -E 'ThermalIntegration'
 # A specific suite/binary
 ./build/bin/tests/tether_klipper_features_tests --gtest_filter='KlippyUdsTest.*'
 ./build/bin/tests/tether_klipper_core_tests --gtest_filter='*Fuzz*:*Property*'
-./build/bin/tests/tether_klipper_host2_tests --gtest_print_time=0
+./build/bin/tests/tether_klipper_master_tests --gtest_print_time=0
 ./build/bin/tests/tether_klipper_http_tests
 ```
 
@@ -61,7 +61,7 @@ the affected quarter:
 | Binary | Contents |
 |--------|----------|
 | `tether_klipper_core_tests` | protocol/dict/config/transport/parsers + unmatched files |
-| `tether_klipper_host2_tests` | all `test_klipper_host2_*` MCU-emulation e2e tests |
+| `tether_klipper_master_tests` | all `test_klipper_master_*` MCU-emulation e2e tests |
 | `tether_klipper_motion_tests` | steppersync/stepcompress/trapq/toolhead/extruder/thermal/tmc/calibration |
 | `tether_klipper_features_tests` | e2e/tier/feature, reliability, uds/service, display/led, misc |
 | `tether_klipper_http_tests` | Drogon HTTP/WebSocket server tests |
@@ -79,8 +79,8 @@ threading model, and performance characteristics.
 
 1. **host::Printer / HostInstance** — Production host: loads printer.cfg,
    wires modules, runs the `Reactor` loop, owns `GCodeDispatch` + `get_status()`
-2. **KlippyServer + KlippyServerHost2** — Moonraker service layer; the
-   bridge mirrors host2 state into the server object registry (temporary)
+2. **KlippyServer + KlippyServerMaster** — Moonraker service layer; the
+   bridge mirrors master state into the server object registry (temporary)
 3. **KlippyUdsServer** — Thin UDS transport (delegates to KlippyServer)
 4. **KlippyHttpServer** — Thin HTTP/WebSocket transport for Mainsail/Fluidd (delegates to KlippyServer)
 5. **KlippyHost** — MCU communication client
@@ -146,10 +146,10 @@ New test files are automatically picked up by CMake on re-configure.
 ### Test Categories
 
 - `test_klipper_*.cpp` — Unit and integration tests
-- `test_klipper_host2_*.cpp` — host2 MCU-emulation end-to-end tests
+- `test_klipper_master_*.cpp` — master MCU-emulation end-to-end tests
 - `test_klipper_error_paths.cpp` — Error-path and failure injection tests
 - `test_klipper_fuzz.cpp` — Fuzz/property-based tests (VLQ, MessageBlock, JSON)
-- `test_helpers.hpp`, `host2_mcu_fixture.hpp`, `test_klipper_fake_clock.hpp` — shared fixtures
+- `test_helpers.hpp`, `master_mcu_fixture.hpp`, `test_klipper_fake_clock.hpp` — shared fixtures
 - `klipper/http/` — HTTP server unit tests (GlazeAdapter, JsonRpcDispatcher, WsSessionManager)
 - `hardware/scripts/*.py` — hardware test scripts
 - `modbus/test_klp.cpp` — Klipper-object Modbus bridge (`TETHER_MODBUS_KLIPPER`)
@@ -292,11 +292,11 @@ See `docs/extrusion/DeconvolutionControllers.md` and
 
 ### Klipper integration
 
-Not yet ported to host2. The facade-era integration
+Not yet ported to master. The facade-era integration
 (`KlippyInstance::ltiDeconvolver()` etc., `[extruder]` `deconvolution_*`
 keys, `SET_DECONVOLUTION_CONTROLLER`, `deconvolution` status object) was
 removed with `KlippyInstance`; the controllers themselves live in Tether
-`include/tether/control/extrusion/`. Re-integration should target a host2
+`include/tether/control/extrusion/`. Re-integration should target a master
 extruder module — see issue tracker for parity work.
 
 ## Klipper↔Modbus bridge
@@ -312,5 +312,5 @@ as Modbus registers/coils (`ModbusSensorObject`, `ModbusOutputObject`,
 `tools/klipper_parity/` holds the parity tooling; `docs/KlipperParityMatrix.md`
 tracks upstream-Klipper feature coverage.
 `dependencies/reference/klipper-upstream.VERSION` pins the read-only
-behavioral baseline (upstream Klipper is GPL — host2 code is implemented
+behavioral baseline (upstream Klipper is GPL — master code is implemented
 from observed behavior, not copied; see `KLIPPER-PLAN.md` notes in history).

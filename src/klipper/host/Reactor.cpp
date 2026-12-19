@@ -1,6 +1,6 @@
 /**
  * @file Reactor.cpp
- * @brief Host2 reactor implementation (port of upstream klippy/reactor.py).
+ * @brief Master reactor implementation (port of upstream klippy/reactor.py).
  */
 
 #include "tether/klipper/host/Reactor.hpp"

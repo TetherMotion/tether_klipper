@@ -2,7 +2,7 @@
 
 This directory contains the scaffolding for the hardware validation
 campaign tracked by GitHub issue #6 (formerly `KLIPPER-PLAN.md` §25.7 /
-ticket KLIPPY-074) before the host2 klippy reimplementation can be
+ticket KLIPPY-074) before the master klippy reimplementation can be
 declared parity-complete.  The campaign is executed by issue #39
 (P7.3).
 
@@ -62,7 +62,7 @@ Extended rig (groups 2, 4, 6):
 
 All files follow stock klipper `printer.cfg` syntax and are intended to
 be loadable by **both** upstream `klippy -i <cfg>` and (once the gap in
-"Known gaps" is closed) host2.  They are based on
+"Known gaps" is closed) master.  They are based on
 `tests/klipper/parity/fixtures/minimal_cartesian.cfg` with real pin
 names.
 
@@ -156,7 +156,7 @@ dictionary, identify handshake, enumerate-aware command encode/decode,
 and a reliable sender porting upstream serialqueue send semantics (send
 window, cumulative ack/NAK, adaptive RTO, reqclock/minclock gating —
 see "Known gaps" item 2 for the remaining deltas).  It is **not**
-host2 and **not** klippy — it exists so the campaign can exercise the
+master and **not** klippy — it exists so the campaign can exercise the
 wire protocol against both real firmware and `KlipperDevice` today.
 
 Transports: `serial:PATH[:BAUD]` (termios, incl. BOTHER for 250000),
@@ -250,7 +250,7 @@ simulator gap — `klipper_posdrive_sim` lacked `TrsyncEmu`.)
 
 4. **Restart coverage is transport-level.**  `shutdown` + close/reopen +
    re-identify proves the firmware comes back; it does not exercise
-   host2's `MCURestartHelper`/`Printer::requestRestart` paths.
+   master's `MCURestartHelper`/`Printer::requestRestart` paths.
 
 > Resolved since the campaign scaffolding was written (kept here for
 > provenance): the msgid VLQ divergence for msgids 96–127 is fixed —

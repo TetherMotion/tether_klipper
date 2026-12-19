@@ -404,7 +404,7 @@ FilamentMotionSensor::~FilamentMotionSensor() = default;
 void FilamentMotionSensor::handleReady()
 {
     auto extruderObj = printer_->lookupObject(extruderName_);
-    // Upstream looks up an object exposing find_past_position; the host2
+    // Upstream looks up an object exposing find_past_position; the master
     // equivalent is PrinterExtruder / PrinterExtruderStepper.
     if (auto* pe = dynamic_cast<PrinterExtruder*>(extruderObj.get())) {
         findPastPosition_ = [pe](double pt) {

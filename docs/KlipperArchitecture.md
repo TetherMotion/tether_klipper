@@ -5,17 +5,17 @@ which implements a Klipper-compatible host for Tether.
 
 ## Production topology
 
-The production path is **host2-native**: a `tether::klipper::host::Printer`
+The production path is **master-native**: a `tether::klipper::host::Printer`
 loads `printer.cfg`, wires MCU transports and host modules, and runs the
 `Reactor` event loop.  Two service surfaces sit on top:
 
 - `tether::klipper::http::KlippyHttpServer` — Moonraker-compatible HTTP +
-  WebSocket API (Mainsail/Fluidd), served directly from host2 state.
-- `klippy::KlippyServer` / `KlippyServerHost2` — the legacy UDS + service
+  WebSocket API (Mainsail/Fluidd), served directly from master state.
+- `klippy::KlippyServer` / `KlippyServerMaster` — the legacy UDS + service
   layer.  `KlippyServer` is printer-agnostic (objects registry, file roots,
-  job history, auth); `KlippyServerHost2` is a **temporary bridge** that
-  mirrors host2 `get_status()` snapshots into the server's object registry
-  and routes gcode/print-control endpoints through host2 `GCodeDispatch`.
+  job history, auth); `KlippyServerMaster` is a **temporary bridge** that
+  mirrors master `get_status()` snapshots into the server's object registry
+  and routes gcode/print-control endpoints through master `GCodeDispatch`.
   It exists only so the full Moonraker surface keeps working while the
   HTTP-native path matures; new work should target `KlippyHttpServer`.
 
@@ -33,12 +33,12 @@ standalone helpers (`FileSystemProvider`, `GCodeExportBridge`,
 ```
         ┌────────────────────────────────────────────┐
         │           KlippyHttpServer (http/)         │  Moonraker HTTP/WS
-        │         served from host2 get_status()     │
+        │         served from master get_status()     │
         └─────────────────────┬──────────────────────┘
                               │
    ┌──────────────────────────┼───────────────────────────┐
-   │            KlippyServer + KlippyServerHost2          │  UDS/Moonraker bridge
-   │   (objects registry ⇐ mirrored host2 snapshots)     │
+   │            KlippyServer + KlippyServerMaster          │  UDS/Moonraker bridge
+   │   (objects registry ⇐ mirrored master snapshots)     │
    └──────────────────────────┬───────────────────────────┘
                               │
         ┌─────────────────────▼──────────────────────┐
@@ -67,11 +67,11 @@ standalone helpers (`FileSystemProvider`, `GCodeExportBridge`,
    (`host/AllModules` + per-module files), and runs the `Reactor` loop.
    Owns `GCodeDispatch` for `gcode/script` and the `get_status()` object
    tree consumed by both HTTP and the UDS bridge.
-2. **KlippyServerHost2** — temporary bridge attaching host2 state to the
+2. **KlippyServerMaster** — temporary bridge attaching master state to the
    klippy service layer (see header doc for the full contract).
 3. **KlippyServer / KlippyUdsServer** — Moonraker-oriented service layer.
    Printer-agnostic; all printer state arrives through registered
-   `klippy::PrinterObject` adapters or the host2 bridge.
+   `klippy::PrinterObject` adapters or the master bridge.
 4. **KlipperDevice** — device-side protocol handler serving the data
    dictionary, command blocks and step generation to MCUs.
 5. **Transport** — byte-stream abstraction (serial, pipe, file, PTY,
@@ -80,12 +80,12 @@ standalone helpers (`FileSystemProvider`, `GCodeExportBridge`,
 ### Key interface boundaries
 
 - `klippy::PrinterObject` — SPI for objects exposed via UDS `objects/*`.
-  Host2 objects are adapted through `Host2StatusObject`; builtin objects
+  Master objects are adapted through `MasterStatusObject`; builtin objects
   (webhooks, gcode_move, toolhead, configfile, pause_resume,
   virtual_sdcard, display_status) live in `PrinterObjectsBuiltin.hpp`.
 - `klippy::JsonValue` — Moonraker/UDS protocol JSON type (~1400 uses in
   the service layer). Not a general JSON library.
-- `host::Reactor` — single-threaded event loop; all host2 callbacks and
+- `host::Reactor` — single-threaded event loop; all master callbacks and
   timers run on it. UDS/HTTP endpoints post work back via
   `Reactor::post`.
 
@@ -93,7 +93,7 @@ standalone helpers (`FileSystemProvider`, `GCodeExportBridge`,
 
 ```
 ┌─────────────────────────────────────────────────────┐
-│              Reactor thread (host2)                  │
+│              Reactor thread (master)                  │
 │   Printer event loop: transports, timers, gcode     │
 │   dispatch, get_status snapshots                     │
 ├─────────────────────────────────────────────────────┤
@@ -106,20 +106,20 @@ standalone helpers (`FileSystemProvider`, `GCodeExportBridge`,
 └─────────────────────────────────────────────────────┘
 ```
 
-- **Reactor** is single-threaded; all host2 objects are only touched from
+- **Reactor** is single-threaded; all master objects are only touched from
   it. Cross-thread access goes through `Reactor::post` or the
-  `KlippyServerHost2` alive-guarded callbacks.
+  `KlippyServerMaster` alive-guarded callbacks.
 - **KlippyUdsServer** uses `std::recursive_mutex`; endpoint handlers may
   call back into server methods.
-- **KlippyServerHost2** status reads happen on the calling (UDS/HTTP)
+- **KlippyServerMaster** status reads happen on the calling (UDS/HTTP)
   thread — the same cross-thread read profile the old facade objects had.
-  Actions that touch host2 coroutines are posted to the reactor.
+  Actions that touch master coroutines are posted to the reactor.
 
 ## Performance characteristics
 
 - **Protocol**: VLQ-encoded message blocks, CRC-16 CCITT. Data-dictionary
   and command-table lookups are `O(log n)`.
-- **host2 gcode dispatch**: coroutine-based; long-running commands
+- **master gcode dispatch**: coroutine-based; long-running commands
   (homing, mesh calibration) yield on the reactor.
 - **UDS server**: hand-written JSON parser/serializer, single-threaded
   `poll()` loop, ~64KB read buffer per client.
@@ -127,18 +127,18 @@ standalone helpers (`FileSystemProvider`, `GCodeExportBridge`,
 
 ## Key design decisions
 
-### 1. host2 is the production path
+### 1. master is the production path
 
 `host::Printer` + `Reactor` is the only supported runtime. The
-`KlippyInstance` facade was removed once `KlippyServerHost2` could mirror
-host2 state into the Moonraker service layer — no second object graph
+`KlippyInstance` facade was removed once `KlippyServerMaster` could mirror
+master state into the Moonraker service layer — no second object graph
 exists anymore.
 
-### 2. KlippyServerHost2 is a temporary bridge
+### 2. KlippyServerMaster is a temporary bridge
 
 It exists to keep the full Moonraker surface (UDS objects/*, file
 endpoints, job queue, users) working while `KlippyHttpServer` coverage
-catches up. New endpoints should be implemented host2-natively in the
+catches up. New endpoints should be implemented master-natively in the
 HTTP layer; the bridge should shrink, not grow.
 
 ### 3. Printer-agnostic service layer
@@ -149,7 +149,7 @@ removal possible without touching the endpoint code.
 
 ### 4. Single-threaded reactor
 
-All host2 state mutations happen on the reactor thread. This avoids
+All master state mutations happen on the reactor thread. This avoids
 locking in the hot path; cross-thread service calls are marshalled
 through posted callbacks with an alive-flag guard so the bridge can be
 torn down in any order.

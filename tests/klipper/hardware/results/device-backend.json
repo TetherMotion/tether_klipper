@@ -1,0 +1,87 @@
+{
+  "scenario": "device-backend",
+  "timestamp": "2026-12-19T21:55:42+0100",
+  "results": [
+    {
+      "name": "identify",
+      "status": "PASS",
+      "detail": "version='1.0.0' msgs=139 MCU='tether_klipper'"
+    },
+    {
+      "name": "get_uptime",
+      "status": "PASS",
+      "detail": "{'high': 0, 'clock': 0, '#name': 'uptime'}"
+    },
+    {
+      "name": "clock_sync",
+      "status": "PASS",
+      "detail": "est=50808272 Hz nominal=50000000.0"
+    },
+    {
+      "name": "allocate_oids",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "config_stepper",
+      "status": "PASS",
+      "detail": "accepted"
+    },
+    {
+      "name": "queue_step",
+      "status": "PASS",
+      "detail": "interval=2500 count=64"
+    },
+    {
+      "name": "stepper_get_position",
+      "status": "PASS",
+      "detail": "pos=64"
+    },
+    {
+      "name": "digital_out",
+      "status": "SKIP",
+      "detail": "config_digital_out needs params oid,pin,value,default_value,max_duration \u2014 supply via --set"
+    },
+    {
+      "name": "pwm_out",
+      "status": "SKIP",
+      "detail": "config_pwm_out needs params oid,pin,cycle_ticks,value,default_value,max_duration \u2014 supply via --set"
+    },
+    {
+      "name": "analog_in",
+      "status": "SKIP",
+      "detail": "config_analog_in needs params oid,pin \u2014 supply via --set"
+    },
+    {
+      "name": "endstop",
+      "status": "SKIP",
+      "detail": "config_endstop needs params oid,pin,pull_up \u2014 supply via --set"
+    },
+    {
+      "name": "shutdown",
+      "status": "PASS",
+      "detail": "command accepted"
+    }
+  ],
+  "stats_extra": {
+    "wire_stats": {
+      "tx_blocks": 80,
+      "rx_blocks": 155,
+      "rx_acks": 79,
+      "retries": 0,
+      "bad_crc": 0,
+      "dropped": 0,
+      "unknown_msgs": 0,
+      "window_waits": 0,
+      "invalid_seq": 0,
+      "pending_blocks": 1,
+      "send_seq": 80,
+      "receive_seq": 79,
+      "srtt": 0.025351362581167287,
+      "rttvar": 0.05019503086614277,
+      "rto": 0.22613148604573838,
+      "gated_upcoming": 0,
+      "gated_ready": 0
+    }
+  }
+}

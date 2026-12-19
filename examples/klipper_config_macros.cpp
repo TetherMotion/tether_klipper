@@ -3,7 +3,7 @@
  * @brief Example: config file parsing, config sections, and G-code macros.
  *
  * @details
- * This example demonstrates how Tether's Klipper layer (host2
+ * This example demonstrates how Tether's Klipper layer (master
  * HostInstance + device::SimulatedMcu via SimPrinter) handles
  * configuration files and G-code macros. It covers:
  *
@@ -18,7 +18,7 @@
  *   9. Output pin + neopixel sections
  *  10. Executing macros, macro variables and {placeholder} templates
  *
- * Sections that have no host2 module ([menu], [display] LCD,
+ * Sections that have no master module ([menu], [display] LCD,
  * [palette2] serial, named [homing_override]) are omitted; macros are
  * config-driven only, matching upstream Klipper.
  */
@@ -174,10 +174,10 @@ int main() {
     printer.bindHeater("extruder", "extruder");
     printer.bindHeater("heater_bed", "bed");
     // Probe descends need a deep travel budget before the emulated
-    // endstop/probe trigger fires (same value the host2 tests use).
+    // endstop/probe trigger fires (same value the master tests use).
     printer.sim().emu().defaultTriggerSteps = 800;
 
-    std::printf("Tether Klipper Config & Macros Example (host2)\n");
+    std::printf("Tether Klipper Config & Macros Example (master)\n");
     std::printf("=============================================\n");
     std::printf("Config file: %s\n", printer.configPath().c_str());
 

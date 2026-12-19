@@ -2,7 +2,7 @@
 
 /**
  * @file PulseCounter.hpp
- * @brief Host2 port of upstream klippy/extras/pulse_counter.py (pinned
+ * @brief Master port of upstream klippy/extras/pulse_counter.py (pinned
  *        Klipper commit ce7002b): MCU_counter (config_counter +
  *        query_counter MCU commands with counter_state serial responses)
  *        and FrequencyCounter (edge-rate derivation used by fan

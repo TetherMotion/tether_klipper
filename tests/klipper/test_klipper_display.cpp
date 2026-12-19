@@ -1,6 +1,6 @@
 /**
  * @file test_klipper_display.cpp
- * @brief Tests for the host2 display stack ported from upstream
+ * @brief Tests for the master display stack ported from upstream
  * display.py / LCD_chips.py / menu.py / menu_keys.py (KLIPPY-066):
  * LcdChip interface, PrinterLCD data-group rendering, SET_DISPLAY_GROUP
  * mux command, MenuManager/menu.cfg loading, and MenuKeys wiring

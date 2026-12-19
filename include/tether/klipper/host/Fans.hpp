@@ -2,7 +2,7 @@
 
 /**
  * @file Fans.hpp
- * @brief KLIPPY-041 — host2 ports of upstream klippy/extras fan modules
+ * @brief KLIPPY-041 — master ports of upstream klippy/extras fan modules
  *        (pinned Klipper commit ce7002b):
  *          fan.py            -> Fan / PrinterFan            ([fan])
  *          fan_generic.py    -> PrinterFanGeneric          ([fan_generic *])

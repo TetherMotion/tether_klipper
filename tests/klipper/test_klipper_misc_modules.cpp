@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 /**
  * @file test_klipper_misc_modules.cpp
- * @brief Tests for KLIPPY-068 — host2 ports of klippy/extras
+ * @brief Tests for KLIPPY-068 — master ports of klippy/extras
  *        {canbus_ids,canbus_stats,bus,duplicate_pin_override,samd_sercom,
  *        replicape,sx1509,aht10,bme280,htu21d,sht3x,lm75,ds18b20,cs1237}.
  *        Covers module registration, canbus_ids node-id semantics,
  *        duplicate_pin_override pin exemption, and the sensor/pin-chip
  *        registration surface.  MCU-attached behaviour is exercised by
- *        the existing host2 MCU fixtures.
+ *        the existing master MCU fixtures.
  */
 
 #include <gtest/gtest.h>
@@ -242,7 +242,7 @@ TEST(EnvSensorModules, SensorFactoriesRequireHeaters)
     registerEnvSensorModules(registry);
     f.printer.moduleRegistry() = registry;
     // 'heaters' object is not loaded — load_object(config,'heaters')
-    // upstream fails; host2 loadObject throws ConfigError.
+    // upstream fails; master loadObject throws ConfigError.
     EXPECT_THROW(f.printer.loadObject(*root, "aht10"), ConfigError);
 }
 

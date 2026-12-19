@@ -2,7 +2,7 @@
 
 /**
  * @file EndstopPhase.hpp
- * @brief Host2 port of klippy/extras/endstop_phase.py (KLIPPY-044).
+ * @brief Master port of klippy/extras/endstop_phase.py (KLIPPY-044).
  *
  * [endstop_phase <name>] — per-stepper-section phase tracking and
  * endstop position adjustment (upstream EndstopPhase / PhaseCalc).

@@ -1,4 +1,4 @@
-// DisplayLcd.cpp — host2 port of upstream klippy/extras/display/display.py
+// DisplayLcd.cpp — master port of upstream klippy/extras/display/display.py
 // PrinterLCD + load_config (pinned Klipper commit ce7002b).
 //
 // '[display]' section -> PrinterLCD: LCD chip dispatch (LCD_chips),

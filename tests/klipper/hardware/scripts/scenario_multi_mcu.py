@@ -11,8 +11,8 @@ CLOCK_FREQ constants and uptime/clock readings.  That validates the
 transport/dictionary/clock plumbing on both endpoints.
 
 The actual secondary-MCU clock *adjustment* (SecondaryMcuClockSync) and
-cross-MCU motion/endstop correlation are host2 logic — reported SKIP
-until a host2 binary exists (README "Known gaps").
+cross-MCU motion/endstop correlation are master logic — reported SKIP
+until a master binary exists (README "Known gaps").
 
 Example (two boards on USB-CDC):
   python3 scenario_multi_mcu.py \
@@ -90,15 +90,15 @@ def run(args):
             checks.ok("distinct_clock_freqs",
                       "CLOCK_FREQ %s vs %s" % (n1, n2))
 
-        # Cross-MCU checks need host2 (documented gap).
+        # Cross-MCU checks need master (documented gap).
         checks.skip("secondary_clock_sync",
-                    "SecondaryMcuClockSync calibration is host2 logic; "
-                    "needs host2 binary")
+                    "SecondaryMcuClockSync calibration is master logic; "
+                    "needs master binary")
         checks.skip("cross_mcu_motion",
-                    "cross-MCU step/endstop correlation is host2 "
+                    "cross-MCU step/endstop correlation is master "
                     "motion-dispatcher logic")
         checks.skip("trsync_cross_mcu",
-                    "trsync deadline propagation across MCUs is host2 "
+                    "trsync deadline propagation across MCUs is master "
                     "TrDispatch logic")
 
     for p in (p1, p2):

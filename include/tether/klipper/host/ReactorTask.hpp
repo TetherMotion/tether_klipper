@@ -2,7 +2,7 @@
 
 /**
  * @file ReactorTask.hpp
- * @brief C++20 coroutine support for the host2 reactor.
+ * @brief C++20 coroutine support for the master reactor.
  *
  * Completion<T> is the awaitable counterpart of upstream ReactorCompletion;
  * Task<T> is a coroutine return type that captures exceptions and can be
@@ -343,7 +343,7 @@ struct Task {
     T await_resume()
     {
         if (!m_handle)
-            throw ReactorError("klipper host2: awaiting an empty Task");
+            throw ReactorError("klipper master: awaiting an empty Task");
         if (m_handle.promise().error)
             std::rethrow_exception(m_handle.promise().error);
         return std::move(*m_handle.promise().value);
@@ -442,7 +442,7 @@ struct Task<void> {
     void await_resume()
     {
         if (!m_handle)
-            throw ReactorError("klipper host2: awaiting an empty Task");
+            throw ReactorError("klipper master: awaiting an empty Task");
         if (m_handle.promise().error)
             std::rethrow_exception(m_handle.promise().error);
     }
@@ -472,7 +472,7 @@ extern std::function<Task<void>(std::string)> g_scriptRunner;
 
 } // namespace detail
 
-/// Register the coroutine factory used by runScript(). Host2 gcode installs
+/// Register the coroutine factory used by runScript(). Master gcode installs
 /// the real macro dispatcher here.
 void setScriptRunner(std::function<Task<void>(std::string)> runner);
 

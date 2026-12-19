@@ -2,7 +2,7 @@
 
 /**
  * @file GcodeCommand.hpp
- * @brief Host2 G-code command representation and upstream lexical parsing
+ * @brief Master G-code command representation and upstream lexical parsing
  * (KLIPPY-009), mirroring klippy/gcode.py GCodeCommand + _process_commands.
  */
 

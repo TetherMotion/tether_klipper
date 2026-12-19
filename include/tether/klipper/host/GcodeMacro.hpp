@@ -2,7 +2,7 @@
 
 /**
  * @file GcodeMacro.hpp
- * @brief Host2 gcode_macro module (KLIPPY-012), porting
+ * @brief Master gcode_macro module (KLIPPY-012), porting
  * klippy/extras/gcode_macro.py: the PrinterGCodeMacro support object
  * (template loading + shared render context/actions) and the per-section
  * GCodeMacro printer object.

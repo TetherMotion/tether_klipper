@@ -15,7 +15,7 @@ and the native HTTP/WebSocket server for Mainsail/Fluidd frontends.
   firmware retraction, virtual sdcard, g-code macros, and more
 - **G-code execution** — `GCodeDispatch` coroutine dispatcher, macro
   expansion, extended commands
-- **klippy host emulation** — host2 `Printer`/`HostInstance`/`Reactor`
+- **klippy host emulation** — master `Printer`/`HostInstance`/`Reactor`
   stack running against `SimulatedMcu` or real Klipper MCU firmware
   (serial/PTY/file transports)
 - **Servers** — `KlippyServer` (transport-agnostic business logic),
@@ -48,7 +48,7 @@ cmake --preset no-tests && cmake --build build-notests -j8
 Presets: `default` (auto), `tether-build` (explicit sibling build tree),
 `tether-install` (`~/.local/tether`), `no-tests`.
 
-Test binaries land in `build/bin/tests/` (`tether_klipper_{core,host2,
+Test binaries land in `build/bin/tests/` (`tether_klipper_{core,master,
 motion,features,http}_tests`); examples in `build/bin/`.
 
 ## Layout

@@ -2,7 +2,7 @@
 
 /**
  * @file DisplayStatus.hpp
- * @brief Host2 display_status — port of klippy/extras/display_status.py
+ * @brief Master display_status — port of klippy/extras/display_status.py
  * (KLIPPY-037): M73 progress, M117 message, SET_DISPLAY_TEXT, and the
  * {progress, message} status consumed by Moonraker/Fluidd.
  */

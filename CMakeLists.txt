@@ -4,7 +4,7 @@
 # Two roles:
 #   - klippy (host): connects to a device, downloads the data dictionary,
 #     syncs the clock, dispatches commands; translates Tether MotionPlans
-#     into queue_step sequences. Includes the host2 klippy-in-C++ module
+#     into queue_step sequences. Includes the master klippy-in-C++ module
 #     set (HostInstance, Reactor, Printer, kinematics, module drivers).
 #   - device: serves the data dictionary, processes commands, executes
 #     motion via Tether's motion subsystem.
@@ -95,7 +95,7 @@ if(TARGET Tether::tether_hal_shared OR TARGET Tether::tether_hal_static)
     list(APPEND TETHER_KLIPPER_EC_DEPS ${TETHER_KLIPPER_HAL_FOR_EX})
 endif()
 
-# --- Jinja2Cpp (private dependency of the host2 template layer) ---------------
+# --- Jinja2Cpp (private dependency of the master template layer) ---------------
 # Compiled from the pinned submodule instead of add_subdirectory(): upstream's
 # dependency modes either FetchContent all of Boost or rely on Boost package
 # targets absent from Debian/Ubuntu packaging. Uses system Boost/RapidJSON.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 /**
  * @file test_klipper_led.cpp
- * @brief Tests for KLIPPY-066 — host2 ports of the upstream LED modules
+ * @brief Tests for KLIPPY-066 — master ports of the upstream LED modules
  *        (led.py LEDHelper/PrinterPWMLED, neopixel.py, dotstar.py,
  *        pca9533.py, pca9632.py @ ce7002b).
  */

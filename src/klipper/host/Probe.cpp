@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// Probe.cpp — host2 port of klippy/extras/probe.py (KLIPPY-036)
+// Probe.cpp — master port of klippy/extras/probe.py (KLIPPY-036)
 
 #include "tether/klipper/host/Probe.hpp"
 

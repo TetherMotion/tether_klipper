@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// TriggerAnalog.cpp — KLIPPY-065 host2 port of
+// TriggerAnalog.cpp — KLIPPY-065 master port of
 // klippy/extras/trigger_analog.py (pinned Klipper commit
 // ce7002bedf37e938bb483572949f3703ac6476cb).
 //
@@ -8,7 +8,7 @@
 //     (btype, sps/freq, order) combinations raise the upstream
 //     "DigitalFilter require the SciPy module" config error (scipy is
 //     not a Tether dependency).
-//   - MCU_trigger_analog implements the host2 IEndstop surface
+//   - MCU_trigger_analog implements the master IEndstop surface
 //     (homeStart/homeWait/queryEndstop) used by probing_move.
 //   - home_wait / _clear_home are coroutines (upstream blocks on the
 //     trsync dispatch and query commands).

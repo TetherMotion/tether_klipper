@@ -2,11 +2,11 @@
 
 /**
  * @file HeaterModules.hpp
- * @brief KLIPPY-040 — host2 ports of upstream klippy/extras
+ * @brief KLIPPY-040 — master ports of upstream klippy/extras
  *        heater_bed.py, heater_generic.py, verify_heater.py,
  *        homing_heaters.py, and pid_calibrate.py.
  *
- * Deviations from upstream (shared with the rest of the host2 port):
+ * Deviations from upstream (shared with the rest of the master port):
  *  - Gcode handlers are synchronous, so PID_CALIBRATE's blocking
  *    set_temperature(wait=True) + analysis runs as a detached reactor
  *    task; the "ok" ack and any M105-style reports precede the final

@@ -278,7 +278,7 @@ void InputShaper::connect()
         throw ConfigError("toolhead object has unexpected type");
     toolhead_ = th;
     // Upstream lookup_object('dual_carriage', None): dual_carriage
-    // exists in host2 (IDEXModes/GenericCartesianKinematics), so this
+    // exists in master (IDEXModes/GenericCartesianKinematics), so this
     // check is live — any enabled shaper section is a config error.
     if (auto dc = printer_->lookupObject("dual_carriage", nullptr)) {
         for (const auto& shaper : shapers_)

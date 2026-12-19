@@ -7,7 +7,7 @@ collects these summaries into tests/klipper/hardware/LAST_RUN.md.
 
 A SKIP is a first-class result: it means "this check could not run in
 the current rig" (missing hardware, unimplemented device-backend
-peripheral, or a documented host2 gap).  SKIPs are not failures, but a
+peripheral, or a documented master gap).  SKIPs are not failures, but a
 campaign is not "green" until every row is PASS or an explicitly
 accepted SKIP documented in README.md.
 """

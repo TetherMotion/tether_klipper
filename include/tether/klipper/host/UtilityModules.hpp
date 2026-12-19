@@ -2,7 +2,7 @@
 
 /**
  * @file UtilityModules.hpp
- * @brief Host2 ports of the upstream klippy/extras utility modules
+ * @brief Master ports of the upstream klippy/extras utility modules
  * (KLIPPY-067): save_variables, delayed_gcode, sdcard_loop,
  * tuning_tower, idle_timeout, and garbage_collection.
  *
@@ -202,7 +202,7 @@ private:
 /**
  * @brief Upstream garbage_collection.GarbageCollection —
  * [garbage_collection].  Upstream tunes CPython's cyclic GC (disable /
- * collect-on-idle / freeze).  There is no CPython runtime in the host2
+ * collect-on-idle / freeze).  There is no CPython runtime in the master
  * layer, so the module reduces to the printer object itself; the
  * upstream file has no config options, commands, or status output.
  */

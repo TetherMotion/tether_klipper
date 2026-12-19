@@ -2,10 +2,10 @@
 
 /**
  * @file Reactor.hpp
- * @brief Klipper host2 event reactor (timers, callbacks, fds, coroutine sync).
+ * @brief Klipper master event reactor (timers, callbacks, fds, coroutine sync).
  *
  * Native C++ port of upstream klippy/reactor.py (SelectReactor/PollReactor
- * semantics) for the host2 Klipper compatibility layer. All callbacks run on
+ * semantics) for the master Klipper compatibility layer. All callbacks run on
  * the reactor thread; cross-thread entry points are post(),
  * registerAsyncCallback() and Completion<T>::complete().
  */

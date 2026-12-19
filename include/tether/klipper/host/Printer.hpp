@@ -2,7 +2,7 @@
 
 /**
  * @file Printer.hpp
- * @brief Host2 Printer — port of klippy.py's Printer class: object
+ * @brief Master Printer — port of klippy.py's Printer class: object
  * registry, config loading, events, lifecycle state, and shutdown.
  */
 
@@ -31,7 +31,7 @@ class PrinterConfig;
 class ModuleRegistry;
 struct ProbeResult;
 
-/// Upstream klippy.py start_args keys (subset needed by host2).
+/// Upstream klippy.py start_args keys (subset needed by master).
 struct StartArgs {
     std::string configFile;
     std::string apiserver;

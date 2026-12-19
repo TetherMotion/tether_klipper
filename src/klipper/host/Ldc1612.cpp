@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// Ldc1612.cpp — KLIPPY-065 host2 port of klippy/extras/ldc1612.py
+// Ldc1612.cpp — KLIPPY-065 master port of klippy/extras/ldc1612.py
 // (pinned Klipper commit ce7002bedf37e938bb483572949f3703ac6476cb).
 //
 // Port notes:

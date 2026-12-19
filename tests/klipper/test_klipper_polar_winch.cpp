@@ -3,10 +3,10 @@
  * @brief Tests for Polar and Winch kinematics transforms.
  *
  * The config-parsing tests that used to live here asserted
- * KlippyInstance::settings() dumps (facade wiring); host2 kinematics
- * config coverage lives in test_klipper_host2_kinematics.cpp.  What
+ * KlippyInstance::settings() dumps (facade wiring); master kinematics
+ * config coverage lives in test_klipper_master_kinematics.cpp.  What
  * remains are direct KinematicsTransform checks — the transform itself
- * is a tether::kinematics component shared with the host2 stack.
+ * is a tether::kinematics component shared with the master stack.
  */
 
 #include "tether/kinematics/KinematicsTransform.hpp"

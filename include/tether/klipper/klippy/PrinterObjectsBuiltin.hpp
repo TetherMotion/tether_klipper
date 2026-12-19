@@ -171,7 +171,7 @@ private:
  * @brief The virtual_sdcard printer object (stub mode).
  *
  * Exposes virtual-sdcard status via UDS through manual setters; the
- * host2 stack feeds real state through Host2StatusObject adapters.
+ * master stack feeds real state through MasterStatusObject adapters.
  */
 class VirtualSdcardObject : public PrinterObject {
 public:

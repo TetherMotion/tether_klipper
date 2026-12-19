@@ -69,7 +69,7 @@ void registerMotionSupportModules(ModuleRegistry& registry)
     // KLIPPY-061: [resonance_tester] shaper calibration / resonance tests.
     registerResonanceTesterModule(registry);
     // statistics — upstream toolhead.add_printer_objects default module;
-    // registered here so every host2 fixture that pulls in the motion
+    // registered here so every master fixture that pulls in the motion
     // support modules can loadObject(config, "statistics").
     registerStatisticsModule(registry);
 }

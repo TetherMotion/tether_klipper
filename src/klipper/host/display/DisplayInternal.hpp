@@ -4,7 +4,7 @@
  * @file DisplayInternal.hpp
  * @brief Internal glue shared by the display module translation units
  * (LcdChips.cpp / Menu.cpp / DisplayLcd.cpp). Not part of the public
- * host2 API.
+ * master API.
  */
 
 #include <memory>

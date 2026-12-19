@@ -1,4 +1,4 @@
-// LcdChips.cpp — host2 port of the LCD chip drivers in
+// LcdChips.cpp — master port of the LCD chip drivers in
 // klippy/extras/display/ (pinned Klipper commit ce7002b):
 //   hd44780.py, hd44780_spi.py, aip31068_spi.py, st7920.py
 //   (ST7920 + EmulatedST7920), uc1701.py (UC1701 + SSD1306 + SH1106).

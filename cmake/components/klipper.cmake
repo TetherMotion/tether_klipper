@@ -37,7 +37,7 @@ file(GLOB_RECURSE TETHER_KLIPPER_SOURCES CONFIGURE_DEPENDS
 )
 
 # Jinja2Cpp is a private implementation dependency of tether_klipper only.
-# It is used by the host2 macro/template layer and must not leak into other
+# It is used by the master macro/template layer and must not leak into other
 # Tether components or public headers.
 #
 # We compile the pinned Jinja2Cpp sources directly instead of using its
@@ -277,7 +277,7 @@ foreach(_tgt IN LISTS _variants)
     # TCP transport requires pthreads (for non-blocking connect)
     target_link_libraries(${_tgt} PRIVATE pthread)
 
-    # host2 macro/template engine (private to tether_klipper)
+    # master macro/template engine (private to tether_klipper)
     if(TARGET tether_jinja2cpp)
         target_link_libraries(${_tgt} PRIVATE tether_jinja2cpp)
     endif()

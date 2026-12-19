@@ -13,8 +13,8 @@ What this script can do at the wire level:
   * endstop_home command (firmware-side homing assist) if the dict has it
 
 What it cannot do: the actual homing *sequence* (retract, second homing,
-probe accuracy, timeout policy) lives in host2's Homing/Probe objects —
-that coverage requires the host2 binary (see README "Known gaps").
+probe accuracy, timeout policy) lives in master's Homing/Probe objects —
+that coverage requires the master binary (see README "Known gaps").
 Those rows are reported SKIP with the reason, not silently dropped.
 
 Wiring: see configs/*.cfg comments — endstop pins are pulled up and
@@ -135,7 +135,7 @@ def run(args):
         if missing:
             checks.skip("endstop_home",
                         "needs params %s (clock/sample_ticks/...) — "
-                        "host2 owns this sequence" % ",".join(missing))
+                        "master owns this sequence" % ",".join(missing))
         else:
             try_send(peer, checks, "endstop_home", hp,
                      check_name="endstop_home", skip_if_missing=False)
@@ -144,10 +144,10 @@ def run(args):
 
     # Host-side homing/probing semantics — documented gap.
     checks.skip("homing_sequence",
-                "retract/second-homing/probe-accuracy/timeout are host2 "
-                "Homing+Probe logic; needs host2 binary (see README gaps)")
+                "retract/second-homing/probe-accuracy/timeout are master "
+                "Homing+Probe logic; needs master binary (see README gaps)")
     checks.skip("trigger_time_conversion",
-                "endstop->print-time conversion is host2 McuEndstop/"
+                "endstop->print-time conversion is master McuEndstop/"
                 "EndstopPhase logic; wire level only exposes raw "
                 "pin_value/next_clock")
 

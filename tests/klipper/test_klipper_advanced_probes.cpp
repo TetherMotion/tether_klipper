@@ -1,6 +1,6 @@
 /**
  * @file test_klipper_advanced_probes.cpp
- * @brief Tests for the KLIPPY-065 advanced probe/sensor host2 ports:
+ * @brief Tests for the KLIPPY-065 advanced probe/sensor master ports:
  *        module registration (bltouch, smart_effector, load_cell,
  *        load_cell_probe, probe_eddy_current, angle), shared probe
  *        helpers (advLastWord/advSecondWord, createProbeResult,

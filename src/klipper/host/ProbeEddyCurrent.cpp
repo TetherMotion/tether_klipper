@@ -1,4 +1,4 @@
-// ProbeEddyCurrent.cpp — KLIPPY-065 host2 port of
+// ProbeEddyCurrent.cpp — KLIPPY-065 master port of
 // klippy/extras/probe_eddy_current.py (pinned Klipper commit
 // ce7002bedf37e938bb483572949f3703ac6476cb).
 //
@@ -1282,7 +1282,7 @@ public:
     {
         // Allow axis_twist_compensation to update results (upstream
         // send_event("probe:update_results", results) mutates the live
-        // list; Printer::applyProbeResultAdjusters is the host2 hook).
+        // list; Printer::applyProbeResultAdjusters is the master hook).
         printer_->applyProbeResultAdjusters(pendingResults_);
         StatusList resList;
         for (const auto& r : pendingResults_) {

@@ -2,7 +2,7 @@
 
 /**
  * @file PrintStats.hpp
- * @brief Host2 print_stats — port of klippy/extras/print_stats.py
+ * @brief Master print_stats — port of klippy/extras/print_stats.py
  * (KLIPPY-037): virtual-SD print stat tracking, state machine, durations,
  * filament usage, and SET_PRINT_STATS_INFO.
  */

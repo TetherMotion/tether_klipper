@@ -237,7 +237,7 @@ int main(int argc, char** argv)
     if (!logfile.empty())
         log(versions);
 
-    (void)verbose; // host2 log lines carry no severity levels yet.
+    (void)verbose; // master log lines carry no severity levels yet.
 
     int exitCode = 0;
     // Upstream restart loop: new reactor + printer per attempt. The file

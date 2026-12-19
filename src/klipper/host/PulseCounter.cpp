@@ -1,4 +1,4 @@
-// PulseCounter.cpp — host2 port of klippy/extras/pulse_counter.py
+// PulseCounter.cpp — master port of klippy/extras/pulse_counter.py
 // (pinned Klipper commit ce7002b).
 
 #include "tether/klipper/host/PulseCounter.hpp"

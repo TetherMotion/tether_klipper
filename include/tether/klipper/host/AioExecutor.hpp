@@ -2,11 +2,11 @@
 
 /**
  * @file AioExecutor.hpp
- * @brief Host2 aio_executor — reactor-native port of
+ * @brief Master aio_executor — reactor-native port of
  * klippy/extras/aio_executor.py (KLIPPY-037).
  *
  * Upstream wraps blocking file I/O in a dedicated thread per executor.
- * The host2 port keeps the same object graph (an 'aio_executor'
+ * The master port keeps the same object graph (an 'aio_executor'
  * dispatcher object plus per-name executors with submit()) but executes
  * submissions inline on the reactor thread: host-side file reads used by
  * virtual_sdcard are bounded (8 KiB chunks on a local filesystem), so a

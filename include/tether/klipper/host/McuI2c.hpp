@@ -113,7 +113,7 @@ private:
     std::shared_ptr<AsyncResponseHandle> asyncStatusHandle_;
     /// Tail of the in-flight transfer chain: upstream i2c transfers
     /// block on the response so at most one i2c_response waiter exists
-    /// per (name, oid); host2 detaches writes, so transfers are chained
+    /// per (name, oid); master detaches writes, so transfers are chained
     /// FIFO to preserve that invariant.
     std::shared_ptr<Completion<void>> transferTail_;
 };

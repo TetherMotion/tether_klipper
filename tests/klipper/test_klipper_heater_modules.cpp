@@ -2,7 +2,7 @@
 /**
  * @file test_klipper_heater_modules.cpp
  * @brief Tests for KLIPPY-040 heater-side modules over the real-MCU
- *        host2 fixture: heater_bed (M140/M190), heater_generic,
+ *        master fixture: heater_bed (M140/M190), heater_generic,
  *        verify_heater (HeaterCheck fault path), homing_heaters
  *        (target save/restore around homing moves), and
  *        pid_calibrate (ControlAutoTune peak recording + PID report).
@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-#include "host2_mcu_fixture.hpp"
+#include "master_mcu_fixture.hpp"
 
 #include "tether/klipper/host/GcodeDispatch.hpp"
 #include "tether/klipper/host/HeaterModules.hpp"
@@ -154,7 +154,7 @@ std::string heaterConfig(const std::string& verifyOpts = "",
     return cfg;
 }
 
-/// Host2 heater fixture: HomingFixture (real MCU handshake) + heaters
+/// Master heater fixture: HomingFixture (real MCU handshake) + heaters
 /// module + test_sensor factory + heater sections.
 struct HeaterFixture {
     explicit HeaterFixture(

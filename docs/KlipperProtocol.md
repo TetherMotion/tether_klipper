@@ -203,7 +203,7 @@ set(TETHER_ENABLE_KLIPPER_CAN ON)  # requires SocketCAN
 ## Tests
 
 The Klipper test suite builds as four per-domain binaries
-(`tether_klipper_{core,host2,motion,features}_tests`; the
+(`tether_klipper_{core,master,motion,features}_tests`; the
 `tether_klipper_tests` CMake target builds all four) and covers:
 
 - Wire protocol: CRC, VLQ, message blocks

@@ -2,7 +2,7 @@
 
 /**
  * @file LedModules.hpp
- * @brief Host2 port of the upstream LED modules (KLIPPY-066), pinned
+ * @brief Master port of the upstream LED modules (KLIPPY-066), pinned
  *        Klipper commit ce7002bedf37e938bb483572949f3703ac6476cb:
  *
  *  - klippy/extras/led.py       — LEDHelper + PrinterPWMLED ([led <name>])

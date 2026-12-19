@@ -22,7 +22,7 @@ driver-level equivalent (port close/open).  Physically unplugging the
 board mid-run is covered by the same code path plus OS-level disconnect
 events — see README.
 
-Endstop-timeout behavior is host2 EndstopPhase/Homing logic — SKIP.
+Endstop-timeout behavior is master EndstopPhase/Homing logic — SKIP.
 """
 
 import argparse
@@ -128,10 +128,10 @@ def run(args):
         checks.skip("shutdown_under_loss", "shutdown not in dictionary")
 
     checks.skip("endstop_timeout",
-                "forced endstop timeout is host2 EndstopPhase/Homing "
-                "logic — needs host2 binary")
+                "forced endstop timeout is master EndstopPhase/Homing "
+                "logic — needs master binary")
     checks.skip("mcu_reset_mid_motion",
-                "reset during active stepping needs host2 motion "
+                "reset during active stepping needs master motion "
                 "dispatcher; wire level has no stepper state to corrupt")
 
     peer.close()

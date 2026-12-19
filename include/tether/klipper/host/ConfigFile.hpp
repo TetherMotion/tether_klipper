@@ -2,7 +2,7 @@
 
 /**
  * @file ConfigFile.hpp
- * @brief Klipper host2 configuration file parsing (port of configfile.py).
+ * @brief Klipper master configuration file parsing (port of configfile.py).
  *
  * ConfigFile is a faithful port of Python's
  * `RawConfigParser(strict=False, inline_comment_prefixes=(';', '#'))`

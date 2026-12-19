@@ -2,12 +2,12 @@
 
 /**
  * @file PauseResume.hpp
- * @brief Host2 pause_resume — port of klippy/extras/pause_resume.py
+ * @brief Master pause_resume — port of klippy/extras/pause_resume.py
  * (KLIPPY-037): PAUSE / RESUME / CANCEL_PRINT / CLEAR_PAUSE commands and
  * the pause_resume state machine.
  *
  * Upstream also registers webhooks endpoints
- * (pause_resume/{pause,resume,cancel}); the host2 HTTP layer does not yet
+ * (pause_resume/{pause,resume,cancel}); the master HTTP layer does not yet
  * expose a webhooks printer object, so only the g-code commands and
  * events are ported (deviation noted in KLIPPY-037 report).
  */

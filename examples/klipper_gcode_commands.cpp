@@ -1,10 +1,10 @@
 /**
  * @file klipper_gcode_commands.cpp
- * @brief Example: supported G-code commands in Tether's Klipper layer (host2).
+ * @brief Example: supported G-code commands in Tether's Klipper layer (master).
  *
  * @details
  * This example demonstrates the G-code command surface of Tether's
- * Klipper compatibility layer, running on host2 (HostInstance +
+ * Klipper compatibility layer, running on master (HostInstance +
  * device::SimulatedMcu via SimPrinter). It is organized into sections:
  *
  *   1. Basic Motion (G0/G1, G28 homing, G90/G91 abs/rel)
@@ -34,7 +34,7 @@
  *      SYNC_EXTRUDER_MOTION, SET_PRINT_STATS_INFO,
  *      SET_TEMPERATURE_FAN_TARGET, UPDATE_DELAYED_GCODE)
  *
- * Commands dropped vs the legacy facade example (no host2 equivalent or
+ * Commands dropped vs the legacy facade example (no master equivalent or
  * requiring hardware the simulated MCU lacks): TMC driver commands
  * (tmcuart framing), SET_NEOPIXEL/SET_DOTSTAR (folded into SET_LED),
  * FILAMENT_LOAD/UNLOAD/PURGE, SET_GCODE_POSITION (SET_KINEMATIC_POSITION),
@@ -206,10 +206,10 @@ int main() {
     SimPrinter printer(config, opts);
     printer.bindHeater("extruder", "extruder");
     printer.bindHeater("heater_bed", "bed");
-    // Deep probe descends need the same trigger budget host2 tests use.
+    // Deep probe descends need the same trigger budget master tests use.
     printer.sim().emu().defaultTriggerSteps = 800;
 
-    std::printf("Tether Klipper G-code Command Reference (host2)\n");
+    std::printf("Tether Klipper G-code Command Reference (master)\n");
     std::printf("==============================================\n");
     std::printf("Config file: %s\n", printer.configPath().c_str());
 

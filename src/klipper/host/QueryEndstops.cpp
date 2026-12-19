@@ -73,7 +73,7 @@ void QueryEndstops::cmdQueryEndstops(GcodeCommand& gcmd)
 void QueryEndstops::handleWebRequest(Webhooks& webhooks, WebRequest& req)
 {
     // Upstream _handle_web_request runs the MCU queries synchronously
-    // (query_cmd.send blocks the reactor).  host2 queries are
+    // (query_cmd.send blocks the reactor).  master queries are
     // coroutines, so the request is deferred and completed when the
     // query task finishes.
     auto client = req.client();

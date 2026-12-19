@@ -21,7 +21,7 @@ Task<void> runScript(std::string script)
 {
     auto runner = detail::g_scriptRunner;
     if (!runner)
-        throw ReactorError("klipper host2: no script runner registered");
+        throw ReactorError("klipper master: no script runner registered");
     co_await runner(std::move(script));
     co_return;
 }

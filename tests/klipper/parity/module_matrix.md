@@ -1,20 +1,20 @@
 # Module-coverage parity matrix
 
-Generated 2026-12-19 by `tools/klipper_parity/generate_module_configs.py` + `validate_upstream.py`/`dump_upstream.py` (upstream klipper-upstream.VERSION pin) and `build/bin/klipper_parity_runner` (host2, SimulatedMcu).
+Generated 2026-12-19 by `tools/klipper_parity/generate_module_configs.py` + `validate_upstream.py`/`dump_upstream.py` (upstream klipper-upstream.VERSION pin) and `build/bin/klipper_parity_runner` (master, SimulatedMcu).
 
-One minimal `printer.cfg` per upstream `load_config`/`load_config_prefix` module under `fixtures/module_probe/` (121 configs).  "Upstream" column is `Printer._read_config()` acceptance; host2 column is full `SimPrinter` startup.  Objects/Commands compare module-attributable deltas vs the shared base skeleton (intersection across all fixtures).  Motion is the runner's `G28`+`GET_POSITION` probe.
+One minimal `printer.cfg` per upstream `load_config`/`load_config_prefix` module under `fixtures/module_probe/` (121 configs).  "Upstream" column is `Printer._read_config()` acceptance; master column is full `SimPrinter` startup.  Objects/Commands compare module-attributable deltas vs the shared base skeleton (intersection across all fixtures).  Motion is the runner's `G28`+`GET_POSITION` probe.
 
-| Module | Upstream | Host2 startup | Result | Evidence |
+| Module | Upstream | Master startup | Result | Evidence |
 | --- | --- | --- | --- | --- |
-| `probe_eddy_current` | READY | ERROR [error] Option 'sensor_type' is not valid in section 'probe_eddy_current eddy' | HOST2-FAIL | missing objects: probe, probe_eddy_current eddy |
-| `replicape` | READY | ERROR [error] Unknown spi_bus 'spidev1.1' | HOST2-FAIL | missing objects: replicape |
-| `samd_sercom` | READY | ERROR [error] mcu 'mcu': Unknown command 'set_sercom_pin' | HOST2-FAIL | missing objects: samd_sercom sercom0 |
-| `static_digital_output` | READY | ERROR [error] mcu 'mcu': Unknown command 'set_digital_out' | HOST2-FAIL | missing objects: static_digital_output dout |
-| `temperature_mcu` | READY | ERROR [shutdown] Unhandled exception during run | HOST2-FAIL | missing objects: temperature_sensor mcutemp |
-| `temperature_probe` | READY | ERROR [error] Option 'max_temp' in section 'temperature_probe tp' must have maximum of 0.000000 | HOST2-FAIL | missing objects: temperature_probe tp |
-| `bltouch` | READY | READY | HOST2-PARTIAL | missing objects: probe |
-| `htu21d` | READY | READY | HOST2-PARTIAL | status keys differ on `htu21d htu` (upstream 2, host2 0); G28 timeout (i2c_response never arrives) |
-| `smart_effector` | READY | READY | HOST2-PARTIAL | missing objects: probe |
+| `probe_eddy_current` | READY | ERROR [error] Option 'sensor_type' is not valid in section 'probe_eddy_current eddy' | MASTER-FAIL | missing objects: probe, probe_eddy_current eddy |
+| `replicape` | READY | ERROR [error] Unknown spi_bus 'spidev1.1' | MASTER-FAIL | missing objects: replicape |
+| `samd_sercom` | READY | ERROR [error] mcu 'mcu': Unknown command 'set_sercom_pin' | MASTER-FAIL | missing objects: samd_sercom sercom0 |
+| `static_digital_output` | READY | ERROR [error] mcu 'mcu': Unknown command 'set_digital_out' | MASTER-FAIL | missing objects: static_digital_output dout |
+| `temperature_mcu` | READY | ERROR [shutdown] Unhandled exception during run | MASTER-FAIL | missing objects: temperature_sensor mcutemp |
+| `temperature_probe` | READY | ERROR [error] Option 'max_temp' in section 'temperature_probe tp' must have maximum of 0.000000 | MASTER-FAIL | missing objects: temperature_probe tp |
+| `bltouch` | READY | READY | MASTER-PARTIAL | missing objects: probe |
+| `htu21d` | READY | READY | MASTER-PARTIAL | status keys differ on `htu21d htu` (upstream 2, master 0); G28 timeout (i2c_response never arrives) |
+| `smart_effector` | READY | READY | MASTER-PARTIAL | missing objects: probe |
 | `ad5206` | READY | READY | PASS | — |
 | `adc_scaled` | READY | READY | PASS | — |
 | `adc_temperature` | READY | READY | PASS | — |
@@ -131,10 +131,10 @@ One minimal `printer.cfg` per upstream `load_config`/`load_config_prefix` module
 ## Summary
 
 - Upstream `_read_config()`: **121/121 READY** (all generated configs valid).
-- Host2 startup: **115 READY, 6 ERROR**.
-- Parity result: **112 PASS, 3 HOST2-PARTIAL, 6 HOST2-FAIL**.
+- Master startup: **115 READY, 6 ERROR**.
+- Parity result: **112 PASS, 3 MASTER-PARTIAL, 6 MASTER-FAIL**.
 
-### HOST2-FAIL modules
+### MASTER-FAIL modules
 
 - `probe_eddy_current` — ERROR [error] Option 'sensor_type' is not valid in section 'probe_eddy_current eddy' (#57)
 - `replicape` — ERROR [error] Unknown spi_bus 'spidev1.1' (#60)
@@ -157,7 +157,7 @@ One minimal `printer.cfg` per upstream `load_config`/`load_config_prefix` module
   with an `// mcu: stepper_x:...` dump — G28 trips an MCU fault with
   TMC drivers configured. `tmc2660` (SPI) is unaffected. (#62)
 
-### HOST2-PARTIAL modules
+### MASTER-PARTIAL modules
 
 - `bltouch` — missing objects: probe (#58)
 - `htu21d` — status-key diffs: htu21d htu; G28 timeout (i2c_response never arrives) (#61)

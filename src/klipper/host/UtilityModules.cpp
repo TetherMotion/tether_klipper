@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// UtilityModules.cpp — host2 ports of klippy/extras utility modules
+// UtilityModules.cpp — master ports of klippy/extras utility modules
 // (KLIPPY-067): save_variables, delayed_gcode, sdcard_loop, tuning_tower,
 // idle_timeout, garbage_collection.
 //
@@ -879,7 +879,7 @@ GarbageCollection::GarbageCollection(ConfigWrapper& config)
     // Port note: upstream disables CPython's cyclic GC, collects on
     // reactor idle via gc.get_count(), freezes the generation-2 heap at
     // klippy:ready, and installs a reactor latency notifier.  None of
-    // those mechanisms exist in the C++ host2 layer (no interpreter
+    // those mechanisms exist in the C++ master layer (no interpreter
     // heap, no reactor idle/latency notifiers), so the module reduces
     // to the printer object itself — matching upstream, which registers
     // no commands and exposes no get_status.  The '[garbage_collection]'

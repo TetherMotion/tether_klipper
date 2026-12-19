@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 /**
  * @file SimPrinter.hpp
- * @brief Host2 simulated printer for examples.
+ * @brief Master simulated printer for examples.
  *
  * @details
- * Bundles the pieces a host2 printer needs to run a real config against a
+ * Bundles the pieces a master printer needs to run a real config against a
  * virtual MCU, in the shape the KlippyInstance facade examples used:
  *
  *   - writes the supplied printer.cfg text into a private temp dir,
@@ -20,7 +20,7 @@
  *
  * The device clock tracks wall time (SimulatedMcu::pump) and the MCU
  * serial clock estimate is pinned to the known device clock each pump —
- * the same ground-truth pinning tests/klipper/host2_mcu_fixture.hpp uses,
+ * the same ground-truth pinning tests/klipper/master_mcu_fixture.hpp uses,
  * needed because the trsync expire-extension chain has only ~25 ms of
  * scheduling slack.
  *
@@ -283,7 +283,7 @@ public:
                     sims_.front()->device().clock().ticks64()));
         }
         // Slave the device clock to the reactor monotonic delta (the
-        // host2 fixture's syncDeviceClock pattern): pump() advances
+        // master fixture's syncDeviceClock pattern): pump() advances
         // monotonic by stepSeconds per call regardless of wall time,
         // so a wall-clocked device would let estPrintTime drift ahead
         // and skip stepgen windows (e.g. the G28 retract move).
@@ -310,7 +310,7 @@ public:
 
     /**
      * @brief Execute one gcode line and pump until the command batch
-     * completes — plus any detached homing it launched (host2 G28 runs
+     * completes — plus any detached homing it launched (master G28 runs
      * as a reactor task since gcode handlers are synchronous; upstream
      * blocks inside the command, so callers see the same ordering).
      * Captured responses accumulate in responses().
@@ -341,7 +341,7 @@ public:
      * Commands whose handlers schedule detached reactor work (G28,
      * BED_MESH_CALIBRATE, Z_TILT_ADJUST, ...) complete their gcode
      * batch immediately; exec() already waits out homing, and
-     * waitMarker covers the rest — the same pattern host2 tests use
+     * waitMarker covers the rest — the same pattern master tests use
      * (sendAndWait on an output substring).
      */
     void execAndPrint(const std::string& gcode,

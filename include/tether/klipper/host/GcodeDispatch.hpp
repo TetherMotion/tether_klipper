@@ -2,7 +2,7 @@
 
 /**
  * @file GcodeDispatch.hpp
- * @brief Host2 G-code dispatcher and gcode_io (KLIPPY-010), porting
+ * @brief Master G-code dispatcher and gcode_io (KLIPPY-010), porting
  * klippy/gcode.py GCodeDispatch + GCodeIO.
  */
 

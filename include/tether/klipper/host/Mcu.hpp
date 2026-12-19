@@ -2,7 +2,7 @@
 
 /**
  * @file Mcu.hpp
- * @brief Host2 MCU object (KLIPPY-021), porting klippy/mcu.py: connection
+ * @brief Master MCU object (KLIPPY-021), porting klippy/mcu.py: connection
  * management (MCUConnectHelper), restart handling (MCURestartHelper),
  * config command accumulation/finalization (MCUConfigHelper), statistics
  * (MCUStatsHelper), clock conversion wrappers, and IPinChip::setup_pin.
@@ -268,7 +268,7 @@ private:
     /// Guards the forced klippy:firmware_restart bridge handler against
     /// duplicate registration when the serial session re-identifies
     /// within the same Printer lifetime (upstream _mcu_identify runs
-    /// once per Printer; host2 CAN/transport retries can re-run
+    /// once per Printer; master CAN/transport retries can re-run
     /// finishSerialConnected).
     bool bridgeRestartHandlerRegistered_ = false;
 

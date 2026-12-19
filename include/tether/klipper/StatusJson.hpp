@@ -2,12 +2,12 @@
 
 /**
  * @file StatusJson.hpp
- * @brief Converters between host2 StatusValue and klippy::JsonValue.
+ * @brief Converters between master StatusValue and klippy::JsonValue.
  *
- * The host2 object model (host::StatusMap/StatusValue) and the legacy
+ * The master object model (host::StatusMap/StatusValue) and the legacy
  * facade object model (klippy::JsonValue) describe the same JSON value
  * space.  These helpers let the two stacks interoperate — e.g. the
- * host2→KlippyServer bridge exposes host2 get_status() snapshots through
+ * master→KlippyServer bridge exposes master get_status() snapshots through
  * the facade PrinterObject interface.
  */
 

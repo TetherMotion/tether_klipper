@@ -1,6 +1,6 @@
 # Klipper parity fixtures
 
-These fixtures are the executable acceptance corpus for the host2 klippy
+These fixtures are the executable acceptance corpus for the master klippy
 reimplementation described in `KLIPPER-PLAN.md`.
 
 Pinned upstream baseline: `dependencies/reference/klipper-upstream.VERSION`.

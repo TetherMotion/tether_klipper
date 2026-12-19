@@ -446,7 +446,7 @@ void Mcu::finishSerialConnected()
         isMcuBridge_ = true;
         // Upstream registers _firmware_restart_bridge inside
         // MCURestartHelper._mcu_identify, which fires once per Printer
-        // lifetime. host2 can re-run finishSerialConnected on a serial
+        // lifetime. master can re-run finishSerialConnected on a serial
         // re-identify (CAN uuid retry, transport reconnect), so guard
         // against stacking forced-restart handlers.
         if (!bridgeRestartHandlerRegistered_) {
@@ -1125,7 +1125,7 @@ void Mcu::restartViaCommand()
         printer_->log("Attempting MCU '" + name_ + "' config_reset command");
         forceLocalShutdown();
         // Upstream reactor.pause(+0.015) between shutdown and send, and
-        // again before disconnect (host2 runs synchronously: sleep_for).
+        // again before disconnect (master runs synchronously: sleep_for).
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
         serial_->sendCommandLine(configResetCmd_);
     } else {
@@ -1166,7 +1166,7 @@ void Mcu::restartRpiUsb()
     printer_->log("Attempting MCU '" + name_ + "' reset via rpi usb power");
     serial_->disconnect();
     // Upstream chelper.run_hub_ctrl(0/1): power-cycle hub port 2. Upstream
-    // reactor.pause(2s) yields cooperatively; host2 runs this synchronously
+    // reactor.pause(2s) yields cooperatively; master runs this synchronously
     // so the delay is a blocking sleep — the wall-clock timing is identical
     // and the reactor is already tearing down for the restart.
     if (!setUsbHubPortPower(false))

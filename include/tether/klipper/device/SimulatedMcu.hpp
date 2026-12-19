@@ -2,10 +2,10 @@
 
 /**
  * @file SimulatedMcu.hpp
- * @brief Simulated klippy MCU for host2 examples and tests.
+ * @brief Simulated klippy MCU for master examples and tests.
  *
  * @details
- * Bundles the pieces a host2 host (HostInstance / McuSerial) needs to
+ * Bundles the pieces a master host (HostInstance / McuSerial) needs to
  * talk to a virtual printer over a loopback transport:
  *
  *   - a LoopbackTransport pair (host end handed to the host's
@@ -59,7 +59,7 @@ public:
 
     /**
      * @brief Simulated MCU serving @p dict.  The dictionary must include
-     * the standard commands for a host2 connect to succeed (use
+     * the standard commands for a master connect to succeed (use
      * config::withStandardCommands when building it).
      */
     explicit SimulatedMcu(protocol::DataDictionary dict,
@@ -113,7 +113,7 @@ public:
      * @brief Pump the device and emu WITHOUT advancing the virtual
      * clock.  Pair with advanceClockSeconds() so the caller can slave
      * the device clock to an external timebase — e.g. the reactor
-     * monotonic delta in synchronous pumps (the host2 fixture's
+     * monotonic delta in synchronous pumps (the master fixture's
      * syncDeviceClock pattern).  With wall-clock advance, a pump loop
      * faster than real time lets monotonic outrun the device clock,
      * inflating estPrintTime enough to skip stepgen windows.

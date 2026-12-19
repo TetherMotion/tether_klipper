@@ -1,6 +1,6 @@
 /**
  * @file TemplateEngine.hpp
- * @brief Jinja2 template engine adapter for Klipper host2 macros.
+ * @brief Jinja2 template engine adapter for Klipper master macros.
  *
  * @details
  * This is the public, dependency-free boundary around the private Jinja2Cpp

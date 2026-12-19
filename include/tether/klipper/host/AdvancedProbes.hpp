@@ -2,7 +2,7 @@
 
 /**
  * @file AdvancedProbes.hpp
- * @brief KLIPPY-065 — host2 ports of the advanced probe modules
+ * @brief KLIPPY-065 — master ports of the advanced probe modules
  *        (pinned Klipper commit ce7002bedf37e938bb483572949f3703ac6476cb):
  *
  *          klippy/extras/bltouch.py            -> PrinterBLTouch

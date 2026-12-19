@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 /**
  * @file HostInstance.cpp
- * @brief Host2 composition root — upstream klippy.py lifecycle port.
+ * @brief Master composition root — upstream klippy.py lifecycle port.
  */
 
 #include "tether/klipper/host/HostInstance.hpp"
@@ -123,7 +123,7 @@ std::vector<Mcu*> HostInstance::mcus()
 void HostInstance::connect()
 {
     // Upstream Printer._connect stage 1: config load + klippy:mcu_identify.
-    // Serial identify/dictionary download is asynchronous in host2, so
+    // Serial identify/dictionary download is asynchronous in master, so
     // klippy:connect and klippy:ready are deferred to connectPoll().
     try
     {
@@ -160,7 +160,7 @@ double HostInstance::connectPoll(double eventtime)
             return nextWake;
         // Upstream runs each MCU's _connect — the full get_config
         // exchange — synchronously before any module klippy:connect
-        // handler.  Query sends are asynchronous in host2, so kick
+        // handler.  Query sends are asynchronous in master, so kick
         // every MCU's exchange here and dispatch klippy:connect only
         // after all exchanges complete (AwaitConfig below).
         connectStage_ = ConnectStage::AwaitConfig;

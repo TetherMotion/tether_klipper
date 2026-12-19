@@ -2,7 +2,7 @@
 
 /**
  * @file HostInstance.hpp
- * @brief Host2 production composition root (KLIPPER-PLAN R0).
+ * @brief Master production composition root (KLIPPER-PLAN R0).
  *
  * Owns the Reactor + Printer object graph and wires the upstream
  * klippy.py lifecycle: early printer objects (gcode, webhooks), the
@@ -11,7 +11,7 @@
  * klippy:ready connect sequence, shutdown/restart/exit transitions, and
  * the post-run klippy:firmware_restart / klippy:disconnect events.
  *
- * This is the host2 counterpart of upstream klippy.py's `Printer` +
+ * This is the master counterpart of upstream klippy.py's `Printer` +
  * `main()` loop body for a single run; restart looping (new reactor +
  * printer per attempt) is the caller's responsibility, matching upstream
  * `main()`.
@@ -81,7 +81,7 @@ private:
     void connect();
     /// Staged connect poll: waits for async MCU identify/config before
     /// firing klippy:connect / klippy:ready (upstream _connect is fully
-    /// synchronous; host2 serial I/O is reactor-driven). Returns the next
+    /// synchronous; master serial I/O is reactor-driven). Returns the next
     /// poll waketime or Reactor::NEVER once the sequence finished.
     double connectPoll(double eventtime);
     /// All 'mcu*' printer objects (phase-0 provider registers them).

@@ -478,7 +478,7 @@ TEST(ToolHeadCommands, G4DwellAdvancesPrintTime)
 TEST(ToolHeadCommands, M400BlocksCommandStreamUntilMovesFinish)
 {
     // Upstream cmd_M400 blocks the g-code thread inside wait_moves;
-    // host2 registers M400 as an async command so the stream stalls
+    // master registers M400 as an async command so the stream stalls
     // until the MCU move queue catches up with print_time.
     ThFixture f;
     ConfigWrapper root = f.rootSection();

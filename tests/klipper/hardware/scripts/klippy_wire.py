@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Minimal klippy wire-protocol peer for the KLIPPY-074 hardware campaign.
 
-This is NOT host2 and NOT klippy.  It is a small, dependency-free
+This is NOT master and NOT klippy.  It is a small, dependency-free
 (stdlib only) implementation of the Klipper MCU wire protocol, sufficient
 to drive the *message-level* checks in KLIPPER-PLAN.md section 25.7
 against:

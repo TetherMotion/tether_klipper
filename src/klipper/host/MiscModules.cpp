@@ -7,7 +7,7 @@
  *
  * bus.py is already covered by McuSpi.cpp/McuI2c.cpp (MCU_SPI,
  * MCU_SPI_from_config, resolve_bus_name, MCU_I2C, MCU_I2C_from_config);
- * its MCU_bus_digital_out helper has no host2 consumer and is not
+ * its MCU_bus_digital_out helper has no master consumer and is not
  * duplicated here.
  */
 

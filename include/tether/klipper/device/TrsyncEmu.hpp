@@ -5,19 +5,19 @@
  *
  * @details
  * Device-side behavioral model layered on device::KlipperDevice::onCommand
- * so a host2 klippy (HostInstance / McuSerial) can run real homing,
+ * so a master klippy (HostInstance / McuSerial) can run real homing,
  * probing and motion flows over a loopback transport: endstops trigger
  * their bound trsyncs, trsync timeouts/reasons latch correctly, and
  * queue_step batches execute with upstream stepper_move timing.
  *
- * This is the same emulation the host2 test-suite fixture uses; it is
- * shipped so examples (and any host2 consumer) can attach a simulated
+ * This is the same emulation the master test-suite fixture uses; it is
+ * shipped so examples (and any master consumer) can attach a simulated
  * MCU without the test harness.
  *
  * Pumping contract: the consumer must call dev.pump() AND emu.tick(dev)
  * each iteration and advance the device clock (KlipperDevice::advanceClock)
  * in step with real time — see HomingFixture::pump in
- * tests/klipper/host2_mcu_fixture.hpp for the reference loop.
+ * tests/klipper/master_mcu_fixture.hpp for the reference loop.
  */
 
 #pragma once
@@ -496,7 +496,7 @@ struct TrsyncEmu {
                               {detail::trsyncEmuIntParam(oid), detail::trsyncEmuIntParam(0),
                                detail::trsyncEmuIntParam(t.triggerReason), detail::trsyncEmuIntParam(0)});
                       });
-        // neopixel_send — host2 PrinterNeopixel flushes its color
+        // neopixel_send — master PrinterNeopixel flushes its color
         // buffer with this query and awaits neopixel_result.  The emu
         // has no LED chain, so report success immediately (upstream
         // firmware sends success=1 once the bit-bang finishes).

@@ -1,4 +1,4 @@
-// Fans.cpp — host2 ports of upstream klippy/extras fan modules
+// Fans.cpp — master ports of upstream klippy/extras fan modules
 // (pinned Klipper commit ce7002b): fan.py, fan_generic.py,
 // heater_fan.py, controller_fan.py, temperature_fan.py.
 

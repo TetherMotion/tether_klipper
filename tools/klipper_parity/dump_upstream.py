@@ -92,7 +92,7 @@ def dump(cfg):
         obj = objects[name]
         if not hasattr(obj, "get_status"):
             # Moonraker/objects_query skip objects without get_status;
-            # host2 models this as an empty status map.
+            # master models this as an empty status map.
             print(f"status {name}: <no get_status>")
             continue
         try:

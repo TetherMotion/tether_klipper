@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// Hx71xLoadCell.cpp — host2 ports of klippy/extras/hx71x.py and
+// Hx71xLoadCell.cpp — master ports of klippy/extras/hx71x.py and
 // klippy/extras/load_cell.py (KLIPPY-065, pinned Klipper commit
 // ce7002bedf37e938bb483572949f3703ac6476cb).
 //
@@ -8,7 +8,7 @@
 //     load_cell_probe/dump_taps) mirror upstream's add_mux_endpoint
 //     registrations; the client_cbs add_client/send path is unchanged.
 //   - LoadCellSampleCollector's reactor.pause() blocking loop is a
-//     coroutine (reactorSleep) like the rest of host2.
+//     coroutine (reactorSleep) like the rest of master.
 //   - load_cell_probe.py is ported in this file as well (it needs the
 //     anonymous-namespace LoadCell/collector/sensor factories):
 //     TapAnalysis, ParamHelper, ContinuousTareFilter(Helper),

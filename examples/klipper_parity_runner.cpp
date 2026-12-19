@@ -1,9 +1,9 @@
 /**
  * @file klipper_parity_runner.cpp
- * @brief P5.4 parity fixture runner: host2 behavior recorder.
+ * @brief P5.4 parity fixture runner: master behavior recorder.
  *
  * @details
- * Consumes tests/klipper/parity/fixtures/*.cfg through the host2 stack
+ * Consumes tests/klipper/parity/fixtures/*.cfg through the master stack
  * (SimPrinter = device::SimulatedMcu + host::HostInstance) and records,
  * per fixture, the evidence the parity matrix needs:
  *

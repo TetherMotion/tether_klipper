@@ -2,7 +2,7 @@
 
 /**
  * @file DisplayTemplates.hpp
- * @brief Host2 port of the template-storage half of upstream
+ * @brief Master port of the template-storage half of upstream
  *        klippy/extras/display/display.py (pinned Klipper commit
  *        ce7002b): [display_template], [display_data], and
  *        [display_glyph] config sections plus the bundled display.cfg

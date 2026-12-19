@@ -319,7 +319,7 @@ void SecondaryMcuClockSync::connect(McuSerial& serial)
     McuClockSync::connect(serial);
     // Upstream sets clock_adj=(0, mcu_freq) here and computes the real
     // offset in calibrate_clock AFTER ClockSync.connect's synchronous
-    // regression completes. host2's connect is async, so the offset
+    // regression completes. master's connect is async, so the offset
     // computation is deferred to onConnectFinished().
     clockAdjOffset_ = 0.;
     clockAdjFreq_ = mcuFreq_;

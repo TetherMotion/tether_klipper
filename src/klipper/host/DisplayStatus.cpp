@@ -56,7 +56,7 @@ StatusMap DisplayStatus::getStatus(double eventtime)
     if (progress_.has_value() && eventtime > expireProgress_) {
         // Upstream: clear expired M73 progress once idle_timeout reports
         // a non-Printing state.  A missing idle_timeout object leaves
-        // the progress untouched (upstream would raise; host2 has no
+        // the progress untouched (upstream would raise; master has no
         // guaranteed idle_timeout yet).
         auto obj = printer_->lookupObject("idle_timeout", nullptr);
         if (obj) {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// GcodeMacro.cpp — host2 gcode_macro module (klippy/extras/gcode_macro.py)
+// GcodeMacro.cpp — master gcode_macro module (klippy/extras/gcode_macro.py)
 
 #include "tether/klipper/host/GcodeMacro.hpp"
 

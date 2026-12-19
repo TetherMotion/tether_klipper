@@ -1,0 +1,67 @@
+{
+  "scenario": "io-validation",
+  "timestamp": "2026-12-19T21:34:19+0100",
+  "results": [
+    {
+      "name": "connect+identify",
+      "status": "PASS",
+      "detail": "msgs=139"
+    },
+    {
+      "name": "heater_pwm_config",
+      "status": "PASS",
+      "detail": "accepted msgs=#unknown,#unknown,#unknown,#unknown"
+    },
+    {
+      "name": "heater_pwm_update",
+      "status": "PASS",
+      "detail": "value ramp 1000/50000/0"
+    },
+    {
+      "name": "fan_config",
+      "status": "PASS",
+      "detail": "accepted msgs=analog_in_state,analog_in_state,analog_in_state,analog_in_state"
+    },
+    {
+      "name": "fan_speed",
+      "status": "PASS",
+      "detail": "speed=128 accepted"
+    },
+    {
+      "name": "adc_config",
+      "status": "PASS",
+      "detail": "accepted msgs=analog_in_state,analog_in_state,analog_in_state,analog_in_state"
+    },
+    {
+      "name": "adc_read",
+      "status": "PASS",
+      "detail": "analog_in_state values=b'\\x00\\x00'"
+    },
+    {
+      "name": "digital_out_config",
+      "status": "PASS",
+      "detail": "accepted msgs=analog_in_state,analog_in_state,analog_in_state,analog_in_state"
+    },
+    {
+      "name": "digital_out_update",
+      "status": "PASS",
+      "detail": "update_digital_out accepted"
+    },
+    {
+      "name": "digital_out_queue",
+      "status": "PASS",
+      "detail": "queue_digital_out accepted"
+    },
+    {
+      "name": "spi_config",
+      "status": "PASS",
+      "detail": "accepted msgs=analog_in_state,analog_in_state,analog_in_state,analog_in_state"
+    },
+    {
+      "name": "spi_transfer",
+      "status": "PASS",
+      "detail": "transfer sent"
+    }
+  ],
+  "stats_extra": {}
+}

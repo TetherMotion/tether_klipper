@@ -2,7 +2,7 @@
 
 /**
  * @file DisplayModules.hpp
- * @brief Host2 port of the LCD display half of upstream
+ * @brief Master port of the LCD display half of upstream
  *        klippy/extras/display/ (pinned Klipper commit ce7002b):
  *        display.py's PrinterLCD ('[display]' section), the LCD chip
  *        drivers (hd44780, hd44780_spi, aip31068_spi, st7920,

@@ -2,7 +2,7 @@
 
 /**
  * @file StatusTypes.hpp
- * @brief Recursive status values shared by host2 printer objects,
+ * @brief Recursive status values shared by master printer objects,
  * config access tracking, events, and the Jinja template engine.
  *
  * This is the dependency-free status vocabulary extracted from
@@ -19,7 +19,7 @@
 
 namespace tether::klipper::host {
 
-/**@brief Recursive JSON-like status value used by host2 objects and templates. */
+/**@brief Recursive JSON-like status value used by master objects and templates. */
 struct StatusValue;
 struct StatusList;
 struct StatusMap;

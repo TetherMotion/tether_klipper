@@ -46,7 +46,7 @@ using namespace tether::klipper;
 using namespace tether::klipper::host;
 using namespace tether::klipper::motion;
 
-#include "host2_mcu_fixture.hpp"
+#include "master_mcu_fixture.hpp"
 
 
 // ---------------------------------------------------------------------------
@@ -558,7 +558,7 @@ TEST(QueryEndstopsEndpoint, StatusEndpointDefersAndReturnsState)
     auto client = std::make_shared<FakeWebhookClient>(1);
     auto resp = wh->handleRequest(client, "query_endstops/status",
                                   StatusMap{}, statusInt(1));
-    // Upstream blocks the reactor inside query_cmd.send; host2 defers —
+    // Upstream blocks the reactor inside query_cmd.send; master defers —
     // no synchronous envelope is returned.
     EXPECT_FALSE(resp.has_value());
     EXPECT_TRUE(client->sent_.empty());

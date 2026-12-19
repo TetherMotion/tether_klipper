@@ -2,7 +2,7 @@
 
 /**
  * @file VirtualSdcard.hpp
- * @brief Host2 virtual_sdcard — port of klippy/extras/virtual_sdcard.py
+ * @brief Master virtual_sdcard — port of klippy/extras/virtual_sdcard.py
  * (KLIPPY-037): stream host g-code files through the gcode dispatcher.
  *
  * Reactor-native port notes:
@@ -13,7 +13,7 @@
  *    coroutine; gcode mutex contention is polled with test() + a 50 ms
  *    sleepUntil, matching upstream's reactor.pause(+0.050) retry.
  *  - upstream do_pause()/do_cancel() block the reactor until streaming
- *    stops.  Host2 g-code handlers are synchronous, so the pause flag is
+ *    stops.  Master g-code handlers are synchronous, so the pause flag is
  *    set and the coroutine exits on its next yield; an epoch counter
  *    suppresses the coroutine's print_stats note when reset/cancel
  *    already finalized the stats (upstream ordering is preserved by the

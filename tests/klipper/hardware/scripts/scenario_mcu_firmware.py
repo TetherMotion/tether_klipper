@@ -7,7 +7,7 @@ over serial/USB and verify identify, config, clock sync, stepping,
 endstop triggering, ADC input, PWM output, shutdown, and restart recovery.
 
 This script exercises the message-level subset that does not require
-host2's pin/rail resolution layer:
+master's pin/rail resolution layer:
 
   * identify handshake + data dictionary download
   * get_uptime / get_clock clock sync sanity vs CLOCK_FREQ
@@ -18,7 +18,7 @@ Stepping / endstop / ADC / PWM need config_* commands whose pin
 parameters are MCU/board specific.  The script attempts them when the
 dictionary contains the commands AND all required params can be supplied
 via --set K=V (repeatable).  Otherwise the check is SKIP with the missing
-param list — see README "Known gaps" for why full coverage needs host2.
+param list — see README "Known gaps" for why full coverage needs master.
 
 Examples:
   # Real board on USB-CDC:

@@ -2,7 +2,7 @@
 
 /**
  * @file Respond.hpp
- * @brief Host2 'respond' module — port of klippy/extras/respond.py: the
+ * @brief Master 'respond' module — port of klippy/extras/respond.py: the
  * [respond] HostResponder object registering M118 and RESPOND gcode
  * commands that emit prefixed host output lines.
  */

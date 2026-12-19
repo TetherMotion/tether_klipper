@@ -1,9 +1,9 @@
-# Pinned Klipper upstream reference for host2 parity work.
+# Pinned Klipper upstream reference for master parity work.
 #
 # This file records the read-only behavioral baseline described in the
 # klippy parity tracking issues (GitHub issue #4 and children; formerly
 # KLIPPER-PLAN.md).  It is intentionally not a git submodule and is not
-# linked into Tether.  Upstream Klipper is GPL-licensed; Tether host2
+# linked into Tether.  Upstream Klipper is GPL-licensed; Tether master
 # code must be implemented from observed behavior, not copied from
 # upstream sources — see the "Upstream parity" section of AGENTS.md.
 #

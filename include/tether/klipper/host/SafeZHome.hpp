@@ -2,7 +2,7 @@
 
 /**
  * @file SafeZHome.hpp
- * @brief Host2 port of klippy/extras/safe_z_home.py (KLIPPY-044).
+ * @brief Master port of klippy/extras/safe_z_home.py (KLIPPY-044).
  *
  * [safe_z_home] performs Z homing at fixed XY coordinates and provides
  * an optional z_hop lift.  It wraps the G28 handler: XY axes home

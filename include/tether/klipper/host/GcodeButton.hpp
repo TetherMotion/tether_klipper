@@ -2,7 +2,7 @@
 
 /**
  * @file GcodeButton.hpp
- * @brief Host2 'gcode_button' module — port of klippy/extras/gcode_button.py:
+ * @brief Master 'gcode_button' module — port of klippy/extras/gcode_button.py:
  * [gcode_button <name>] objects that run press_gcode / release_gcode
  * templates on debounced (or ADC) button edges and answer QUERY_BUTTON.
  */

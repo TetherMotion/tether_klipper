@@ -79,7 +79,7 @@ private:
 ///
 /// Upstream BulkDataQueue — stores raw sensor_bulk_data responses.
 /// Single-reactor-threaded: no lock needed (upstream's lock protected a
-/// webhooks background thread; host2 webhooks runs on the reactor).
+/// webhooks background thread; master webhooks runs on the reactor).
 ///
 class BulkDataQueue {
 public:

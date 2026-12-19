@@ -2,7 +2,7 @@
 
 /**
  * @file Buttons.hpp
- * @brief Host2 'buttons' printer object — port of klippy/extras/buttons.py
+ * @brief Master 'buttons' printer object — port of klippy/extras/buttons.py
  * (KLIPPY-064, needed by the filament sensor modules): MCU_buttons serial
  * protocol, MCU_ADC_buttons, DebounceButton, rotary encoders, and the
  * PrinterButtons registry object.

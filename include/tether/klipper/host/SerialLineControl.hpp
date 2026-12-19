@@ -15,7 +15,7 @@
  * Each function opens its own transient handle on the port (like upstream
  * opens a fresh pyserial.Serial), performs the sequence with the same
  * baud/timing steps, and closes. Pauses use sleep_for() rather than
- * reactor.pause(): upstream yields the reactor cooperatively, but host2
+ * reactor.pause(): upstream yields the reactor cooperatively, but master
  * invokes these synchronously from the firmware-restart/connect path and
  * the wall-clock timing is what the hardware cares about.
  */

@@ -1,4 +1,4 @@
-// Menu.cpp — host2 port of klippy/extras/display/menu.py +
+// Menu.cpp — master port of klippy/extras/display/menu.py +
 // menu_keys.py (pinned Klipper commit ce7002b).
 //
 // MenuManager ('menu' printer object), the MenuElement/MenuContainer/
@@ -1151,7 +1151,7 @@ public:
         if (populateCb_)
             populateCb_(*this);
         // upstream send_event('populate', self) — arg is the container;
-        // host2 event args are StatusValues, send the item ns.
+        // master event args are StatusValues, send the item ns.
         sendEvent("populate", statusString(getNs()));
     }
 
@@ -1493,7 +1493,7 @@ void MenuManager::Impl::setup(ConfigWrapper& config,
     rootItem_ = lookupMenuitem(rootName_);
     root_ = dynamic_cast<MenuContainer*>(rootItem_);
 
-    // send init event (upstream passes the manager object; host2 event
+    // send init event (upstream passes the manager object; master event
     // args are StatusValues — send a status snapshot)
     {
         EventArgs args;

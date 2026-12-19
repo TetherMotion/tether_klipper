@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 /**
  * @file Webhooks.cpp
- * @brief Host2 port of klippy/webhooks.py (see Webhooks.hpp).
+ * @brief Master port of klippy/webhooks.py (see Webhooks.hpp).
  */
 
 #include "tether/klipper/host/Webhooks.hpp"
@@ -529,7 +529,7 @@ void Webhooks::handleInfo(WebRequest& req)
     ::gethostname(host, sizeof(host) - 1);
     out.items["hostname"] = statusString(host);
     // Upstream: klipper_path = klipper repo root, python_path =
-    // sys.executable. host2 equivalents: the tether_klipper source/install
+    // sys.executable. master equivalents: the tether_klipper source/install
     // root (compile-time) and the running host binary.
     out.items["klipper_path"] =
         statusString(TETHER_KLIPPER_SOURCE_DIR);

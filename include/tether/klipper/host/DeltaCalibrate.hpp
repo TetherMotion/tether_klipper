@@ -2,7 +2,7 @@
 
 /**
  * @file DeltaCalibrate.hpp
- * @brief Host2 'delta_calibrate' module — port of
+ * @brief Master 'delta_calibrate' module — port of
  * klippy/extras/delta_calibrate.py: DELTA_CALIBRATE probe-point
  * calibration and DELTA_ANALYZE extended (tower-object) calibration for
  * delta kinematics, including the mathutil coordinate-descent solver.

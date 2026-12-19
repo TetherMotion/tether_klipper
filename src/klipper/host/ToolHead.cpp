@@ -656,7 +656,7 @@ void cmdG4(Printer* printer, GcodeCommand& gcmd)
 
 /// Upstream ToolHeadCommandHelper.cmd_M400 — wait for moves to finish.
 /// Upstream blocks the gcode thread inside wait_moves (reactor.pause
-/// loop); host2 registers M400 as an async command so processCommands
+/// loop); master registers M400 as an async command so processCommands
 /// co_awaits the same wait, stalling the command stream identically.
 Task<void> cmdM400Task(Printer* printer, GcodeCommand& gcmd)
 {

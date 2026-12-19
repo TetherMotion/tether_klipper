@@ -2,7 +2,7 @@
 
 /**
  * @file TriggerAnalog.hpp
- * @brief KLIPPY-065 — host2 port of klippy/extras/trigger_analog.py
+ * @brief KLIPPY-065 — master port of klippy/extras/trigger_analog.py
  *        (pinned Klipper commit ce7002bedf37e938bb483572949f3703ac6476cb).
  *
  * Wrapper around the MCU `trigger_analog` object plus the SOS-filter

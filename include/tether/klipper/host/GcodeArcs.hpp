@@ -2,7 +2,7 @@
 
 /**
  * @file GcodeArcs.hpp
- * @brief Host2 gcode_arcs — port of klippy/extras/gcode_arcs.py
+ * @brief Master gcode_arcs — port of klippy/extras/gcode_arcs.py
  * (KLIPPY-047): G2/G3 arc moves segmented into G1 commands, G17/G18/G19
  * plane selection, and the [gcode_arcs] `resolution` config option.
  */

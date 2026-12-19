@@ -22,7 +22,7 @@
  *
  * The additional Klipper leveling methods (ZTilt, QuadGantryLevel,
  * ScrewsTiltAdjust, BedScrews, BedTilt, DeltaCalibrate) are implemented
- * as host2 g-code commands (host/BedLeveling.hpp),
+ * as master g-code commands (host/BedLeveling.hpp),
  * not as part of this module. Only BedMesh (the 2D mesh with bilinear
  * interpolation) is provided here.
  */

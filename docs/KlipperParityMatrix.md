@@ -34,25 +34,25 @@ the pinned upstream checkout (`dependencies/reference/klipper-upstream.VERSION`)
 - `tools/klipper_parity/dump_upstream.py` — upstream object/module-only
   names, gcode command names, and per-object `get_status` key names.
 - `examples/klipper_parity_runner` (`klipper_parity_runner` binary) —
-  host2 run of the same fixtures through `SimPrinter`
+  master run of the same fixtures through `SimPrinter`
   (`device::SimulatedMcu` + `host::HostInstance`): startup result,
   objects, commands, status keys, probe output, and a `G28` +
   `GET_POSITION` motion probe.
 
-Result: for every fixture, upstream and host2 agree on the loaded
+Result: for every fixture, upstream and master agree on the loaded
 object set (including factory-only `None` sections), the registered
 command set, and the status key names — **identical across all 8
 fixtures** (33–44 objects, 62–96 commands each).  The only status
 remainder is `mcu.*` keys (`mcu_version`, `mcu_build_versions`,
 `mcu_constants`, `mcu_kconfig`): upstream populates them during the
 serial identify handshake the config-only harness never runs, while
-host2 reports them after its (simulated) identify — not a behavioral
+master reports them after its (simulated) identify — not a behavioral
 diff, recorded as PASS.
 
 Output/errors cells: the runner probes `STATUS` and an invalid command
-after `klippy:ready`; host2 emits the upstream-exact lines
+after `klippy:ready`; master emits the upstream-exact lines
 `// Klipper state: Ready` and `// Unknown command:"<cmd>"` (formats
-pinned by `gcode.py` and host2 dispatch unit tests).
+pinned by `gcode.py` and master dispatch unit tests).
 
 Motion cell: `G28` + `GET_POSITION` under `SimulatedMcu`/`TrsyncEmu`.
 All eight fixtures home and report positions in upstream format

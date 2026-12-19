@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 /**
  * @file WebhookServerSocket.cpp
- * @brief Host2 port of klippy/webhooks.py ServerSocket + ClientConnection
+ * @brief Master port of klippy/webhooks.py ServerSocket + ClientConnection
  * (see WebhookServerSocket.hpp).
  */
 

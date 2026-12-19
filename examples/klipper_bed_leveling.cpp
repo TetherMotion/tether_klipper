@@ -4,7 +4,7 @@
  *
  * @details
  * This example demonstrates the complete bed leveling workflow using
- * Tether's Klipper compatibility layer (host2 HostInstance +
+ * Tether's Klipper compatibility layer (master HostInstance +
  * device::SimulatedMcu via SimPrinter):
  *
  *   1. Set up a printer with probe and heaters
@@ -111,7 +111,7 @@ int main() {
     SimPrinter printer(config, opts);
     printer.bindHeater("heater_bed", "bed");
     // The emulated endstop/probe trigger fires after a fixed step count
-    // of travel (same value the host2 leveling tests use).
+    // of travel (same value the master leveling tests use).
     printer.sim().emu().defaultTriggerSteps = 800;
 
     std::printf("Tether Klipper Bed Leveling Workflow\n");

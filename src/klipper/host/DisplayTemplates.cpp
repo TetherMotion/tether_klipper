@@ -1,4 +1,4 @@
-// DisplayTemplates.cpp — host2 port of the template-storage half of
+// DisplayTemplates.cpp — master port of the template-storage half of
 // klippy/extras/display/display.py (pinned Klipper commit ce7002b).
 
 #include "tether/klipper/host/DisplayTemplates.hpp"

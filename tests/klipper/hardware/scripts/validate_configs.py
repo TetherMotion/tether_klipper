@@ -2,7 +2,7 @@
 """Validate tests/klipper/hardware/configs/*.cfg on both stacks.
 
 Two checks per config, matching the campaign methodology (same config
-must load under upstream klippy and host2):
+must load under upstream klippy and master):
 
 1. Upstream: tools/klipper_parity/validate_upstream.py runs each file
    through upstream Printer._read_config() at the pinned commit
@@ -11,7 +11,7 @@ must load under upstream klippy and host2):
    greenlet, cffi, pyserial) — e.g. a venv.  SKIPPED (not failed) when
    the checkout or deps are unavailable.
 
-2. Host2: build/bin/klipper_parity_runner (built from this repo)
+2. Master: build/bin/klipper_parity_runner (built from this repo)
    connects each config against SimPrinter's simulated MCU fleet and
    must report "startup: READY".
 
@@ -60,9 +60,9 @@ def check_upstream(configs):
     return proc.returncode == 0
 
 
-def check_host2(configs, runner):
+def check_master(configs, runner):
     if not os.path.isfile(runner):
-        print(f"host2: FAIL runner not found: {runner} "
+        print(f"master: FAIL runner not found: {runner} "
               "(build klipper_parity_runner first)")
         return False
     ok = True
@@ -70,7 +70,7 @@ def check_host2(configs, runner):
         proc = subprocess.run(
             [runner, cfg], capture_output=True, text=True, timeout=300)
         ready = "startup: READY" in proc.stdout
-        print(f"host2 {os.path.basename(cfg)}: "
+        print(f"master {os.path.basename(cfg)}: "
               f"{'READY' if ready else 'FAIL'}")
         if not ready:
             ok = False
@@ -92,7 +92,7 @@ def main():
         sys.exit("no configs found in " + CONFIGS_DIR)
 
     ok = check_upstream(configs)
-    ok = check_host2(configs, args.runner) and ok
+    ok = check_master(configs, args.runner) and ok
     sys.exit(0 if ok else 1)
 
 

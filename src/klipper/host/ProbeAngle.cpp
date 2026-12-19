@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 /**
  * @file ProbeAngle.cpp
- * @brief KLIPPY-065 host2 port of klippy/extras/angle.py
+ * @brief KLIPPY-065 master port of klippy/extras/angle.py
  *        (pinned Klipper commit ce7002bedf37e938bb483572949f3703ac6476cb).
  *
  * SPI magnetic angle sensor support: AngleCalibration (stepper-phase
@@ -416,7 +416,7 @@ public:
 private:
     void handleSyncMcuPos(const EventArgs& args)
     {
-        // Host2 sends the stepper name (StatusValue cannot carry object
+        // Master sends the stepper name (StatusValue cannot carry object
         // pointers); upstream compares mcu_stepper.get_name().
         if (args.empty())
             return;
@@ -456,7 +456,7 @@ private:
             phaseDiff += phases;
         if (phaseDiff > phases / 2)
             phaseDiff -= phases;
-        // Store final offset (upstream keeps it as a float; the host2
+        // Store final offset (upstream keeps it as a float; the master
         // mcuToCommandedPosition takes int64 steps, so keep double and
         // convert via stepDist/mcuPositionOffset below).
         mcuPosOffset_ =
@@ -870,7 +870,7 @@ AngleCalibration::applyCalibration(std::vector<Sample>& samples)
             return std::nullopt;
     }
     // mcu_to_commanded_position(mcu_pos_offset) — upstream accepts a
-    // float here; host2's int64 variant would truncate, so compute
+    // float here; master's int64 variant would truncate, so compute
     // directly: mcuPos * stepDist - mcuPositionOffset.
     return *mcuPosOffset_ * mcuStepper_->getStepDist() -
            mcuStepper_->mcuPositionOffset();

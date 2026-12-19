@@ -2,7 +2,7 @@
 
 /**
  * @file Statistics.hpp
- * @brief Host2 statistics — port of klippy/extras/statistics.py
+ * @brief Master statistics — port of klippy/extras/statistics.py
  *
  * Upstream load_config registers two objects:
  *   - 'system_stats' (PrinterSysStats): sysload/cputime/memavail status

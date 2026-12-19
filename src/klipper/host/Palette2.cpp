@@ -1032,7 +1032,7 @@ double Palette2::runHeartbeat(double eventtime)
     // Upstream pauses the reactor for HEARTBEAT_SEND inside this callback
     // and then checks `heartbeat < eventtime' - HEARTBEAT_TIMEOUT`
     // (effective ~8s staleness at check time, next fire ~10s later).  The
-    // host2 reactor cannot pause inside a timer callback, so the check
+    // master reactor cannot pause inside a timer callback, so the check
     // runs at fire time with the full HEARTBEAT_TIMEOUT — a strictly more
     // lenient bound, and heartbeats are sent on the HEARTBEAT_SEND
     // cadence.  Documented deviation.
