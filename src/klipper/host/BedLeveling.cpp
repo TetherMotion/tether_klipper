@@ -1167,6 +1167,10 @@ std::pair<double, double> QuadGantryLevel::linefit(
     if (p1[1] == p2[1])
         // Straight line
         return {0., p1[1]};
+    if (p1[0] == p2[0])
+        // Upstream raises ZeroDivisionError here; surface a command
+        // error instead of propagating inf/NaN into step generation.
+        throwCmdError("quad_gantry_level probe points are degenerate");
     const double m = (p2[1] - p1[1]) / (p2[0] - p1[0]);
     const double b = p1[1] - m * p1[0];
     return {m, b};
@@ -1254,6 +1258,15 @@ std::string QuadGantryLevel::probeFinalize(
     for (size_t i = 0; i < 4; ++i)
         zAdjust[i] = zAve - zHeight[i];
 
+    // A non-finite adjustment (e.g. from degenerate probe geometry)
+    // must never reach adjustSteppers — NaN comparisons make the
+    // max_adjust check below pass silently and the resulting NaN move
+    // queues unbounded step data.  max_element alone is not enough:
+    // a NaN entry that is not the running maximum is skipped silently.
+    for (double a : zAdjust)
+        if (!std::isfinite(a))
+            throwCmdError(
+                "Aborting quad_gantry_level: non-finite Z adjustment");
     const double adjustMax = *std::max_element(zAdjust.begin(),
                                                zAdjust.end());
     if (adjustMax > maxAdjust_)

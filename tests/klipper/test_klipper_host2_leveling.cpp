@@ -413,11 +413,16 @@ std::string quadGantryConfig()
            "gantry_corners =\n"
            "\t0,0\n"
            "\t40,0\n"
+           // Probe order must correspond to Z, Z1, Z2, Z3 (upstream
+           // z_tilt.cfg ordering): the first two points share X and
+           // the last two share X, so each linefit X-slope pair has a
+           // nonzero bedX delta.  Row-major ordering makes points 0/3
+           // (and 1/2) share bedX -> division by zero -> NaN move.
            "points =\n"
            "\t10,10\n"
-           "\t30,10\n"
+           "\t10,30\n"
            "\t30,30\n"
-           "\t10,30\n";
+           "\t30,10\n";
 }
 
 TEST(LevelingE2E, QuadGantryLevelAdjustsFourZSteppers)
