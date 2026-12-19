@@ -1,28 +1,28 @@
 /**
  * @file matrix_teststand_host.cpp
- * @brief Example: tether_klipper host for the matrix_teststand firmware.
+ * @brief Example: tether_klipper host2 host for the matrix_teststand firmware.
  *
  * @details
  * This example connects to a running `matrix_teststand` firmware (the
  * MetexonKlipperAdapter AS715N EtherCAT bridge) over its Klipper MCU
  * protocol endpoint — the PTY that the firmware creates at
- * /tmp/klipper_host_mcu (override with -I when launching the firmware).
+ * /tmp/klipper_host_mcu (override with --mcu-path).
  *
- * It then:
+ * It runs the host2 stack directly — no KlippyInstance facade:
  *
- *   - Downloads the firmware's data dictionary and synchronises the clock
- *     (KlippyHost inside KlippyInstance's motion backend).
- *   - Sends `config_stepper` for every motion axis so G-code moves are
- *     routed through the real wire protocol: MotionPlan → MotionTranslator
- *     → queue_step / set_next_step_dir / reset_step_clock.
- *   - Maps the EtherCAT/CI402 axes X/Y/Z to firmware stepper oids 0/1/2.
- *     The E axis (and any axis beyond the firmware's axis count) is bound
- *     to a firmware *dummy* stepper so stray E moves are swallowed instead
- *     of triggering the firmware's "unknown stepper oid" shutdown.
- *   - Polls `stepper_get_position` so Mainsail/Fluidd shows the real
- *     firmware position instead of the commanded target.
- *   - Serves the Moonraker-compatible HTTP/WebSocket API via
- *     KlippyHttpServer, so Fluidd or Mainsail can drive the machine.
+ *   - host::HostInstance owns the Printer/Reactor; the [mcu] transport
+ *     is a PipeTransport onto the firmware PTY (dictionary download,
+ *     clocksync and config exchange all run the real wire protocol).
+ *   - printer.cfg carries real [stepper_x/y/z/e] sections, so G-code
+ *     moves flow MotionPlan -> kinematics -> MCUStepper -> queue_step /
+ *     set_next_step_dir / reset_step_clock on the firmware.
+ *   - The EtherCAT/CI402 axes X/Y/Z map to firmware stepper oids 0/1/2.
+ *     The E axis (and any XYZ slot beyond --axes) is bound to a firmware
+ *     *dummy* stepper so stray E moves are swallowed instead of
+ *     triggering the firmware's "unknown stepper oid" shutdown.
+ *   - klippy::KlippyServer + KlippyServerHost2 mirror the host2 object
+ *     registry into the Moonraker-compatible API, and KlippyHttpServer
+ *     serves it to Fluidd/Mainsail.
  *
  * Custom G-code commands (sent from the Fluidd/Mainsail console):
  *
@@ -33,13 +33,32 @@
  *       TORQUE=500 SPEED=1000 STALL_TIME=500 TIMEOUT=10000.
  *
  *   TS_SYNC
- *       Re-anchor the host motion planner at the current toolhead
- *       position.  Only needed if you ran the simulated G28 (which does
- *       not move the firmware) and then want moves relative to a new
- *       logical origin — prefer TS_HOME + G92 instead.
+ *       Re-anchor the kinematics/toolhead position at the latest polled
+ *       firmware stepper positions.  Only needed if you ran a homing
+ *       cycle that moved the firmware without updating the logical
+ *       position — prefer TS_HOME + G92 instead.
  *
  *   TS_POS
  *       Print the polled firmware stepper positions as a // comment.
+ *
+ * Firmware pin names
+ * ------------------
+ * The generated printer.cfg references stepper pins by name
+ * (`mcu:M<i>_step`, `mcu:PIN_DUMMY_<n>_STEP`, ...).  These names must
+ * match the pin declarations in the firmware's data dictionary — they
+ * are the natural names for the byte ids documented below, but if the
+ * firmware build uses different pin names, adjust generatePrinterCfg().
+ *
+ *   Pin byte ids published by the firmware's "pin" enumerations:
+ *   M<i>_step = 0x80 + 2*i, M<i>_dir = 0x81 + 2*i for i in 0..2.
+ *   Dummy (no-op) stepper pins: 0xA0/0xA2/0xA4 step, 0xA1/0xA3/0xA5 dir.
+ *   Cartesian rails also require an endstop_pin per axis; the generated
+ *   config uses dedicated always-open dummy inputs PIN_ENDSTOP_X/Y/Z
+ *   (the firmware must expose them — homing is done via TS_HOME, the
+ *   endstops only satisfy config validation and QUERY_ENDSTOPS).
+ *   The dummy [extruder] needs a PWM pin PIN_HEATER_E (firmware must
+ *   implement the PWM commands) and reads a constant 25 °C
+ *   temperature_host file written next to printer.cfg.
  *
  * Usage:
  *   matrix_teststand_host [--mcu-path PATH] [--axes N] [--port PORT]
@@ -49,15 +68,25 @@
  * Coordinate notes:
  *   - The firmware position is in Klipper microsteps; 1 mm ==
  *     --steps-per-mm steps (default 800 = one motor revolution at
- *     microsteps=4 / 200 full steps).  Positions shown in the UI are
- *     firmware steps / steps-per-mm, i.e. motor revolutions.
+ *     microsteps=4 / 200 full steps).  Positions shown by TS_POS are
+ *     raw firmware steps.
  *   - The coordinate frame is anchored at whatever the firmware reports
  *     after boot (usually 0, or the persisted homed marker).  Use G92 to
  *     set a logical zero.
  */
 
-#include "tether/klipper/klippy/KlippyInstance.hpp"
+#include "tether/klipper/host/GcodeCommand.hpp"
+#include "tether/klipper/host/GcodeDispatch.hpp"
+#include "tether/klipper/host/HostInstance.hpp"
+#include "tether/klipper/host/Mcu.hpp"
+#include "tether/klipper/host/McuSerial.hpp"
+#include "tether/klipper/host/Printer.hpp"
+#include "tether/klipper/host/StatusTypes.hpp"
+#include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/klippy/KlippyServer.hpp"
+#include "tether/klipper/klippy/KlippyServerHost2.hpp"
 #include "tether/klipper/http/KlippyHttpServer.hpp"
+#include "tether/klipper/protocol/CommandTable.hpp"
 #include "tether/klipper/transport/PipeTransport.hpp"
 
 #include "WebUiHelpers.hpp"
@@ -66,9 +95,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -80,13 +111,15 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <variant>
 
-using namespace tether::klipper::klippy;
-using namespace tether::klipper::http;
-using namespace tether::klipper::objects;
 using namespace tether::klipper::examples;
-using namespace tether::klipper::transport;
-using namespace tether::klipper::protocol;
+
+namespace host = tether::klipper::host;
+namespace klipsrv = tether::klipper::klippy;
+namespace http = tether::klipper::http;
+namespace xport = tether::klipper::transport;
+namespace proto = tether::klipper::protocol;
 
 namespace {
 
@@ -94,49 +127,61 @@ namespace {
 // matrix_teststand firmware wire constants (must match matrix_teststand.cpp)
 // ============================================================================
 
-/// Firmware Klipper MCU clock (CONFIG_CLOCK_FREQ in klipper autoconf.h).
-constexpr uint32_t kFirmwareClockHz = 50'000'000;
-
-/// Pin byte ids published by the firmware's "pin" enumerations.
-/// M<i>_step = 0x80 + 2*i, M<i>_dir = 0x81 + 2*i for i in 0..2.
-constexpr uint8_t kPinStepBase = 0x80;
-constexpr uint8_t kPinDirBase  = 0x81;
-
-/// Dummy (no-op) stepper pins: PIN_DUMMY_{X,Y,Z}_{STEP,DIR}.
-constexpr uint8_t kPinDummyStepBase = 0xA0;
-constexpr uint8_t kPinDummyDirBase  = 0xA1;
-
 /// Number of motion slots the host always configures: X, Y, Z, E.
 constexpr size_t kAxisSlots = 4;
 
-/// config_stepper wire format, verbatim from the firmware dictionary.
-const char* kConfigStepperFmt =
-    "config_stepper oid=%c step_pin=%c dir_pin=%c invert_step=%c"
-    " step_pulse_ticks=%u";
-
 /// stepper_get_position wire formats (request command / response).
 const char* kGetPositionFmt = "stepper_get_position oid=%c";
-const char* kPositionRespFmt = "stepper_position oid=%c pos=%i";
+const char* kPositionRespName = "stepper_position";
 
 /// homing_start wire format, verbatim from the firmware dictionary.
 const char* kHomingStartFmt =
     "homing_start request_id=%u axis=%c direction=%c torque=%hu"
     " speed=%u stall_time=%u timeout=%u";
 
-const char* kHomingResultFmt =
-    "homing_result request_id=%u axis=%c success=%c error_code=%c"
-    " message=%*s";
+const char* kHomingResultName = "homing_result";
 
 // ============================================================================
 // printer.cfg for the test-stand host
 // ============================================================================
 
-/// @brief Write a minimal cartesian printer.cfg for KlippyInstance.
-/// The [mcu] section is informational only — the motion backend uses its
-/// own PipeTransport, not this serial path.
-void generatePrinterCfg(const std::string& path) {
+/// Firmware pin names assumed by the generated config (see file header).
+/// Real axes: M<i>_step / M<i>_dir.  Dummies cycle PIN_DUMMY_<n>_*.
+/// Axes also need an endstop_pin (cartesian rails require one); the
+/// test stand has no endstops, so each axis gets a dedicated always-open
+/// dummy input pin PIN_ENDSTOP_<AXIS> that the firmware must expose.
+std::string fwStepPinName(int slot, bool real)
+{
+    if (real)
+        return "M" + std::to_string(slot) + "_step";
+    return "PIN_DUMMY_" + std::to_string(slot % 3) + "_STEP";
+}
+
+std::string fwDirPinName(int slot, bool real)
+{
+    if (real)
+        return "M" + std::to_string(slot) + "_dir";
+    return "PIN_DUMMY_" + std::to_string(slot % 3) + "_DIR";
+}
+
+/// @brief Write a cartesian printer.cfg for the host2 stack.
+///
+/// Three [stepper_*] sections (X/Y/Z) plus an [extruder] give
+/// kinematics, the planner and MCUStepper objects real motion.
+/// rotation_distance is chosen so that 200 full steps * microsteps=4
+/// yields --steps-per-mm steps/mm (rotation_distance = 800/stepsPerMm
+/// mm per motor revolution).
+///
+/// @p extruderTempPath is the temperature_host sensor file for the
+/// dummy extruder (created by the caller, constant 25 °C).
+void generatePrinterCfg(const std::string& path, int axisCount,
+                        double stepsPerMm,
+                        const std::string& extruderTempPath)
+{
     std::ofstream f(path);
     if (!f.is_open()) return;
+
+    const double rotationDistance = 800.0 / stepsPerMm;
 
     f << "# matrix_teststand host configuration\n";
     f << "# Auto-generated by matrix_teststand_host example\n\n";
@@ -145,54 +190,92 @@ void generatePrinterCfg(const std::string& path) {
     f << "kinematics: cartesian\n";
     f << "max_velocity: 3000\n";
     f << "max_accel: 3000\n";
-    f << "max_accel_to_decel: 1500\n";
     f << "square_corner_velocity: 5.0\n\n";
 
     f << "[mcu]\n";
     f << "serial: /tmp/klipper_host_mcu\n\n";
 
-    // No heater/fan/probe sections: the test stand has none.  KlippyInstance
-    // still exposes the standard printer objects for the UI.
+    for (size_t slot = 0; slot < kAxisSlots; ++slot) {
+        const bool real = static_cast<int>(slot) < axisCount;
+        if (slot == 3) {
+            // [extruder]: dummy E axis.  Bound to a firmware dummy
+            // stepper so stray E moves are swallowed instead of
+            // triggering the firmware's "unknown stepper oid" shutdown.
+            // The heater is fake: temperature_host reads a constant
+            // 25 °C file and min_extrude_temp=0 keeps can_extrude on.
+            f << "[extruder]\n";
+            f << "step_pin: mcu:" << fwStepPinName(3, false) << "\n";
+            f << "dir_pin: mcu:" << fwDirPinName(3, false) << "\n";
+            f << "rotation_distance: " << rotationDistance << "\n";
+            f << "microsteps: 4\n";
+            f << "filament_diameter: 1.75\n";
+            f << "nozzle_diameter: 0.4\n";
+            f << "sensor_type: temperature_host\n";
+            f << "sensor_path: " << extruderTempPath << "\n";
+            f << "heater_pin: mcu:PIN_HEATER_E\n";
+            f << "control: watermark\n";
+            f << "min_temp: 0\n";
+            f << "max_temp: 300\n";
+            f << "min_extrude_temp: 0\n";
+            f << "max_extrude_only_distance: 1000\n";
+            f << "max_extrude_cross_section: 100\n";
+            f << "\n";
+            continue;
+        }
+        f << "[stepper_" << static_cast<char>('x' + slot) << "]\n";
+        f << "step_pin: mcu:" << fwStepPinName(static_cast<int>(slot), real)
+          << "\n";
+        f << "dir_pin: mcu:" << fwDirPinName(static_cast<int>(slot), real)
+          << "\n";
+        f << "rotation_distance: " << rotationDistance << "\n";
+        f << "microsteps: 4\n";
+        // Cartesian rails require an endstop_pin.  The test stand
+        // has none — bind a dedicated always-open dummy input so
+        // config loads and QUERY_ENDSTOPS reports "open".  Homing
+        // itself is done via TS_HOME, never G28.
+        char axis = static_cast<char>('X' + slot);
+        f << "endstop_pin: mcu:PIN_ENDSTOP_" << axis << "\n";
+        f << "position_min: 0\n";
+        f << "position_max: 200\n";
+        f << "position_endstop: 0\n";
+        f << "homing_positive_dir: false\n";
+        f << "homing_speed: 200\n";
+        f << "second_homing_speed: 100\n";
+        f << "homing_retract_dist: 2\n";
+        f << "homing_retract_speed: 100\n";
+        f << "\n";
+    }
 }
 
 // ============================================================================
-// Stepper wiring
+// Stepper wiring / firmware position polling
 // ============================================================================
 
-/// Per-slot firmware binding: which oid and which pin bytes config_stepper
-/// must use.  Slots 0..2 are X/Y/Z, slot 3 is E.
+/// Per-slot firmware binding mirroring the generated config: real axes
+/// use M<i> pins, everything else a dummy stepper.
 struct StepperBinding {
     uint8_t oid = 0;
-    uint8_t stepPin = 0;
-    uint8_t dirPin = 0;
-    bool   real = false;   ///< true = EtherCAT axis, false = dummy no-op
+    bool   real = false;
 };
 
-/// @brief Compute the config_stepper bindings for `axisCount` real axes.
-///
-/// Real axes occupy the first `axisCount` of the X/Y/Z slots and use the
-/// firmware M<i>_step/M<i>_dir pins.  Every remaining slot — unused XYZ
-/// slots plus E — is bound to one of the three firmware dummy steppers so
-/// moves on those axes are accepted and discarded.
-std::array<StepperBinding, kAxisSlots>
-computeBindings(int axisCount) {
+std::array<StepperBinding, kAxisSlots> computeBindings(int axisCount)
+{
     std::array<StepperBinding, kAxisSlots> bindings{};
-    int dummy = 0;
     for (size_t slot = 0; slot < kAxisSlots; ++slot) {
-        StepperBinding& b = bindings[slot];
-        b.oid = static_cast<uint8_t>(slot);
-        if (static_cast<int>(slot) < axisCount) {
-            b.real = true;
-            b.stepPin = static_cast<uint8_t>(kPinStepBase + 2 * slot);
-            b.dirPin  = static_cast<uint8_t>(kPinDirBase  + 2 * slot);
-        } else {
-            // Dummy pins: 0xA0/0xA2/0xA4 step, 0xA1/0xA3/0xA5 dir.
-            b.stepPin = static_cast<uint8_t>(kPinDummyStepBase + 2 * dummy);
-            b.dirPin  = static_cast<uint8_t>(kPinDummyDirBase  + 2 * dummy);
-            ++dummy;
-        }
+        bindings[slot].oid = static_cast<uint8_t>(slot);
+        bindings[slot].real = static_cast<int>(slot) < axisCount;
     }
     return bindings;
+}
+
+/// Read a numeric field out of a ResponseParams (StatusMap) value.
+double statusNumber(const host::StatusValue& v, double def = 0.0)
+{
+    if (const auto* i = std::get_if<int64_t>(&v.data))
+        return static_cast<double>(*i);
+    if (const auto* d = std::get_if<double>(&v.data))
+        return *d;
+    return def;
 }
 
 } // namespace
@@ -262,8 +345,8 @@ int main(int argc, char* argv[]) {
 
     program.add_argument("-t", "--tick-ms")
         .scan<'i', int>()
-        .default_value(100)
-        .help("Host tick interval in ms (default: 100, min: 10)");
+        .default_value(500)
+        .help("Position-poll interval in ms (default: 500)");
 
     try {
         program.parse_args(argc, argv);
@@ -284,8 +367,7 @@ int main(int argc, char* argv[]) {
     const auto logsRoot = program.get<std::string>("--logs-root");
     const auto apiKey = program.get<std::string>("--api-key");
     const bool requireAuth = !program.get<bool>("--no-auth");
-    int tickMs = program.get<int>("--tick-ms");
-    if (tickMs < 10) tickMs = 10;
+    const int tickMs = std::max(50, program.get<int>("--tick-ms"));
 
     if (axisCount < 1 || axisCount > 3) {
         std::fprintf(stderr, "--axes must be between 1 and 3\n");
@@ -342,8 +424,16 @@ int main(int argc, char* argv[]) {
     }
 
     const std::string printerCfgPath = configRoot + "/printer.cfg";
+    // Constant-temperature file for the dummy [extruder]'s
+    // temperature_host sensor (25.0 °C in milli-degrees).
+    const std::string extruderTempPath = configRoot + "/extruder_temp";
+    {
+        std::ofstream tf(extruderTempPath, std::ios::trunc);
+        if (tf.is_open()) tf << "25000\n";
+    }
     if (!std::filesystem::exists(printerCfgPath)) {
-        generatePrinterCfg(printerCfgPath);
+        generatePrinterCfg(printerCfgPath, axisCount, stepsPerMm,
+                           extruderTempPath);
         std::printf("Generated printer.cfg at %s\n", printerCfgPath.c_str());
     }
 
@@ -366,7 +456,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    std::printf("=== matrix_teststand host (tether_klipper + Fluidd/Mainsail) ===\n\n");
+    std::printf("=== matrix_teststand host (host2 + Fluidd/Mainsail) ===\n\n");
     std::printf("Configuration:\n");
     std::printf("  MCU endpoint:    %s\n", mcuPath.c_str());
     std::printf("  Real axes:       %d\n", axisCount);
@@ -379,55 +469,71 @@ int main(int argc, char* argv[]) {
     std::printf("  Config root:     %s\n", configRoot.c_str());
     std::printf("  Logs root:       %s\n", logsRoot.c_str());
     std::printf("  Auth required:   %s\n", requireAuth ? "yes" : "no");
-    std::printf("  Tick:            %d ms\n\n", tickMs);
+    std::printf("  Position poll:   %d ms\n\n", tickMs);
     std::fflush(stdout);
 
     // ------------------------------------------------------------------
-    // KlippyInstance + motion backend over the firmware PTY
+    // HostInstance over the firmware PTY
     // ------------------------------------------------------------------
-    KlippyInstanceConfig instCfg;
-    instCfg.udsConfig.socketPath = "";   // no UDS listener needed
-    instCfg.udsConfig.configFile = printerCfgPath;
-    instCfg.sdcardDir = gcodesRoot;
-    instCfg.configPath = printerCfgPath;
-    instCfg.firmwareVersion = "matrix-teststand-host-1.0.0";
-
-    auto mb = std::make_shared<MotionBackendConfig>();
-    mb->hostTransport = std::make_shared<PipeTransport>(PipeTransportConfig{
-        .devicePath = mcuPath,
-        .baudRate = 115200,           // PTY: baud is meaningless but must
+    host::HostInstance::Options hopts;
+    hopts.startArgs.configFile = printerCfgPath;
+    hopts.startArgs.softwareVersion = "matrix-teststand-host-1.0.0";
+    hopts.mcuTransportFactory =
+        [mcuPath](const std::string&, const std::string&)
+            -> std::shared_ptr<xport::IByteStreamTransport> {
+        return std::make_shared<xport::PipeTransport>(
+            xport::PipeTransportConfig{
+                .devicePath = mcuPath,
+                .baudRate = 115200,   // PTY: baud is meaningless but must
                                       // be non-zero (0 = B0 hang-up)
-        .ownsFds = true,
+                .ownsFds = true,
+            });
+        };
+
+    host::HostInstance inst(std::move(hopts));
+    auto& printer = inst.printer();
+    auto& reactor = inst.reactor();
+
+    printer.setLogSink([](const std::string& msg) {
+        std::fprintf(stderr, "[klippy] %s\n", msg.c_str());
     });
-    // deviceTransport stays null: the device is the real firmware — there
-    // is no in-process KlipperDevice to pump.
-    mb->clockFreqHz = kFirmwareClockHz;
-    mb->stepsPerMm = {stepsPerMm, stepsPerMm, stepsPerMm, stepsPerMm};
-    mb->axisOids = {0, 1, 2, 3};
-    mb->sampleIntervalSec = 0.0002;
-    mb->autoConnect = true;
-    instCfg.motionBackend = mb;
 
-    KlippyInstance inst(instCfg);
-    auto& server = inst.server();
-    inst.loadConfig(printerCfgPath);
-    inst.setSimTickDt(tickMs / 1000.0);
+    std::atomic<bool> ready{false};
+    printer.registerEventHandler(
+        "klippy:ready",
+        [&ready](const host::EventArgs&) -> host::StatusValue {
+            ready = true;
+            return host::statusNull();
+        });
+    printer.registerEventHandler(
+        "klippy:notify_mcu_error",
+        [](const host::EventArgs& args) -> host::StatusValue {
+            std::string detail;
+            if (args.size() > 1) {
+                if (const auto* m = std::get_if<
+                        std::unique_ptr<host::StatusMap>>(
+                        &args[1].data)) {
+                    if (m && *m) {
+                        auto it = (*m)->items.find("error");
+                        if (it != (*m)->items.end()) {
+                            if (const auto* s = std::get_if<
+                                    std::string>(&it->second.data))
+                                detail = *s;
+                        }
+                    }
+                }
+            }
+            std::fprintf(stderr, "[klippy] MCU error: %s\n",
+                         detail.c_str());
+            return host::statusNull();
+        });
 
+    // KlippyServer is the Moonraker API service layer; the host2 bridge
+    // mirrors printer objects/endpoints into it once klippy is ready.
+    klipsrv::KlippyServer server;
     server.registerFileRoot("gcodes", gcodesRoot, true);
     server.registerFileRoot("config", configRoot, true);
     server.registerFileRoot("logs", logsRoot, false);
-
-    if (auto gcodeObj = inst.gcodeObject()) {
-        // No G-code help text for the test stand — the UI falls back to
-        // an empty macro list, which is fine.
-        (void)gcodeObj;
-    }
-
-    server.setState(PrinterState::Ready, "matrix_teststand host ready");
-    inst.toolheadObject()->setHomedAxes("");
-    inst.setToolheadPosition({0.0, 0.0, 0.0, 0.0});
-    inst.mcuObject()->setMcuVersion("matrix-teststand-fw");
-    inst.mcuObject()->setFreq(kFirmwareClockHz);
     server.registerPowerDevice("printer", "on");
     server.registerPowerDevice("lights", "off");
 
@@ -435,136 +541,276 @@ int main(int argc, char* argv[]) {
     server.emitGcodeResponse(
         "// G1/G0 moves go to the real firmware. TS_HOME AXIS=0 for "
         "sensorless homing, TS_POS for firmware positions, TS_SYNC to "
-        "re-anchor the planner.");
+        "re-anchor the toolhead at the firmware position.");
 
     // ------------------------------------------------------------------
-    // Stepper configuration on the firmware
+    // Reactor thread: connect sequence + position polling + custom
+    // firmware commands.  Everything below runs on the reactor thread.
     // ------------------------------------------------------------------
-    auto* host = inst.motionHost();
-    const bool hostReady = host && host->isReady();
+    const auto bindings = computeBindings(axisCount);
 
-    // Polled firmware positions (step counts) per oid.
+    // Polled firmware positions (microsteps) per oid; written by the
+    // stepper_position response handler, read by TS_POS/TS_SYNC.
     std::array<int32_t, kAxisSlots> fwSteps{};
     std::array<bool, kAxisSlots> fwStepsValid{};
+    uint32_t homingRequestId = 1;
 
-    if (hostReady) {
-        const auto bindings = computeBindings(axisCount);
-        for (const auto& b : bindings) {
-            const bool ok = host->sendCommand(kConfigStepperFmt, {
-                ParamValue{static_cast<int32_t>(b.oid)},
-                ParamValue{static_cast<int32_t>(b.stepPin)},
-                ParamValue{static_cast<int32_t>(b.dirPin)},
-                ParamValue{0},                    // invert_step (ignored)
-                ParamValue{100},                  // step_pulse_ticks (ignored)
-            });
-            std::printf("config_stepper oid=%u step_pin=0x%02X%s: %s\n",
-                        b.oid, b.stepPin, b.real ? "" : " (dummy)",
-                        ok ? "sent" : "FAILED");
+    host::Mcu* mcu = nullptr;
+    host::ToolHead* toolhead = nullptr;
+    host::GcodeDispatch* gcode = nullptr;
+
+    inst.start();  // schedule the klippy connect sequence
+    std::thread reactorThread([&] { inst.run(); });
+
+    // Wait for klippy:ready.  Like upstream klippy, the MCU connect
+    // keeps retrying forever — we only leave on a printer halt or
+    // SIGINT/SIGTERM (sigwait-style poll below handles both phases).
+    int sig = 0;
+    auto waitSignal = [&]() -> bool {
+        timespec ts{0, 200'000'000};  // 200 ms
+        siginfo_t si{};
+        if (sigtimedwait(&mask, &si, &ts) > 0) {
+            sig = si.si_signo;
+            return true;
         }
-
-        // stepper_position responses feed the UI position readback.
-        host->onResponse(kPositionRespFmt,
-            [&fwSteps, &fwStepsValid](const std::vector<ParamValue>& params) {
-                if (params.size() < 2) return;
-                const int oid = params[0].integer;
-                if (oid >= 0 && oid < static_cast<int>(kAxisSlots)) {
-                    fwSteps[oid] = params[1].integer;
-                    fwStepsValid[oid] = true;
-                }
-            });
-
-        // homing_result → G-code console response.
-        host->onResponse(kHomingResultFmt,
-            [&server](const std::vector<ParamValue>& params) {
-                // params: request_id, axis, success, error_code, message(bytes)
-                if (params.size() < 5) return;
-                const bool success = params[2].integer != 0;
-                std::string msg;
-                if (!params[4].bytes.empty()) {
-                    msg.assign(reinterpret_cast<const char*>(params[4].bytes.data()),
-                               params[4].bytes.size());
-                    // Strip trailing NUL if the firmware included one.
-                    while (!msg.empty() && msg.back() == '\0') msg.pop_back();
-                }
-                server.emitGcodeResponse(std::string("// homing_result axis=") +
-                    std::to_string(params[1].integer) +
-                    (success ? " success" : " FAILED") +
-                    (msg.empty() ? "" : " — " + msg));
-            });
-    } else {
-        std::fprintf(stderr,
-            "WARNING: motion backend is not ready — the firmware at %s "
-            "did not answer the Klipper handshake. Is matrix_teststand "
-            "running? (The HTTP UI will still start, but G-code moves "
-            "will not reach the drives.)\n", mcuPath.c_str());
+        return false;
+    };
+    const auto waitStart = std::chrono::steady_clock::now();
+    bool noted = false;
+    while (!ready.load()) {
+        const auto [msg, cat] = printer.stateMessage();
+        if (cat == "shutdown" || cat == "error") {
+            std::fprintf(stderr, "Printer halted during connect: %s\n",
+                         msg.c_str());
+            inst.requestExit("exit");
+            reactorThread.join();
+            return 1;
+        }
+        if (!noted &&
+            std::chrono::steady_clock::now() - waitStart >
+                std::chrono::seconds(5)) {
+            std::fprintf(stderr,
+                         "Still waiting for the firmware at %s "
+                         "(state: %s) — it keeps retrying.\n",
+                         mcuPath.c_str(), msg.c_str());
+            noted = true;
+        }
+        if (waitSignal())
+            break;
+    }
+    if (!ready.load()) {
+        // Signal during connect: shut the reactor down and leave.
+        std::printf("\nShutting down (received signal %d)...\n", sig);
+        inst.requestExit("exit");
+        reactorThread.join();
+        return 0;
     }
 
-    // ------------------------------------------------------------------
-    // Custom G-code commands
-    // ------------------------------------------------------------------
-    uint32_t homingRequestId = 1;
-    inst.gcode().callbacks().custom =
-        [&inst, host, hostReady, &fwSteps, &fwStepsValid, &homingRequestId,
-         stepsPerMm, axisCount](const GcodeLine& g) {
-        const std::string code = g.code;
-        if (code == "TS_HOME") {
-            if (!hostReady || !host) {
-                inst.server().emitGcodeResponse(
-                    "!! TS_HOME: motion backend not connected");
-                return;
+    // Post-connect wiring must run on the reactor thread.
+    std::unique_ptr<klipsrv::KlippyServerHost2> bridge;
+    std::atomic<bool> wired{false};
+    reactor.post([&] {
+        mcu = dynamic_cast<host::Mcu*>(
+            printer.lookupObject("mcu", nullptr).get());
+        toolhead = dynamic_cast<host::ToolHead*>(
+            printer.lookupObject("toolhead", nullptr).get());
+        gcode = dynamic_cast<host::GcodeDispatch*>(
+            printer.lookupObject("gcode", nullptr).get());
+
+        if (mcu) {
+            // Firmware position readback: stepper_position responses
+            // carry an oid, so per-oid handlers coexist with the
+            // MCUStepper query waiters (which use the one-shot path).
+            for (const auto& b : bindings) {
+                if (!b.real)
+                    continue;
+                mcu->serial().registerResponse(
+                    [&fwSteps, &fwStepsValid](const host::ResponseParams& p) {
+                        const auto it = p.items.find("pos");
+                        if (it == p.items.end())
+                            return;
+                        const auto oit = p.items.find("oid");
+                        if (oit == p.items.end())
+                            return;
+                        const int oid =
+                            static_cast<int>(statusNumber(oit->second));
+                        if (oid >= 0 &&
+                            oid < static_cast<int>(kAxisSlots)) {
+                            fwSteps[oid] = static_cast<int32_t>(
+                                statusNumber(it->second));
+                            fwStepsValid[oid] = true;
+                        }
+                    },
+                    kPositionRespName,
+                    static_cast<uint8_t>(b.oid));
             }
-            const int axis = g.getNamedInt("AXIS", 0);
-            const int dir  = g.getNamedInt("DIRECTION", 1);
-            const int torque = g.getNamedInt("TORQUE", 500);
-            const uint32_t speed =
-                static_cast<uint32_t>(g.getNamedDouble("SPEED", 1000.0));
-            const uint32_t stall =
-                static_cast<uint32_t>(g.getNamedDouble("STALL_TIME", 500.0));
-            const uint32_t timeout =
-                static_cast<uint32_t>(g.getNamedDouble("TIMEOUT", 10000.0));
-            if (axis < 0 || axis >= axisCount) {
-                inst.server().emitGcodeResponse(
-                    "!! TS_HOME: AXIS out of range for this firmware build");
-                return;
-            }
-            const bool ok = host->sendCommand(kHomingStartFmt, {
-                ParamValue{static_cast<int32_t>(homingRequestId++)},
-                ParamValue{axis},
-                ParamValue{dir},
-                ParamValue{torque},
-                ParamValue{static_cast<int32_t>(speed)},
-                ParamValue{static_cast<int32_t>(stall)},
-                ParamValue{static_cast<int32_t>(timeout)},
-            });
-            inst.server().emitGcodeResponse(
-                ok ? "// TS_HOME: homing_start sent (result follows)"
-                   : "!! TS_HOME: sendCommand failed");
-        } else if (code == "TS_SYNC") {
-            // Re-anchor the motion planner at the current toolhead
-            // position (needed only if the simulated G28 moved the
-            // logical position without moving the firmware).
-            if (inst.motionDispatcher()) {
-                inst.motionDispatcher()->setPosition(
-                    inst.toolheadObject()->position());
-            }
-            inst.server().emitGcodeResponse("// TS_SYNC: planner re-anchored");
-        } else if (code == "TS_POS") {
-            std::string line = "// firmware positions (steps):";
-            for (size_t i = 0; i < kAxisSlots; ++i) {
-                if (i >= static_cast<size_t>(axisCount) && i != 3) continue;
-                if (!fwStepsValid[i]) continue;
-                const char* names[kAxisSlots] = {"X", "Y", "Z", "E"};
-                line += " " + std::string(names[i]) + "=" +
-                        std::to_string(fwSteps[i]);
-            }
-            inst.server().emitGcodeResponse(line);
+
+            // homing_result -> Moonraker g-code console.
+            mcu->registerSerialResponse(
+                [&server](const host::ResponseParams& p) {
+                    const auto num = [&](const char* k) -> double {
+                        auto it = p.items.find(k);
+                        return it == p.items.end()
+                                   ? 0.
+                                   : statusNumber(it->second);
+                    };
+                    std::string msg;
+                    if (const auto it = p.items.find("message");
+                        it != p.items.end()) {
+                        if (const auto* s =
+                                std::get_if<std::string>(&it->second.data))
+                            msg = *s;
+                        while (!msg.empty() && msg.back() == '\0')
+                            msg.pop_back();
+                    }
+                    const bool success = num("success") != 0.;
+                    server.emitGcodeResponse(
+                        std::string("// homing_result axis=") +
+                        std::to_string(static_cast<int>(num("axis"))) +
+                        (success ? " success" : " FAILED") +
+                        (msg.empty() ? "" : " — " + msg));
+                },
+                kHomingResultName);
+        } else {
+            std::fprintf(stderr,
+                         "WARNING: no 'mcu' printer object — firmware "
+                         "commands and position polling disabled.\n");
         }
-    };
+
+        // Position polling + custom G-code commands.
+        reactor.registerTimer(
+            [&](double eventtime) {
+                (void)eventtime;
+                if (mcu) {
+                    for (const auto& b : bindings) {
+                        if (!b.real)
+                            continue;
+                        try {
+                            mcu->sendCommand(kGetPositionFmt,
+                                {proto::ParamValue{
+                                    static_cast<int32_t>(b.oid)}});
+                        } catch (const std::exception&) {
+                        }
+                    }
+                }
+                return reactor.monotonic() + tickMs / 1000.0;
+            },
+            reactor.monotonic() + tickMs / 1000.0);
+
+        if (gcode) {
+            auto respond = [](host::GcodeCommand& gcmd,
+                              const std::string& msg) {
+                if (gcmd.responder())
+                    gcmd.responder()->respondInfo(msg);
+            };
+
+            gcode->registerCommand(
+                "TS_HOME",
+                [&mcu, &server, &homingRequestId, axisCount,
+                 respond](host::GcodeCommand& gcmd) {
+                    if (!mcu) {
+                        respond(gcmd,
+                                "!! TS_HOME: MCU not connected");
+                        return;
+                    }
+                    const int axis = static_cast<int>(
+                        gcmd.getFloat("AXIS", 0.));
+                    const int dir = static_cast<int>(
+                        gcmd.getFloat("DIRECTION", 1.));
+                    const int torque = static_cast<int>(
+                        gcmd.getFloat("TORQUE", 500.));
+                    const uint32_t speed = static_cast<uint32_t>(
+                        gcmd.getFloat("SPEED", 1000.));
+                    const uint32_t stall = static_cast<uint32_t>(
+                        gcmd.getFloat("STALL_TIME", 500.));
+                    const uint32_t timeout = static_cast<uint32_t>(
+                        gcmd.getFloat("TIMEOUT", 10000.));
+                    if (axis < 0 || axis >= axisCount) {
+                        respond(gcmd,
+                                "!! TS_HOME: AXIS out of range for this "
+                                "firmware build");
+                        return;
+                    }
+                    try {
+                        mcu->sendCommand(kHomingStartFmt,
+                            {proto::ParamValue{
+                                 static_cast<int32_t>(homingRequestId++)},
+                             proto::ParamValue{axis},
+                             proto::ParamValue{dir},
+                             proto::ParamValue{torque},
+                             proto::ParamValue{static_cast<int32_t>(speed)},
+                             proto::ParamValue{static_cast<int32_t>(stall)},
+                             proto::ParamValue{
+                                 static_cast<int32_t>(timeout)}});
+                        respond(gcmd,
+                                "// TS_HOME: homing_start sent (result "
+                                "follows)");
+                    } catch (const std::exception& e) {
+                        respond(gcmd,
+                                std::string("!! TS_HOME: ") + e.what());
+                    }
+                });
+
+            gcode->registerCommand(
+                "TS_SYNC",
+                [&toolhead, &fwSteps, &fwStepsValid, stepsPerMm,
+                 respond](host::GcodeCommand& gcmd) {
+                    if (!toolhead) {
+                        respond(gcmd, "!! TS_SYNC: no toolhead object");
+                        return;
+                    }
+                    // Re-anchor kinematics at the polled firmware
+                    // positions (falls back to the current logical
+                    // position for axes without fresh data).
+                    host::Coord pos = toolhead->getPosition();
+                    for (size_t slot = 0; slot < kAxisSlots &&
+                         slot < pos.size(); ++slot) {
+                        if (!fwStepsValid[slot] || slot == 3)
+                            continue;
+                        pos[slot] = static_cast<double>(fwSteps[slot]) /
+                                    stepsPerMm;
+                    }
+                    toolhead->setPosition(pos);
+                    respond(gcmd,
+                            "// TS_SYNC: toolhead re-anchored at firmware "
+                            "position");
+                });
+
+            gcode->registerCommand(
+                "TS_POS",
+                [&fwSteps, &fwStepsValid, axisCount,
+                 respond](host::GcodeCommand& gcmd) {
+                    std::string line = "// firmware positions (steps):";
+                    static const char* kNames[kAxisSlots] = {
+                        "X", "Y", "Z", "E"};
+                    for (size_t i = 0; i < kAxisSlots; ++i) {
+                        if (i >= static_cast<size_t>(axisCount) && i != 3)
+                            continue;
+                        if (!fwStepsValid[i])
+                            continue;
+                        line += " " + std::string(kNames[i]) + "=" +
+                                std::to_string(fwSteps[i]);
+                    }
+                    respond(gcmd, line);
+                });
+        }
+
+        // KlippyServerHost2 bridge: touches reactor state in its ctor.
+        bridge = std::make_unique<klipsrv::KlippyServerHost2>(server,
+                                                           printer);
+        wired = true;
+    });
+    while (!wired.load())
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    std::printf("KlippyServer created with %zu endpoints and %zu objects\n",
+                server.listEndpoints().size(),
+                server.listObjects().size());
 
     // ------------------------------------------------------------------
     // HTTP/WebSocket transport for Fluidd/Mainsail
     // ------------------------------------------------------------------
-    HttpServerConfig httpCfg;
+    http::HttpServerConfig httpCfg;
     httpCfg.port = port;
     httpCfg.apiKey = apiKey;
     httpCfg.requireAuth = requireAuth;
@@ -575,9 +821,13 @@ int main(int argc, char* argv[]) {
     httpCfg.trustedClients = {"127.0.0.1", "::1",
                               "172.16.0.0/12", "192.168.0.0/16"};
 
-    auto httpServer = std::make_shared<KlippyHttpServer>(server, httpCfg);
+    auto httpServer = std::make_shared<http::KlippyHttpServer>(server,
+                                                             httpCfg);
     if (!httpServer->start()) {
-        std::fprintf(stderr, "Failed to start HTTP server on port %u\n", port);
+        std::fprintf(stderr, "Failed to start HTTP server on port %u\n",
+                     port);
+        inst.requestExit("exit");
+        reactorThread.join();
         return 1;
     }
     std::printf("HTTP/WebSocket server listening on port %u\n", port);
@@ -594,64 +844,13 @@ int main(int argc, char* argv[]) {
     std::fflush(stdout);
 
     // ------------------------------------------------------------------
-    // Tick thread: KlippyInstance tick + firmware position polling
-    // ------------------------------------------------------------------
-    const auto bindings = computeBindings(axisCount);
-    std::jthread tickThread([&](std::stop_token st) {
-        const auto tickDur = std::chrono::milliseconds(tickMs);
-        int tickCount = 0;
-        while (!st.stop_requested()) {
-            std::this_thread::sleep_for(tickDur);
-            ++tickCount;
-
-            {
-                std::lock_guard<std::recursive_mutex> lock(inst.mutex());
-                inst.tick();   // pumps motionHost (responses) too
-
-                // Poll firmware stepper positions ~2x per second and feed
-                // the UI objects so Mainsail shows real positions.
-                if (hostReady && host && (tickCount % std::max(1, 1000 / tickMs / 2) == 0)) {
-                    for (const auto& b : bindings) {
-                        if (!b.real) continue;
-                        host->sendCommand(kGetPositionFmt,
-                            {ParamValue{static_cast<int32_t>(b.oid)}});
-                    }
-                    // Convert the freshest polled positions to mm and
-                    // update toolhead / motion_report (machine coords).
-                    std::array<double, 4> pos{0, 0, 0, 0};
-                    bool any = false;
-                    for (size_t slot = 0; slot < kAxisSlots; ++slot) {
-                        if (!fwStepsValid[slot]) continue;
-                        if (slot == 3) continue;   // E: dummy, always 0
-                        pos[slot] = static_cast<double>(fwSteps[slot]) / stepsPerMm;
-                        any = true;
-                    }
-                    if (any) {
-                        if (inst.toolheadObject())
-                            inst.toolheadObject()->setPosition(pos);
-                        if (inst.motionReportObject()) {
-                            inst.motionReportObject()->setPosition(pos);
-                            inst.motionReportObject()->setVelocity(0.0);
-                        }
-                    }
-                }
-
-                inst.updateSystemStats();
-                inst.updateMcuStats(1000 + tickCount * 10,
-                                    500 + tickCount * 5, 0, 0.002);
-            }
-        }
-    });
-
-    // ------------------------------------------------------------------
     // Wait for shutdown
     // ------------------------------------------------------------------
-    int sig = 0;
     sigwait(&mask, &sig);
 
     std::printf("\nShutting down (received signal %d)...\n", sig);
-    tickThread.request_stop();
-    tickThread.join();
+    inst.requestExit("exit");
+    reactorThread.join();
     httpServer->stop();
     std::printf("Done.\n");
 
