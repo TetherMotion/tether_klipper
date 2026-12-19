@@ -50,7 +50,7 @@ if(TETHER_KLIPPER_BUILD_TESTS)
     set(_klipper_test_groups
         "host2:.*/test_klipper_host2_.*\\.cpp$"
         "motion:.*/test_klipper_(stepcompress|steppersync|itersolve|ir_motion|trapq|move_algebra|step_scheduler|steppers_rails|motion_dispatcher|motion_e2e|motion_ext|motion_translator|toolhead|extruder|gcode_move|cnc_gcodes|homing|thermal|thermal_integration|heater_modules|temperature_probe|shaper_calibrate|tmc_advanced|tmc_host2|calibration|autotuning_bridge|rotary_delta|polar_winch|delta)\\.cpp$"
-        "features:.*/test_klipper_(e1_endpoints|e2_features|e3_features|e4_wiring|e2e|e2e_ext|tier_b|tier_cd|tier_features|advanced_probes|audit_fixes|reliability|reliability_ext|led|display|tsl1401cl|can_hal|service_backend|uds|peripherals|filesystem|klippy_host|instance_motion|megaplan|extrusion_compensation|export_command_parser|test_gcode_export_move_parity|multi_mcu_sync|fake_helpers|test_helpers)\\.cpp$"
+        "features:.*/test_klipper_(e1_endpoints|e2_features|e3_features|e4_wiring|e2e|e2e_ext|tier_b|tier_cd|tier_features|advanced_probes|audit_fixes|reliability|reliability_ext|led|display|tsl1401cl|can_hal|service_backend|uds|peripherals|klippy_host|instance_motion|megaplan|extrusion_compensation|export_command_parser|test_gcode_export_move_parity|multi_mcu_sync|fake_helpers|test_helpers)\\.cpp$"
     )
     set(_klipper_remaining ${KLIPPER_TEST_SOURCES})
     set(_klipper_test_targets "")
