@@ -166,6 +166,11 @@ private:
     /**Build params from both query and body (body takes precedence). */
     klippy::JsonValue paramsFromRequest(const drogon::HttpRequestPtr& req);
 
+    /**Params for objects/query + objects/subscribe: merges the Moonraker
+     * GET shorthand (?object_name[&...]) into an "objects" dict when the
+     * request does not already carry one. */
+    klippy::JsonValue objectsParamsFromRequest(const drogon::HttpRequestPtr& req);
+
     // ------------------------------------------------------------------
     // File handlers
     // ------------------------------------------------------------------

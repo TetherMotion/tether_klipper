@@ -27,6 +27,7 @@
 #include <openssl/hmac.h>
 #include <random>
 #include <sstream>
+#include <string_view>
 
 namespace tether::klipper::http {
 
@@ -372,7 +373,7 @@ void KlippyHttpServer::registerRestRoutes() {
         [this](const drogon::HttpRequestPtr& req,
                std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
             auto resp = callEndpointAndBuildResponse("printer/objects/query",
-                paramsFromBody(req));
+                objectsParamsFromRequest(req));
             addCorsHeaders(resp, req);
             cb(resp);
         }, withAuth(config_.requireAuth, {drogon::Get, drogon::Post}));
@@ -381,7 +382,7 @@ void KlippyHttpServer::registerRestRoutes() {
         [this](const drogon::HttpRequestPtr& req,
                std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
             auto resp = callEndpointAndBuildResponse("printer/objects/subscribe",
-                paramsFromRequest(req));
+                objectsParamsFromRequest(req));
             addCorsHeaders(resp, req);
             cb(resp);
         }, withAuth(config_.requireAuth, {drogon::Get, drogon::Post}));
@@ -1480,6 +1481,55 @@ klippy::JsonValue KlippyHttpServer::paramsFromQuery(const drogon::HttpRequestPtr
         }
     }
     return klippy::JsonValue(params);
+}
+
+klippy::JsonValue KlippyHttpServer::objectsParamsFromRequest(
+    const drogon::HttpRequestPtr& req) {
+    auto params = paramsFromRequest(req);
+    if (!params.isObject()) return params;
+    auto& obj = params.asObject();
+    if (obj.find("objects") != obj.end()) return params;
+    // Moonraker GET shorthand: each query parameter names an object to
+    // query; an empty value selects all fields, a JSON array selects
+    // fields (upstream QueryStatusHelper accepts both forms).
+    // Drogon's parameter map drops valueless keys (?gcode_macro), so the
+    // raw query string is parsed here; values are taken from
+    // getParameters() when present so percent-decoding still applies.
+    std::map<std::string, klippy::JsonValue> objects;
+    const std::string& query = req->query();
+    size_t pos = 0;
+    while (pos <= query.size()) {
+        const size_t amp = query.find('&', pos);
+        const std::string_view item =
+            std::string_view(query).substr(pos, amp == std::string::npos
+                                                 ? std::string_view::npos
+                                                 : amp - pos);
+        const size_t eq = item.find('=');
+        const std::string name(item.substr(0, eq));
+        if (!name.empty()) {
+            std::string value;
+            if (eq != std::string_view::npos)
+                value = std::string(item.substr(eq + 1));
+            // Prefer Drogon's decoded value for key=value pairs.
+            if (!value.empty()) {
+                const auto& decoded = req->getParameters();
+                auto it = decoded.find(name);
+                if (it != decoded.end()) value = it->second;
+            }
+            klippy::JsonValue fields;
+            if (!value.empty()) {
+                if (auto parsed = parseJson(value); parsed && parsed->isArray())
+                    fields = *parsed;
+            }
+            objects[name] = fields;
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    if (objects.empty()) return params;
+    for (const auto& [key, _] : objects) obj.erase(key);
+    obj["objects"] = klippy::JsonValue(objects);
+    return params;
 }
 
 klippy::JsonValue KlippyHttpServer::paramsFromBody(const drogon::HttpRequestPtr& req) {
