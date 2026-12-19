@@ -11,8 +11,10 @@ behavior matches the recorded expectations.
 ## Files
 
 - `fixtures/*.cfg`: minimal and feature-focused `printer.cfg` inputs.
-- `../../../../docs/KlipperParityMatrix.md`: per-fixture result matrix.
-- `../../../../tools/klipper_parity/generate_inventory.cpp`: small inventory
+- `../../../tools/klipper_parity/validate_upstream.py`: development-time
+  check that every fixture passes upstream `Printer._read_config()`.
+- `../../../docs/KlipperParityMatrix.md`: per-fixture result matrix.
+- `../../../tools/klipper_parity/generate_inventory.cpp`: small inventory
   helper used to seed matrix rows.
 
 ## Fixture coverage
