@@ -23,6 +23,7 @@
 #include "tether/hal/ICan.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 #include <deque>
 #include <mutex>
@@ -35,8 +36,22 @@ namespace tether::klipper::transport {
  * @brief Configuration for a CAN-based byte-stream transport.
  */
 struct CanTransportConfig {
-    /**HAL CAN interface to use (must be open). */
+    /**HAL CAN interface to use. When null, canFactory/createSocketCan
+     *  is used to obtain one. */
     std::shared_ptr<tether::hal::ICan> can;
+    /**HAL configuration applied via ICan::open (interface name etc.). */
+    tether::hal::CanConfig canConfig;
+    /**
+     * Factory producing an unopened ICan for canConfig. When empty a
+     * platform default is used (SocketCAN on Linux).
+     */
+    std::function<std::shared_ptr<tether::hal::ICan>(
+        const tether::hal::CanConfig&)> canFactory;
+    /**
+     * Frames transmitted once right after the bus opens — upstream
+     * admin messages (e.g. SET_NODEID 0x3f0) sent before the session.
+     */
+    std::vector<tether::hal::CanFrame> adminTxFrames;
     /**CAN ID used for transmitting (this end -> peer). */
     uint32_t txCanId = 0x100;
     /**
@@ -47,6 +62,21 @@ struct CanTransportConfig {
     /**Poll interval in microseconds when blocking-read is requested. */
     int pollIntervalUs = 1000;
 };
+
+/**
+ * @brief Platform-default ICan factory (SocketCAN on Linux, nullptr
+ *        elsewhere). Only available when the CAN transport is compiled
+ *        in (TETHER_KLIPPER_CAN).
+ */
+std::shared_ptr<tether::hal::ICan>
+defaultCanFactory(const tether::hal::CanConfig& config);
+
+#if defined(__linux__)
+namespace detail {
+/// Unopened SocketCAN ICan instance (LinuxCan.cpp).
+std::shared_ptr<tether::hal::ICan> createSocketCan();
+} // namespace detail
+#endif
 
 /**
  * @brief Byte-stream transport over CAN frames.
@@ -67,8 +97,11 @@ public:
 
 private:
     void pumpRx();
+    bool openCan();
 
     CanTransportConfig config_;
+    std::shared_ptr<tether::hal::ICan> can_;
+    bool adminSent_ = false;
     mutable std::mutex rxMtx_;
     std::deque<uint8_t> rxBuf_;
     std::atomic<bool> open_{false};

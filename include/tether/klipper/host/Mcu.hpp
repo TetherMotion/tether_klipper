@@ -181,6 +181,10 @@ private:
 
     // Post-identify setup (dict installed).
     void onSerialConnected();
+    /// CAN uuid verification reply (upstream connect_canbus check).
+    void onCanbusIdResponse(const ResponseParams& p);
+    /// Post-verify identify continuation.
+    void finishSerialConnected();
     std::string logInfo() const;   // MCUConnectHelper.log_info
     void onAnalyzeShutdown();      // klippy:analyze_shutdown handler
 
@@ -243,6 +247,8 @@ private:
     std::string canbusUuid_;
     /// CAN interface name (canbus_interface option, default "can0").
     std::string canbusIface_ = "can0";
+    /// CAN node id allocated by canbus_ids (0 on UART/pipe paths).
+    int canbusNodeId_ = 0;
     int baud_ = 0;
     std::string emergencyStopCmd_;
 

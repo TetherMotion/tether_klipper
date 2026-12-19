@@ -267,10 +267,17 @@ file(GLOB_RECURSE KLIPPER_SOURCES CONFIGURE_DEPENDS
 )
 
 if(TETHER_KLIPPER_CAN)
-    # CAN transport + LinuxCan HAL live in Tether; the transport source is
-    # gated here, the HAL comes from the Tether package.
+    # SocketCAN HAL (LinuxCan.cpp) lives next to the CAN transport; the
+    # pair is gated together. LinuxCan.cpp needs linux/can.h — drop it
+    # on non-Linux hosts.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # already covered by the transport/*.cpp glob
+    else()
+        list(FILTER KLIPPER_SOURCES EXCLUDE REGEX "LinuxCan\\.cpp$")
+    endif()
 else()
     list(FILTER KLIPPER_SOURCES EXCLUDE REGEX "CanTransport\\.cpp$")
+    list(FILTER KLIPPER_SOURCES EXCLUDE REGEX "LinuxCan\\.cpp$")
 endif()
 
 # JSON serialisation source is optional (glaze).
@@ -344,6 +351,7 @@ foreach(_tgt IN LISTS _klipper_variants)
         if(TETHER_KLIPPER_HAL)
             target_link_libraries(${_tgt} PUBLIC ${TETHER_KLIPPER_HAL})
         endif()
+        target_compile_definitions(${_tgt} PUBLIC TETHER_KLIPPER_CAN=1)
         find_package(Threads REQUIRED)
         target_link_libraries(${_tgt} PRIVATE Threads::Threads)
     endif()

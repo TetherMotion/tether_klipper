@@ -6,6 +6,7 @@
 #include "tether/klipper/transport/CanTransport.hpp"
 
 #include <chrono>
+#include <cstring>
 #include <thread>
 
 namespace tether::klipper::transport {
@@ -15,21 +16,49 @@ CanTransport::~CanTransport() {
 }
 
 bool CanTransport::open() {
-    if (open_) return true;
-    if (!config_.can) return false;
-    // The HAL CAN interface is expected to be already opened by the caller.
+    if (open_)
+        return true;
+    if (!openCan())
+        return false;
+    // Upstream admin messages (SET_NODEID etc.) go out right after the
+    // bus opens, before the data session starts.
+    if (!adminSent_) {
+        for (const auto& f : config_.adminTxFrames)
+            can_->send(f);
+        adminSent_ = true;
+    }
     open_ = true;
     return true;
+}
+
+bool CanTransport::openCan()
+{
+    if (!can_)
+        can_ = config_.can;
+    if (can_)
+        return can_->open(config_.canConfig);
+    if (config_.canFactory)
+        can_ = config_.canFactory(config_.canConfig);
+#if defined(__linux__)
+    else
+        can_ = detail::createSocketCan();
+#endif
+    if (!can_)
+        return false;
+    return can_->open(config_.canConfig);
 }
 
 bool CanTransport::isOpen() const { return open_; }
 
 void CanTransport::close() {
     open_ = false;
+    adminSent_ = false;
+    if (can_)
+        can_->close();
 }
 
 size_t CanTransport::write(std::span<const uint8_t> data) {
-    if (!open_ || !config_.can) return 0;
+    if (!open_ || !can_) return 0;
     size_t total = 0;
     while (total < data.size()) {
         uint8_t payload[8];
@@ -39,20 +68,20 @@ size_t CanTransport::write(std::span<const uint8_t> data) {
         frame.id = config_.txCanId;
         frame.dlc = static_cast<uint8_t>(chunk);
         std::memcpy(frame.data, payload, chunk);
-        if (!config_.can->send(frame)) break;
+        if (!can_->send(frame)) break;
         total += chunk;
     }
     return total;
 }
 
 size_t CanTransport::available() const {
-    if (!open_ || !config_.can) return 0;
+    if (!open_ || !can_) return 0;
     std::lock_guard<std::mutex> lk(rxMtx_);
     return rxBuf_.size();
 }
 
 size_t CanTransport::read(uint8_t* out, size_t maxLen, bool canBlock) {
-    if (!open_ || !config_.can) return 0;
+    if (!open_ || !can_) return 0;
     pumpRx();
     if (canBlock) {
         while (true) {
@@ -73,11 +102,21 @@ size_t CanTransport::read(uint8_t* out, size_t maxLen, bool canBlock) {
 
 void CanTransport::pumpRx() {
     tether::hal::CanFrame frame;
-    while (config_.can->recv(frame, false)) {
+    while (can_ && can_->recv(frame, false)) {
         if (config_.rxCanId != 0 && frame.id != config_.rxCanId) continue;
         std::lock_guard<std::mutex> lk(rxMtx_);
         for (uint8_t i = 0; i < frame.dlc; ++i) rxBuf_.push_back(frame.data[i]);
     }
+}
+
+std::shared_ptr<tether::hal::ICan>
+defaultCanFactory(const tether::hal::CanConfig& /*config*/)
+{
+#if defined(__linux__)
+    return detail::createSocketCan();
+#else
+    return nullptr;
+#endif
 }
 
 } // namespace tether::klipper::transport

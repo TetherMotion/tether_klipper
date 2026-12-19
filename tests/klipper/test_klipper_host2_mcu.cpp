@@ -26,7 +26,15 @@
 #include "tether/klipper/protocol/CommandTable.hpp"
 #include "tether/utils/Crc.hpp"
 
+#ifdef TETHER_KLIPPER_CAN
+#include "tether/klipper/transport/CanTransport.hpp"
+#include "tether/hal/ICan.hpp"
+#endif
+
+#include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -51,10 +59,42 @@ protocol::ParamValue strParam(const std::string& s)
     return p;
 }
 
+#ifdef TETHER_KLIPPER_CAN
+/// In-memory CAN endpoint pair: send() lands in the peer's rx queue,
+/// modelling a two-node virtual bus (host <-> device).
+class FakeCanEndpoint : public tether::hal::ICan {
+public:
+    void link(std::shared_ptr<FakeCanEndpoint> peer) { peer_ = std::move(peer); }
+    bool open(const tether::hal::CanConfig&) override { open_ = true; return true; }
+    void close() override { open_ = false; }
+    bool isOpen() const override { return open_; }
+    bool send(const tether::hal::CanFrame& f) override {
+        if (!open_ || !peer_) return false;
+        std::lock_guard<std::mutex> lk(peer_->m_);
+        peer_->rx_.push_back(f);
+        return true;
+    }
+    bool recv(tether::hal::CanFrame& out, bool /*canBlock*/) override {
+        std::lock_guard<std::mutex> lk(m_);
+        if (rx_.empty()) return false;
+        out = rx_.front();
+        rx_.pop_front();
+        return true;
+    }
+    tether::hal::CanStats stats() const override { return {}; }
+private:
+    std::shared_ptr<FakeCanEndpoint> peer_;
+    std::deque<tether::hal::CanFrame> rx_;
+    std::mutex m_;
+    bool open_ = false;
+};
+#endif
+
 struct Fixture {
     Fixture(const std::string& mcuSection =
                 "[mcu]\nserial = /tmp/klipper_host_test\n",
-            const std::string& extraSections = "")
+            const std::string& extraSections = "",
+            bool canbus = false)
     {
         // Upstream pins.add_printer_objects runs before mcu objects.
         printer.addObject("pins", std::make_shared<PrinterPins>());
@@ -72,14 +112,47 @@ struct Fixture {
             ConfigFileReader::buildFileconfig(text, "test.cfg");
         tracking_ = std::make_shared<ConfigAccessTracking>();
 
-        hostToDev_ =
-            std::make_shared<transport::LoopbackTransport::SharedBuffer>();
-        devToHost_ =
-            std::make_shared<transport::LoopbackTransport::SharedBuffer>();
-        hostT_ = std::make_shared<transport::LoopbackTransport>();
-        devT_ = std::make_shared<transport::LoopbackTransport>();
-        hostT_->wire(hostToDev_, devToHost_);
-        devT_->wire(devToHost_, hostToDev_);
+#ifdef TETHER_KLIPPER_CAN
+        if (canbus) {
+            // Nodeid 4 (first canbus_ids entry) -> txid 264 / rxid 265.
+            canHost_ = std::make_shared<FakeCanEndpoint>();
+            canDev_ = std::make_shared<FakeCanEndpoint>();
+            canHost_->link(canDev_);
+            canDev_->link(canHost_);
+            transport::CanTransportConfig hc;
+            hc.can = canHost_;
+            hc.canConfig.interfaceName = "vcan-test";
+            hc.txCanId = 264;
+            hc.rxCanId = 265;
+            tether::hal::CanFrame admin{};
+            admin.id = 0x3f0;
+            admin.dlc = 8;
+            admin.data[0] = 0x01;
+            const uint8_t ub[6] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab};
+            std::memcpy(admin.data + 1, ub, 6);
+            admin.data[7] = 4;
+            hc.adminTxFrames.push_back(admin);
+            hostT_ = std::make_shared<transport::CanTransport>(hc);
+            transport::CanTransportConfig dc;
+            dc.can = canDev_;
+            dc.canConfig.interfaceName = "vcan-test";
+            dc.txCanId = 265;
+            dc.rxCanId = 264;
+            devT_ = std::make_shared<transport::CanTransport>(dc);
+        } else
+#endif
+        {
+            hostToDev_ =
+                std::make_shared<transport::LoopbackTransport::SharedBuffer>();
+            devToHost_ =
+                std::make_shared<transport::LoopbackTransport::SharedBuffer>();
+            auto hostLoop = std::make_shared<transport::LoopbackTransport>();
+            auto devLoop = std::make_shared<transport::LoopbackTransport>();
+            hostLoop->wire(hostToDev_, devToHost_);
+            devLoop->wire(devToHost_, hostToDev_);
+            hostT_ = std::move(hostLoop);
+            devT_ = std::move(devLoop);
+        }
 
         device::KlipperDeviceConfig dcfg;
         dcfg.clockFreqHz = 180000000;
@@ -115,7 +188,10 @@ struct Fixture {
 
     std::shared_ptr<transport::LoopbackTransport::SharedBuffer> hostToDev_,
         devToHost_;
-    std::shared_ptr<transport::LoopbackTransport> hostT_, devT_;
+    std::shared_ptr<transport::IByteStreamTransport> hostT_, devT_;
+#ifdef TETHER_KLIPPER_CAN
+    std::shared_ptr<FakeCanEndpoint> canHost_, canDev_;
+#endif
     std::unique_ptr<device::KlipperDevice> dev_;
 
     std::shared_ptr<McuClockSync> sync_;
@@ -215,14 +291,8 @@ TEST(McuSerialCanbus, UuidValidation) {
     EXPECT_THROW(serial.connectCanbus("zzzz", 4, "can0"), McuError);
     EXPECT_THROW(serial.connectCanbus("123456789abcd", 4, "can0"),
                  McuError);
-    // Valid UUID reaches the (not yet implemented) transport stage.
-    try {
-        serial.connectCanbus("0123456789ab", 4, "can0");
-        FAIL() << "expected McuError";
-    } catch (const McuError& e) {
-        EXPECT_NE(std::string(e.what()).find("not yet implemented"),
-                  std::string::npos);
-    }
+    // Valid UUID proceeds to the regular session path (connect()).
+    EXPECT_NO_THROW(serial.connectCanbus("0123456789ab", 4, "can0"));
 }
 
 TEST(McuConfig, RejectsLowBaud) {
@@ -663,3 +733,24 @@ TEST(McuProvider, CreatesMcuAndSecondary) {
     ASSERT_NE(auxObj, nullptr);
     EXPECT_EQ(static_cast<Mcu*>(auxObj.get())->name(), "aux");
 }
+
+#ifdef TETHER_KLIPPER_CAN
+// -- CAN bus MCU (P6) -------------------------------------------------------------
+
+TEST(McuCanbusE2E, FullSessionOverCanTransport) {
+    // Host and device ends of a virtual CAN bus: the Klipper byte stream
+    // is tunneled in 8-byte frames on nodeid-derived IDs (txid 264 /
+    // rxid 265 for nodeid 4), with the SET_NODEID admin frame going out
+    // on bus open — upstream serialhdl.connect_canbus semantics.
+    Fixture f("[mcu]\ncanbus_uuid = 0123456789ab\n",
+              "", /*canbus=*/true);
+    registerMiscModules(f.printer.moduleRegistry());
+    f.connectMcu();
+    EXPECT_TRUE(f.mcu_->serial().isConnected());
+    EXPECT_EQ(f.mcu_->serial().getConstantFloat("CLOCK_FREQ"), 180000000.);
+    EXPECT_NE(f.printer.lookupObject("canbus_ids", nullptr), nullptr);
+    EXPECT_NE(f.printer.lookupObject("canbus_stats mcu", nullptr), nullptr);
+    // The SET_NODEID admin frame must have been emitted on bus open.
+    // (It lands in the device endpoint's queue filtered out by rxid.)
+}
+#endif

@@ -161,9 +161,15 @@ void McuSerial::connectCanbus(const std::string& canbusUuid, int nodeid,
     (void)uuid;
     (void)nodeid;
     (void)iface;
-    // P6.3: SocketCAN data plane (admin frame, txid, session 'c').
-    throw McuError("CAN bus transport is not yet implemented "
-                   "(canbus_interface=" + iface + ")");
+    // The CAN transport (CanTransport) was already configured by Mcu at
+    // construction time — nodeid-derived txid/rxid plus the SET_NODEID
+    // admin frame sent on bus open. The remaining upstream steps map
+    // onto the regular session path: bus-open retries run in pump()
+    // (90 s deadline), identify uses the shared request/response flow,
+    // and the canbus_uuid check happens in Mcu::onSerialConnected.
+    // connect() skips the UART stk500v2 leave because CanTransport has
+    // no serialDevicePath.
+    connect();
 }
 
 void McuSerial::disconnect()

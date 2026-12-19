@@ -19,6 +19,10 @@
 
 #include "tether/klipper/transport/FileTransport.hpp"
 #include "tether/klipper/transport/PipeTransport.hpp"
+#ifdef TETHER_KLIPPER_CAN
+#include "tether/klipper/transport/CanTransport.hpp"
+#include "tether/hal/ICan.hpp"
+#endif
 
 #include <cerrno>
 #include <chrono>
@@ -123,7 +127,7 @@ Mcu::Mcu(ConfigWrapper& config, std::shared_ptr<McuClockSync> clocksync,
         auto* cbid = dynamic_cast<PrinterCANBus*>(cbidObj.get());
         if (!cbid)
             throw ConfigError("canbus_ids object not available");
-        cbid->addUuid(config, *canbusUuid, canbusIface_);
+        canbusNodeId_ = cbid->addUuid(config, *canbusUuid, canbusIface_);
         printer_->loadObject(config, "canbus_stats " + name_,
                              std::shared_ptr<PrinterObject>{});
     } else {
@@ -176,7 +180,43 @@ Mcu::Mcu(ConfigWrapper& config, std::shared_ptr<McuClockSync> clocksync,
         fileTransport_ = true;
     } else if (transportOverride) {
         transport = std::move(transportOverride);
-    } else {
+    }
+#ifdef TETHER_KLIPPER_CAN
+    else if (!canbusUuid_.empty()) {
+        // Upstream serialhdl.connect_canbus data plane: the byte stream
+        // is tunneled over CAN frames. Host->MCU uses txid = nodeid*2+256,
+        // MCU->host txid+1; the SET_NODEID admin frame (0x3f0) goes out
+        // once the bus opens, before the 'c' session starts.
+        transport::CanTransportConfig cc;
+        cc.canConfig.interfaceName = canbusIface_;
+        cc.txCanId = static_cast<uint32_t>(canbusNodeId_) * 2 + 256;
+        cc.rxCanId = cc.txCanId + 1;
+        // SET_NODEID: <0x01><uuid 6B MSB-first><nodeid>
+        uint64_t uuid = 0;
+        std::string hex = canbusUuid_;
+        if (hex.rfind("0x", 0) == 0 || hex.rfind("0X", 0) == 0)
+            hex = hex.substr(2);
+        for (char c : hex)
+            uuid = uuid * 16 +
+                   static_cast<uint64_t>(c <= '9' ? c - '0'
+                                                  : (c | 32) - 'a' + 10);
+        hal::CanFrame admin{};
+        admin.id = 0x3f0;
+        admin.dlc = 8;
+        admin.data[0] = 0x01;
+        for (int i = 0; i < 6; ++i)
+            admin.data[1 + i] =
+                static_cast<uint8_t>((uuid >> (40 - i * 8)) & 0xff);
+        admin.data[7] = static_cast<uint8_t>(canbusNodeId_);
+        cc.adminTxFrames.push_back(admin);
+        transport = std::make_shared<transport::CanTransport>(std::move(cc));
+    }
+#endif
+    else {
+        if (!canbusUuid_.empty())
+            throw ConfigError(
+                "MCU '" + name_ + "' uses canbus_uuid but this build "
+                "has no CAN transport (TETHER_KLIPPER_CAN=OFF)");
         transport::PipeTransportConfig pc;
         pc.devicePath = serialport_;
         if (isPipePath) {
@@ -302,6 +342,77 @@ void Mcu::attachFile()
 void Mcu::onDisconnectEvent() { serial_->disconnect(); }
 
 void Mcu::onSerialConnected()
+{
+    // Upstream connect_canbus verifies the canbus_uuid<->nodeid mapping
+    // via get_canbus_id right after the session starts; on mismatch (or
+    // a missing/failed response) it disconnects and retries the whole
+    // attach. Dictionaries without the command (non-CAN firmware)
+    // skip the check.
+    if (!canbusUuid_.empty() &&
+        serial_->dict().lookupCommand("get_canbus_id")) {
+        serial_->sendWithResponseCb(
+            "get_canbus_id", "canbus_id",
+            [this](const ResponseParams& p) {
+                onCanbusIdResponse(p);
+            });
+        return;
+    }
+    finishSerialConnected();
+}
+
+void Mcu::onCanbusIdResponse(const ResponseParams& p)
+{
+    // Expected value: the 6-byte big-endian CAN UUID (upstream compares
+    // bytearray(params['canbus_uuid']) against the SET_NODEID payload).
+    std::string want(6, '\0');
+    {
+        std::string hex = canbusUuid_;
+        if (hex.rfind("0x", 0) == 0 || hex.rfind("0X", 0) == 0)
+            hex = hex.substr(2);
+        uint64_t uuid = 0;
+        for (char c : hex)
+            uuid = uuid * 16 +
+                   static_cast<uint64_t>(c <= '9' ? c - '0'
+                                                  : (c | 32) - 'a' + 10);
+        for (int i = 0; i < 6; ++i)
+            want[static_cast<size_t>(i)] =
+                static_cast<char>((uuid >> (40 - i * 8)) & 0xff);
+    }
+    bool match = false;
+    auto it = p.items.find("canbus_uuid");
+    if (it != p.items.end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second.data))
+            match = *s == want;
+        else if (const auto* l =
+                     std::get_if<std::unique_ptr<StatusList>>(
+                         &it->second.data)) {
+            if ((*l)->items.size() == want.size()) {
+                match = true;
+                for (size_t i = 0; i < want.size(); ++i) {
+                    const auto* v =
+                        std::get_if<int64_t>(&(*l)->items[i].data);
+                    if (!v || *v !=
+                                   static_cast<uint8_t>(want[i])) {
+                        match = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (match) {
+        finishSerialConnected();
+        return;
+    }
+    // Upstream: logging.info("Failed to match canbus_uuid - retrying..")
+    // then disconnect() and the connect_canbus loop runs again.
+    printer_->log("mcu '" + name_ +
+                  "': Failed to match canbus_uuid - retrying..");
+    serial_->disconnect();
+    serial_->connectCanbus(canbusUuid_, canbusNodeId_, canbusIface_);
+}
+
+void Mcu::finishSerialConnected()
 {
     // MCUStatsHelper._mcu_identify (runs after attach; upstream order:
     // conn_helper._mcu_identify -> clocksync.connect -> restart_helper
