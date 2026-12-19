@@ -153,11 +153,13 @@ Mcu::Mcu(ConfigWrapper& config, std::shared_ptr<McuClockSync> clocksync,
     // Upstream _attach_file: debugoutput mode routes blocks to a per-MCU
     // output file ('mcu' -> debugoutput, others -> debugoutput-<name>).
     const bool fileoutput =
-        printer_->startArgs().debugoutput.has_value();
-    if (fileoutput && !transportOverride) {
+        printer_->startArgs().debugoutput.has_value() &&
+        !transportOverride;
+    if (fileoutput) {
         const std::string& dout = *printer_->startArgs().debugoutput;
         transport = std::make_shared<transport::FileTransport>(
             name_ == "mcu" ? dout : dout + "-" + name_);
+        fileTransport_ = true;
     } else if (transportOverride) {
         transport = std::move(transportOverride);
     } else {
@@ -238,7 +240,7 @@ void Mcu::connectMcu() { onMcuIdentify(); }
 
 void Mcu::onMcuIdentify()
 {
-    if (isFileoutput()) {
+    if (fileTransport_) {
         // Upstream _mcu_identify -> _attach_file: skips
         // check_restart_on_attach (that lives in _attach).
         attachFile();
@@ -285,7 +287,9 @@ void Mcu::onSerialConnected()
 
     // Clock sync connect — upstream uses clocksync.connect_file in
     // debugoutput mode (fixed clock estimate, no get_clock queries).
-    if (isFileoutput())
+    // Gated on fileTransport_ (not isFileoutput()) so tests overriding
+    // the transport still run the real handshake.
+    if (fileTransport_)
         clocksync_.connectFile(*serial_);
     else
         clocksync_.connect(*serial_);
@@ -435,7 +439,7 @@ void Mcu::connectQueryConfig()
 
 void Mcu::sendGetConfig(ResponseCallback cb)
 {
-    if (isFileoutput()) {
+    if (fileTransport_) {
         // Upstream MCUConfigHelper._send_get_config fileoutput branch:
         // returns a fixed dummy — no wire round trip, get_config is never
         // written to the debugoutput file.

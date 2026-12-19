@@ -233,6 +233,10 @@ private:
     // MCUConnectHelper state.
     bool isShutdown_ = false;
     bool isTimeout_ = false;
+    // True only when this MCU actually owns a FileTransport (debugoutput
+    // without a transport override). isFileoutput() additionally reports
+    // debugoutput mode for overridden transports used by tests.
+    bool fileTransport_ = false;
     std::string shutdownMsg_;
     std::string serialport_;
     int baud_ = 0;
