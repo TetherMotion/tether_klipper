@@ -132,6 +132,40 @@ void McuSerial::sendIdentifyRequest()
     flushOutgoing();
 }
 
+void McuSerial::connectCanbus(const std::string& canbusUuid, int nodeid,
+                              const std::string& iface)
+{
+    // Upstream serialhdl.connect_canbus UUID validation:
+    // int(uuid, 16) must succeed and fit in 48 bits.
+    std::string hex = canbusUuid;
+    if (hex.rfind("0x", 0) == 0 || hex.rfind("0X", 0) == 0)
+        hex = hex.substr(2);
+    if (hex.empty() ||
+        !std::all_of(hex.begin(), hex.end(), [](char c) {
+            return std::isxdigit(static_cast<unsigned char>(c));
+        }))
+        throw McuError("Invalid CAN uuid");
+    // Python int(x, 16) also accepts '_' separators; reject anything
+    // beyond 12 hex digits outright (48-bit range check below covers
+    // the value, the digit count bounds the parse).
+    if (hex.size() > 12)
+        throw McuError("Invalid CAN uuid");
+    uint64_t uuid = 0;
+    for (char c : hex) {
+        const int d = c <= '9' ? c - '0'
+                               : (c | 32) - 'a' + 10;
+        uuid = uuid * 16 + static_cast<uint64_t>(d);
+    }
+    if (uuid > 0xffffffffffffULL)
+        throw McuError("Invalid CAN uuid");
+    (void)uuid;
+    (void)nodeid;
+    (void)iface;
+    // P6.3: SocketCAN data plane (admin frame, txid, session 'c').
+    throw McuError("CAN bus transport is not yet implemented "
+                   "(canbus_interface=" + iface + ")");
+}
+
 void McuSerial::disconnect()
 {
     if (disconnecting_)

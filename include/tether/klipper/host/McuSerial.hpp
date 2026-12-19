@@ -100,6 +100,16 @@ public:
      *         or transport open failure.
      */
     void connectFileOutput(std::string_view dictJson);
+    /**
+     * @brief Upstream serialhdl.connect_canbus: SocketCAN attach for a
+     *        CAN-bus MCU.  Validates the 48-bit hex UUID, resolves
+     *        txid = nodeid*2+256, sends the 0x3f0 SET_NODEID admin
+     *        frame, then runs the 'c'-session handshake.
+     * @throws McuError on invalid UUID or when no CAN transport is
+     *         available (P6.3 implements the SocketCAN data plane).
+     */
+    void connectCanbus(const std::string& canbusUuid, int nodeid,
+                       const std::string& iface);
     /// Upstream disconnect(): stop pump, close transport, fail waiters.
     void disconnect();
     bool isConnected() const { return connected_; }

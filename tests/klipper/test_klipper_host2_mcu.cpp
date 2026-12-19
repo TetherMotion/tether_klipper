@@ -11,6 +11,7 @@
 #include "tether/klipper/host/Mcu.hpp"
 #include "tether/klipper/host/McuSerial.hpp"
 #include "tether/klipper/host/McuClockSync.hpp"
+#include "tether/klipper/host/MiscModules.hpp"
 #include "tether/klipper/host/Pins.hpp"
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/ConfigWrapper.hpp"
@@ -178,9 +179,50 @@ TEST(McuConfig, RequiresSerialOption) {
     EXPECT_THROW(f.makeMcu(), ConfigError);
 }
 
-TEST(McuConfig, RejectsCanbusUuid) {
-    Fixture f("[mcu]\ncanbus_uuid = 123e4567-e89b-12d3-a456-426614174000\n");
-    EXPECT_THROW(f.makeMcu(), McuError);
+TEST(McuConfig, CanbusUuidLoadsCanbusObjects) {
+    // Upstream MCUConnectHelper: canbus_uuid switches to the CAN path,
+    // loads canbus_ids + registers the uuid, loads canbus_stats <name>.
+    Fixture f("[mcu]\ncanbus_uuid = 0123456789ab\n");
+    registerMiscModules(f.printer.moduleRegistry());
+    EXPECT_NO_THROW(f.makeMcu());
+    EXPECT_NE(f.printer.lookupObject("canbus_ids", nullptr), nullptr);
+    EXPECT_NE(f.printer.lookupObject("canbus_stats mcu", nullptr),
+              nullptr);
+}
+
+TEST(McuConfig, DuplicateCanbusUuid) {
+    // Upstream canbus_ids.add_uuid raises config.error on duplicates.
+    Fixture f("[mcu]\ncanbus_uuid = aabbccddeeff\n");
+    registerMiscModules(f.printer.moduleRegistry());
+    EXPECT_NO_THROW(f.makeMcu());
+    auto cbidObj = f.printer.lookupObject("canbus_ids", nullptr);
+    auto* cbid = dynamic_cast<PrinterCANBus*>(cbidObj.get());
+    ASSERT_NE(cbid, nullptr);
+    ConfigWrapper& sec = *f.mcuConfig_;
+    EXPECT_THROW(cbid->addUuid(sec, "aabbccddeeff", "can0"), ConfigError);
+    EXPECT_EQ(cbid->getNodeId("aabbccddeeff"), 4);
+    EXPECT_THROW(cbid->getNodeId("001122334455"), ConfigError);
+}
+
+TEST(McuSerialCanbus, UuidValidation) {
+    // Upstream serialhdl.connect_canbus: int(uuid,16) must fit 48 bits.
+    Reactor reactor;
+    auto t = std::make_shared<transport::LoopbackTransport>();
+    McuSerial serial(reactor, t, "mcu");
+    EXPECT_THROW(serial.connectCanbus("123e4567-e89b-12d3-a456-426614174000",
+                                    4, "can0"),
+                 McuError);
+    EXPECT_THROW(serial.connectCanbus("zzzz", 4, "can0"), McuError);
+    EXPECT_THROW(serial.connectCanbus("123456789abcd", 4, "can0"),
+                 McuError);
+    // Valid UUID reaches the (not yet implemented) transport stage.
+    try {
+        serial.connectCanbus("0123456789ab", 4, "can0");
+        FAIL() << "expected McuError";
+    } catch (const McuError& e) {
+        EXPECT_NE(std::string(e.what()).find("not yet implemented"),
+                  std::string::npos);
+    }
 }
 
 TEST(McuConfig, RejectsLowBaud) {

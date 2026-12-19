@@ -4,6 +4,7 @@
  */
 
 #include "tether/klipper/host/Mcu.hpp"
+#include "tether/klipper/host/MiscModules.hpp"
 #include "tether/klipper/host/HubPowerControl.hpp"
 #include "tether/klipper/host/McuAdc.hpp"
 #include "tether/klipper/host/McuDigitalOut.hpp"
@@ -109,19 +110,32 @@ Mcu::Mcu(ConfigWrapper& config, std::shared_ptr<McuClockSync> clocksync,
     // Upstream: canbus_uuid -> CAN path (loads canbus_ids/canbus_stats);
     // otherwise 'serial' is required and 'baud' only for UART paths.
     auto canbusUuid = config.getOr("canbus_uuid", std::nullopt);
+    bool isPipePath = false;
     if (canbusUuid.has_value()) {
-        // TODO(KLIPPY): CAN bus MCU support (canbus_ids/canbus_stats).
-        throw McuError("CAN bus MCU '" + name_ +
-                       "' is not yet supported by host2");
+        // Upstream MCUConnectHelper: serialport = uuid, iface from
+        // canbus_interface (default can0); canbus_ids allocates the
+        // node id, canbus_stats <name> tracks bus health.
+        canbusUuid_ = *canbusUuid;
+        serialport_ = *canbusUuid;
+        canbusIface_ = config.getOr("canbus_interface",
+                                    std::string("can0")).value_or("can0");
+        auto cbidObj = printer_->loadObject(config, "canbus_ids");
+        auto* cbid = dynamic_cast<PrinterCANBus*>(cbidObj.get());
+        if (!cbid)
+            throw ConfigError("canbus_ids object not available");
+        cbid->addUuid(config, *canbusUuid, canbusIface_);
+        printer_->loadObject(config, "canbus_stats " + name_,
+                             std::shared_ptr<PrinterObject>{});
+    } else {
+        serialport_ = config.get("serial");
+        isPipePath =
+            serialport_.rfind("/dev/rpmsg_", 0) == 0 ||
+            serialport_.rfind("/tmp/klipper_host_", 0) == 0;
+        if (!isPipePath)
+            baud_ = static_cast<int>(
+                config.getIntOr("baud", 250000, 2400, std::nullopt)
+                    .value_or(0));
     }
-    serialport_ = config.get("serial");
-    const bool isPipePath =
-        serialport_.rfind("/dev/rpmsg_", 0) == 0 ||
-        serialport_.rfind("/tmp/klipper_host_", 0) == 0;
-    if (!isPipePath)
-        baud_ = static_cast<int>(
-            config.getIntOr("baud", 250000, 2400, std::nullopt)
-                .value_or(0));
 
     // -- MCURestartHelper config reads --------------------------------------
     // restart_methods = [None, 'arduino', 'cheetah', 'command', 'rpi_usb']
@@ -248,6 +262,17 @@ void Mcu::onMcuIdentify()
     }
     // MCURestartHelper.check_restart_on_attach (rpi_usb power probe).
     checkRestartOnAttach();
+    if (!canbusUuid_.empty()) {
+        // Upstream _attach CAN path: node id comes from canbus_ids,
+        // then serial.connect_canbus(uuid, nodeid, iface).
+        auto cbidObj = printer_->lookupObject("canbus_ids", nullptr);
+        auto* cbid = dynamic_cast<PrinterCANBus*>(cbidObj.get());
+        if (!cbid)
+            throw McuError("canbus_ids object not available");
+        const int nodeid = cbid->getNodeId(canbusUuid_);
+        serial_->connectCanbus(canbusUuid_, nodeid, canbusIface_);
+        return;
+    }
     serial_->connect();
 }
 

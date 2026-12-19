@@ -239,6 +239,10 @@ private:
     bool fileTransport_ = false;
     std::string shutdownMsg_;
     std::string serialport_;
+    /// CAN bus UUID ([mcu] canbus_uuid) — empty on UART/pipe paths.
+    std::string canbusUuid_;
+    /// CAN interface name (canbus_interface option, default "can0").
+    std::string canbusIface_ = "can0";
     int baud_ = 0;
     std::string emergencyStopCmd_;
 
