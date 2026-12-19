@@ -23,6 +23,10 @@
 #include <thread>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
 #include <drogon/HttpClient.h>
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
@@ -37,7 +41,29 @@ using namespace std::chrono_literals;
 
 namespace {
 
-constexpr uint16_t kPort = 17125;
+/// Pick a free ephemeral port. The suite is discovered per-test by ctest
+/// and runs in parallel processes, so a fixed port collides; binding :0
+/// then closing leaves a small race window that is acceptable for tests.
+uint16_t pickFreePort()
+{
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return 0;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    uint16_t port = 0;
+    socklen_t alen = sizeof(addr);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), alen) == 0 &&
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0)
+        port = ntohs(addr.sin_port);
+    ::close(fd);
+    return port;
+}
+
+/// Ephemeral port chosen in SetUpTestSuite (see pickFreePort).
+uint16_t g_port = 0;
 
 class KlippyHttpServerE2ETest : public ::testing::Test {
 protected:
@@ -48,14 +74,16 @@ protected:
         sockPath_ = uds.socketPath;
         server_ = std::make_unique<klippy::KlippyServer>(uds);
 
+        g_port = pickFreePort();
+        ASSERT_NE(g_port, 0);
         HttpServerConfig cfg;
-        cfg.port = kPort;
+        cfg.port = g_port;
         cfg.bindAddress = "127.0.0.1";
         cfg.requireAuth = false;
         http_ = std::make_unique<KlippyHttpServer>(*server_, cfg);
         ASSERT_TRUE(http_->start());
         client_ = drogon::HttpClient::newHttpClient(
-            "http://127.0.0.1:" + std::to_string(kPort));
+            "http://127.0.0.1:" + std::to_string(g_port));
         waitReady();
     }
     static void TearDownTestSuite() {
@@ -381,7 +409,7 @@ static void withWebSocket(
         const std::function<std::string(std::chrono::milliseconds)>&)>&
         exchange) {
     auto ws = drogon::WebSocketClient::newWebSocketClient(
-        "127.0.0.1", kPort, false);
+        "127.0.0.1", g_port, false);
     std::promise<bool> connP;
     auto queue = std::make_shared<std::mutex>();
     auto cv = std::make_shared<std::condition_variable>();
@@ -462,7 +490,7 @@ TEST_F(KlippyHttpServerE2ETest, WsDisconnectRemovesSession) {
     // a subsequent connection still works.
     {
         auto ws = drogon::WebSocketClient::newWebSocketClient(
-            "127.0.0.1", kPort, false);
+            "127.0.0.1", g_port, false);
         std::promise<bool> connP;
         auto req = drogon::HttpRequest::newHttpRequest();
         req->setPath("/websocket");
