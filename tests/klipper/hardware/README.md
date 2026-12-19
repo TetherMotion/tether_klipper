@@ -1,13 +1,15 @@
-# KLIPPY-074 — Hardware validation campaign
+# Hardware validation campaign (klippy parity P7)
 
 This directory contains the scaffolding for the hardware validation
-campaign required by `KLIPPER-PLAN.md` §25.7 before the host2 klippy
-reimplementation can be declared parity-complete.
+campaign tracked by GitHub issue #6 (formerly `KLIPPER-PLAN.md` §25.7 /
+ticket KLIPPY-074) before the host2 klippy reimplementation can be
+declared parity-complete.  The campaign is executed by issue #39
+(P7.3).
 
 > **Opt-in only.** Nothing here is registered with ctest, CMake, or CI.
 > The runner is a shell script invoked manually against real hardware.
 
-## Campaign groups (§25.7)
+## Campaign groups
 
 | # | Group | Script | What it verifies |
 |---|-------|--------|------------------|
@@ -187,64 +189,51 @@ runner) and `results/*.json` (per-check detail).
 ## Known gaps (read before declaring parity)
 
 These are honest limitations discovered while building this campaign.
-They are **documented, not fixed** — per ticket rules no `src/` or
-`include/` changes were made.
+They are **documented, not fixed** — the campaign scaffolding made no
+`src/` or `include/` changes.
 
-1. **No production host2 binary.**  host2 (`src/klipper/host/`) is a
-   library: `Printer::readConfig()` + reactor exist and are exercised by
-   `tests/klipper/test_klipper_host2_*.cpp`, but there is no
-   `klippy`-equivalent executable that loads `printer.cfg` and connects
-   to a real serial/USB MCU.  Groups 3–7's *host-side* semantics
-   (homing sequences, probe accuracy, secondary clock sync, g-code
-   motion soak, trsync deadlines, endstop timeouts) therefore SKIP until
-   such a binary lands.  The wire-level checks in groups 1–2, 5–7 run
-   today.
+1. **Scenario scripts do not drive `tether_klippy` yet.**  The
+   production klippy host executable exists (`tools/tether_klippy.cpp`,
+   built as `tether_klippy` — `HostInstance` + reactor, an upstream
+   `klippy.py` main() port), but the campaign scenarios exercise the
+   wire protocol via `klippy_wire.py` against either real MCU firmware
+   or a `KlipperDevice` backend.  Host-side semantics (homing
+   sequences, probe accuracy, secondary clock sync, g-code motion
+   soak, trsync deadlines, endstop timeouts) therefore still SKIP
+   until a scenario mode drives `tether_klippy` (or equivalent host2
+   wiring) against the rig.
 
-2. **Msgid wire-format divergence for msgids 96–127.**  Upstream
-   `msgproto.py` encodes msgids with the *signed* parameter VLQ
-   (`PT_int32`): values ≥ 0x60 encode as two bytes, and a single byte
-   0x60–0x7F decodes sign-extended (e.g. `0x64` → 68, not 100).
-   Tether's `protocol::encodeMsgId`/`decodeMsgId`
-   (`include/tether/klipper/protocol/Vlq.hpp`) uses an *unsigned* VLQ
-   capped at 0x3FFF: it emits `0x64` for msgid 100, which real firmware
-   decodes as 68.  Self-consistent inside Tether (host↔device tests
-   pass), but **wire-incompatible with real klippy firmware for any
-   dictionary containing msgids in [96,127]** — and real firmware
-   dictionaries are larger than that.  `klippy_wire.py` implements the
-   upstream encoding, so group-1 checks against real firmware are
-   correct; host2 will need a fix before it can talk to real boards.
-   *(Verify: `tests/klipper/hardware` was authored against upstream
-   `msgproto.py` @ ce7002b; the divergence window is exactly
-   msgids 0x60–0x7F.)*
-
-3. **Pin parameter encoding may differ.**  Upstream firmware
-   `config_*` commands take pins as *strings* (e.g. `pin=%*s` → "PC1");
-   Tether's `StandardCommands` uses integer pin params (`pin=%c`/`%u`).
-   The scripts are dictionary-driven and `--set` accepts either form,
-   but host2's pin→wire resolution needs verification against real
-   firmware dictionaries.
-
-4. **Simplified reliable sender.**  `klippy_wire.py` retransmits
+2. **Simplified reliable sender.**  `klippy_wire.py` retransmits
    unacked blocks on a fixed RTO and does not implement upstream's
    serialqueue windowing, adaptive RTO, or reqclock/minclock gating.
    Adequate for message-level validation; NOT adequate for timing-
    sensitive motion.  Motion soak (group 5) is therefore a wire-level
-   approximation; true g-code soak needs host2.
+   approximation; true g-code soak needs the host path in gap 1.
 
-5. **KlipperDevice peripheral coverage.**  `KlipperDevice` core handles
+3. **KlipperDevice peripheral coverage.**  `KlipperDevice` core handles
    identify/clock/oids/config/shutdown/stepper commands;
    `klipper_posdrive_sim` adds posdrive.  Endstop/ADC/PWM/digital-out
    peripherals require `registerPeripheral` + custom handlers that no
-   standalone binary wires up yet — group 2/6 checks for those SKIP
-   until a richer device binary exists.
+   standalone device binary wires up yet (`klipper_gpio_pwm` exercises
+   the peripheral *objects* only, not the wire protocol) — group 2/6
+   checks for those SKIP until a richer device binary exists.
 
-6. **Restart coverage is transport-level.**  `shutdown` + close/reopen +
+4. **Restart coverage is transport-level.**  `shutdown` + close/reopen +
    re-identify proves the firmware comes back; it does not exercise
    host2's `MCURestartHelper`/`Printer::requestRestart` paths.
+
+> Resolved since the campaign scaffolding was written (kept here for
+> provenance): the msgid VLQ divergence for msgids 96–127 is fixed —
+> `protocol::encodeMsgId`/`decodeMsgId` now use the signed `PT_int32`
+> parameter VLQ matching upstream `msgproto.py` — and the pin-parameter
+> warning was incorrect: upstream MCU firmware `config_*` commands take
+> pins as integer codes (`pin=%u`, see `src/gpiocmds.c` @ ce7002b), same
+> as `StandardCommands`.
 
 ## Results log
 
 `LAST_RUN.md` is regenerated by `run_hardware_tests.sh` on each run.
 `results/<group>.json` holds per-check detail.  Commit both after a
-campaign run (they are intentionally inside the repo per §25.7:
-"last-run results must live under tests/klipper/hardware/").
+campaign run (they are intentionally inside the repo — the campaign
+plan requires "last-run results must live under
+tests/klipper/hardware/").
