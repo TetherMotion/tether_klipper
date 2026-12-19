@@ -140,8 +140,8 @@ def run(args):
                 "representative-print soak needs master planner + virtual "
                 "SD; see README gaps")
     checks.skip("buffer_time_missed_deadlines",
-                "reqclock/minclock gating + trsync deadlines are master "
-                "serialqueue semantics not implemented by klippy_wire")
+                "trsync deadline scheduling is not implemented by "
+                "klippy_wire (reqclock/minclock gating landed in P7.6)")
 
     peer.close()
     return checks.finish(extra={"wire_stats": stats,
