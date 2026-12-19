@@ -102,18 +102,49 @@ private:
 };
 #endif
 
+/// Minimal dict for restart-path tests that must omit commands the
+/// standard set always includes (e.g. no 'reset' so the restart helper
+/// falls back to the config_reset path, upstream mcu.py
+/// _restart_via_command). Covers everything connectMcu + klippy:connect
+/// need: clocksync probes, the config exchange, emergency_stop and the
+/// restart commands.
+void withMinimalMcuDict(config::KlipperConfig& config, uint32_t clockFreqHz)
+{
+    config.addCommand("get_clock")
+          .addCommand("get_uptime")
+          .addCommand("allocate_oids count=%c")
+          .addCommand("get_config")
+          .addCommand("get_status")
+          .addCommand("shutdown")
+          .addCommand("emergency_stop")
+          .addCommand("config_reset")
+          .addCommand("finalize_config crc=%u")
+          .addResponse("clock clock=%u")
+          .addResponse("config is_config=%c crc=%u is_shutdown=%c"
+                       " move_count=%hu")
+          .addResponse("status clock=%u status=%c")
+          .addResponse("uptime high=%u clock=%u")
+          .addResponse("stats count=%u sum=%u sumsq=%u");
+    config.addConstant("CLOCK_FREQ", static_cast<int64_t>(clockFreqHz));
+    config.addConstantString("STATS_SUMSQ_BASE", "0.000256");
+}
+
 struct Fixture {
     Fixture(const std::string& mcuSection =
                 "[mcu]\nserial = /tmp/klipper_host_test\n",
             const std::string& extraSections = "",
             bool canbus = false,
-            std::function<void(config::KlipperConfig&)> dictExtra = {})
+            std::function<void(config::KlipperConfig&)> dictExtra = {},
+            bool minimalDict = false)
     {
         // Upstream pins.add_printer_objects runs before mcu objects.
         printer.addObject("pins", std::make_shared<PrinterPins>());
 
         config::KlipperConfig cfg;
-        config::withStandardCommands(cfg, 180000000);
+        if (minimalDict)
+            withMinimalMcuDict(cfg, 180000000);
+        else
+            config::withStandardCommands(cfg, 180000000);
         // Response formats needed by the host-side handlers.
         cfg.addResponse("shutdown static_string_id=%s clock=%u")
            .addResponse("is_shutdown static_string_id=%s clock=%u")
@@ -210,11 +241,15 @@ struct Fixture {
     std::unique_ptr<device::KlipperDevice> dev_;
 
     std::shared_ptr<McuClockSync> sync_;
+    /// Optional pre-built sync injected by makeMcu() (e.g. a subclass
+    /// that can force clocksync.isActive() false for timeout tests).
+    std::shared_ptr<McuClockSync> syncOverride_;
     std::shared_ptr<Mcu> mcu_;
 
     void makeMcu(bool selfTransport = false)
     {
-        sync_ = std::make_shared<McuClockSync>(reactor);
+        sync_ = syncOverride_ ? syncOverride_
+                              : std::make_shared<McuClockSync>(reactor);
         // selfTransport: no override — with canbus_uuid set the Mcu
         // builds its own CanTransport (nodeid ids + SET_NODEID admin
         // frame) and obtains the ICan via
@@ -711,6 +746,125 @@ TEST(McuRestart, BridgeSkipsRestartUnlessForced) {
         mcu->serial().pump();
     }
     EXPECT_FALSE(mcu->serial().isConnected());
+}
+
+TEST(McuRestart, ResetCommandResetsDeviceConfig) {
+    // Upstream mcu.py MCURestartHelper._restart_via_command: with a
+    // 'reset' command in the dictionary the helper sends it, pauses
+    // 15ms, then disconnects. The emulated firmware treats 'reset' as a
+    // reboot -> the device returns to the unconfigured state.
+    Fixture f;
+    f.connectMcu();
+    f.printer.sendEvent("klippy:connect");
+    ASSERT_TRUE(f.pumpUntil([&] { return f.dev_->isConfigFinalized(); }));
+    ASSERT_TRUE(f.dev_->isConfigFinalized());
+
+    f.printer.sendEvent("klippy:firmware_restart");
+    ASSERT_TRUE(f.pumpUntil([&] { return !f.mcu_->serial().isConnected(); },
+                            50));
+    EXPECT_FALSE(f.mcu_->serial().isConnected());
+    // The 'reset' command was on the wire before the disconnect; pump
+    // the device so it processes the reboot.
+    ASSERT_TRUE(f.pumpUntil([&] { return !f.dev_->isConfigFinalized(); },
+                            50));
+    EXPECT_FALSE(f.dev_->isConfigFinalized());
+}
+
+TEST(McuRestart, ConfigResetOnlyPathSendsEmergencyStop) {
+    // Upstream _restart_via_command: when the dictionary has no 'reset'
+    // but does have 'config_reset', the helper first runs
+    // force_local_shutdown() (emergency_stop on the wire) and only then
+    // sends config_reset before disconnecting.
+    Fixture f("[mcu]\nserial = /tmp/klipper_host_test\n", "",
+              false, {}, true); // minimalDict: no 'reset' command
+    f.connectMcu();
+    EXPECT_EQ(f.mcu_->restartMethod(), "command");
+    EXPECT_FALSE(f.mcu_->serial().dict().lookupCommand("reset"));
+    ASSERT_TRUE(f.mcu_->serial().dict().lookupCommand("config_reset"));
+
+    bool sawEmergencyStop = false;
+    bool sawConfigReset = false;
+    f.dev_->onCommand(
+        "emergency_stop",
+        [&](const std::vector<protocol::ParamValue>&) {
+            sawEmergencyStop = true;
+            f.dev_->requestShutdown();
+        });
+    f.dev_->onCommand(
+        "config_reset",
+        [&](const std::vector<protocol::ParamValue>&) {
+            sawConfigReset = true;
+            f.dev_->reset();
+        });
+
+    f.printer.sendEvent("klippy:firmware_restart");
+    ASSERT_TRUE(f.pumpUntil([&] { return !f.mcu_->serial().isConnected(); },
+                            50));
+    EXPECT_TRUE(sawEmergencyStop);
+    EXPECT_TRUE(sawConfigReset);
+}
+
+TEST(McuRestart, StartingResponseShutsDownPrinter) {
+    // Upstream mcu.py MCUConnectHelper._handle_starting: an unsolicited
+    // 'starting' response means the firmware rebooted mid-session ->
+    // invoke_async_shutdown("MCU '<name>' spontaneous restart").
+    Fixture f;
+    f.connectMcu();
+
+    bool sawShutdown = false;
+    f.printer.registerEventHandler(
+        "klippy:shutdown",
+        [&](const EventArgs&) {
+            sawShutdown = true;
+            return StatusValue{};
+        });
+
+    f.dev_->sendResponse("starting", {});
+    ASSERT_TRUE(f.pumpUntil([&] {
+        // invokeAsyncShutdown posts to the reactor; flush it.
+        f.reactor.pause(f.reactor.monotonic() + 0.001);
+        return f.printer.isShutdown();
+    }, 50));
+    EXPECT_TRUE(sawShutdown);
+    EXPECT_EQ(f.printer.stateMessage().first,
+              "MCU 'mcu' spontaneous restart");
+}
+
+/// clocksync.py ClockSync with a test hook to force is_active() false —
+/// models a transport that stopped answering get_clock (upstream the
+/// serialqueue thread exits on EOF and queries_pending grows past 4).
+class StallClockSync : public McuClockSync {
+public:
+    using McuClockSync::McuClockSync;
+    void forceQueriesPending(int n) { queriesPending_ = n; }
+};
+
+TEST(McuRestart, ClockSyncTimeoutShutsDownPrinter) {
+    // Upstream: MCU.calibrate_clock -> MCUConnectHelper.check_timeout ->
+    // invoke_shutdown("Lost communication with MCU '<name>'") once
+    // clocksync.is_active() goes false (queries_pending > 4). There is
+    // no restart-request exemption on this path — upstream shuts klippy
+    // down regardless of start_reason.
+    Fixture f;
+    f.syncOverride_ = std::make_shared<StallClockSync>(f.reactor);
+    f.connectMcu();
+    auto* stall = static_cast<StallClockSync*>(f.sync_.get());
+
+    bool sawShutdown = false;
+    f.printer.registerEventHandler(
+        "klippy:shutdown",
+        [&](const EventArgs&) {
+            sawShutdown = true;
+            return StatusValue{};
+        });
+
+    stall->forceQueriesPending(5); // upstream is_active(): <= 4
+    EXPECT_FALSE(f.sync_->isActive());
+    f.mcu_->calibrateClock(0., f.reactor.monotonic());
+    EXPECT_TRUE(f.printer.isShutdown());
+    EXPECT_TRUE(sawShutdown);
+    EXPECT_EQ(f.printer.stateMessage().first,
+              "Lost communication with MCU 'mcu'");
 }
 
 // -- Pin chip ---------------------------------------------------------------------

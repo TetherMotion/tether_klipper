@@ -444,12 +444,20 @@ void Mcu::finishSerialConnected()
     }
     if (serial_->constants().count("CANBUS_BRIDGE")) {
         isMcuBridge_ = true;
-        printer_->registerEventHandler(
-            "klippy:firmware_restart",
-            [this](const EventArgs&) {
-                firmwareRestart(true);
-                return StatusValue{};
-            });
+        // Upstream registers _firmware_restart_bridge inside
+        // MCURestartHelper._mcu_identify, which fires once per Printer
+        // lifetime. host2 can re-run finishSerialConnected on a serial
+        // re-identify (CAN uuid retry, transport reconnect), so guard
+        // against stacking forced-restart handlers.
+        if (!bridgeRestartHandlerRegistered_) {
+            bridgeRestartHandlerRegistered_ = true;
+            printer_->registerEventHandler(
+                "klippy:firmware_restart",
+                [this](const EventArgs&) {
+                    firmwareRestart(true);
+                    return StatusValue{};
+                });
+        }
     }
 
     // MCUConnectHelper._mcu_identify: emergency stop + responses.

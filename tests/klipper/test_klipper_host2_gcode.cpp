@@ -309,6 +309,70 @@ TEST(GcodeDispatch, M112Shutdown) {
     EXPECT_TRUE(f.printer.isShutdown());
 }
 
+TEST(GcodeDispatch, RestartCommandNotReadySkipsRestartEvent) {
+    // Upstream gcode.py GCodeDispatch.request_restart: the
+    // gcode:request_restart event + toolhead dwell/wait_moves only run
+    // when is_printer_ready; request_exit is unconditional.
+    Fixture f;
+    int restartEvents = 0;
+    f.printer.registerEventHandler(
+        "gcode:request_restart",
+        [&](const EventArgs&) {
+            ++restartEvents;
+            return StatusValue{};
+        });
+    f.gcode->processCommands({"RESTART"});
+    ASSERT_TRUE(f.printer.runResult().has_value());
+    EXPECT_EQ(*f.printer.runResult(), exit_reason::kRestart);
+    EXPECT_EQ(restartEvents, 0);
+}
+
+TEST(GcodeDispatch, RestartCommandReadyEmitsRequestRestart) {
+    // Ready path: upstream sends gcode:request_restart with the toolhead
+    // last_move_time, dwells 0.5s and waits for moves before exiting.
+    Fixture f;
+    // A bare PrinterObject stands in for 'toolhead' (the motion hooks
+    // default to no-ops); lookup_object('toolhead') must resolve.
+    f.printer.addObject("toolhead", std::make_shared<PrinterObject>());
+    int restartEvents = 0;
+    double lastPrintTime = -1.;
+    f.printer.registerEventHandler(
+        "gcode:request_restart",
+        [&](const EventArgs& args) {
+            ++restartEvents;
+            EXPECT_FALSE(args.empty());
+            if (!args.empty()) {
+                if (const auto* d = std::get_if<double>(&args[0].data))
+                    lastPrintTime = *d;
+            }
+            return StatusValue{};
+        });
+    f.ready();
+    f.gcode->processCommands({"RESTART"});
+    ASSERT_TRUE(f.printer.runResult().has_value());
+    EXPECT_EQ(*f.printer.runResult(), exit_reason::kRestart);
+    EXPECT_EQ(restartEvents, 1);
+    EXPECT_DOUBLE_EQ(lastPrintTime, 0.0);
+}
+
+TEST(GcodeDispatch, FirmwareRestartCommandRequestsFirmwareRestart) {
+    // Upstream cmd_FIRMWARE_RESTART -> request_restart('firmware_restart').
+    Fixture f;
+    f.printer.addObject("toolhead", std::make_shared<PrinterObject>());
+    int restartEvents = 0;
+    f.printer.registerEventHandler(
+        "gcode:request_restart",
+        [&](const EventArgs&) {
+            ++restartEvents;
+            return StatusValue{};
+        });
+    f.ready();
+    f.gcode->processCommands({"FIRMWARE_RESTART"});
+    ASSERT_TRUE(f.printer.runResult().has_value());
+    EXPECT_EQ(*f.printer.runResult(), exit_reason::kFirmwareRestart);
+    EXPECT_EQ(restartEvents, 1);
+}
+
 TEST(GcodeDispatch, ExtendedCommandAndParams) {
     Fixture f;
     bool called = false;

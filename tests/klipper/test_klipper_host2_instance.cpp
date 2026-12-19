@@ -343,6 +343,137 @@ TEST(HostInstance, ConfigErrorDuringRunStillDeliversDisconnect) {
     EXPECT_EQ(category, "error");
 }
 
+// -- G-code driven printer restart (issue #45 / P7.8) ------------------------------
+
+/// Drives a full HostInstance connect over loopback to klippy:ready,
+/// then issues @p gcodeCommand through the gcode dispatcher inside the
+/// ready handler (upstream RESTART/FIRMWARE_RESTART arrive as gcode).
+/// Exercises the whole restart path: request_exit -> post-run
+/// klippy:firmware_restart / klippy:disconnect -> MCU restart helper.
+struct GcodeRestartOutcome {
+    std::string result;
+    bool sawReady = false;
+    bool sawFirmwareRestart = false;
+    bool sawDisconnect = false;
+    bool deviceFinalized = false;
+    bool mcuConnected = false;
+};
+
+GcodeRestartOutcome runGcodeRestartScenario(const std::string& gcodeCommand)
+{
+    TempConfigFile cfg(cartesianConfigText());
+
+    auto h2d = std::make_shared<transport::LoopbackTransport::SharedBuffer>();
+    auto d2h = std::make_shared<transport::LoopbackTransport::SharedBuffer>();
+    auto hostT = std::make_shared<transport::LoopbackTransport>();
+    auto devT = std::make_shared<transport::LoopbackTransport>();
+    hostT->wire(h2d, d2h);
+    devT->wire(d2h, h2d);
+
+    config::KlipperConfig kcfg;
+    config::withStandardCommands(kcfg, 180000000);
+    kcfg.addResponse("shutdown static_string_id=%s clock=%u")
+        .addResponse("is_shutdown static_string_id=%s clock=%u")
+        .addResponse("starting");
+    auto dict = kcfg.build();
+    device::KlipperDeviceConfig dcfg;
+    dcfg.clockFreqHz = 180000000;
+    device::KlipperDevice dev(devT, dict, dcfg);
+    dev.start();
+
+    HostInstance::Options opts;
+    opts.startArgs.configFile = cfg.path();
+    opts.mcuTransportFactory =
+        [&](const std::string&, const std::string&)
+        -> std::shared_ptr<transport::IByteStreamTransport> {
+        return hostT;
+    };
+    HostInstance inst(std::move(opts));
+
+    GcodeRestartOutcome out;
+    inst.printer().registerEventHandler(
+        "klippy:ready",
+        [&](const EventArgs&) {
+            out.sawReady = true;
+            auto obj = inst.printer().lookupObject("gcode", nullptr);
+            auto* gcode = dynamic_cast<GcodeDispatch*>(obj.get());
+            if (gcode)
+                gcode->processCommands({gcodeCommand}, true);
+            return statusNull();
+        });
+    inst.printer().registerEventHandler(
+        "klippy:firmware_restart",
+        [&](const EventArgs&) {
+            out.sawFirmwareRestart = true;
+            return statusNull();
+        });
+    inst.printer().registerEventHandler(
+        "klippy:disconnect",
+        [&](const EventArgs&) {
+            out.sawDisconnect = true;
+            return statusNull();
+        });
+
+    // Pump the simulated device from a reactor timer (same as the
+    // FullConnect test) plus a watchdog so a stalled connect fails.
+    inst.reactor().registerTimer(
+        [&](double et) {
+            dev.pump();
+            return et + 0.001;
+        },
+        inst.reactor().monotonic());
+    inst.reactor().registerTimer(
+        [&](double) {
+            inst.printer().requestExit(exit_reason::kErrorExit);
+            return Reactor::NEVER;
+        },
+        inst.reactor().monotonic() + 20.0);
+
+    out.result = inst.run();
+
+    // Post-run: pump the device manually — the reactor (and its dev
+    // pump timer) is stopped, but the MCU restart helper already queued
+    // 'reset' on the wire during the klippy:firmware_restart event.
+    for (int i = 0; i < 50; ++i)
+        dev.pump();
+    out.deviceFinalized = dev.isConfigFinalized();
+    auto mcuObj = inst.printer().lookupObject("mcu", nullptr);
+    if (auto* mcu = dynamic_cast<Mcu*>(mcuObj.get()))
+        out.mcuConnected = mcu->serial().isConnected();
+    return out;
+}
+
+TEST(HostInstance, RestartGcodeExitsWithoutTouchingFirmware) {
+    // Upstream: RESTART -> request_exit('restart'); post-run sends only
+    // klippy:disconnect — klippy:firmware_restart is NOT sent, so the
+    // MCU keeps its config and the next klippy run finds is_config=1.
+    GcodeRestartOutcome out = runGcodeRestartScenario("RESTART");
+
+    EXPECT_TRUE(out.sawReady);
+    EXPECT_EQ(out.result, exit_reason::kRestart);
+    EXPECT_FALSE(out.sawFirmwareRestart);
+    EXPECT_TRUE(out.sawDisconnect);
+    // klippy:disconnect closes the host serial side...
+    EXPECT_FALSE(out.mcuConnected);
+    // ...but the firmware was never reset: device still configured.
+    EXPECT_TRUE(out.deviceFinalized);
+}
+
+TEST(HostInstance, FirmwareRestartGcodeDrivesFullRestartCycle) {
+    // Upstream: FIRMWARE_RESTART -> request_exit('firmware_restart');
+    // post-run klippy:firmware_restart makes the restart helper send
+    // 'reset' (restart_method 'command') and disconnect the serial.
+    GcodeRestartOutcome out = runGcodeRestartScenario("FIRMWARE_RESTART");
+
+    EXPECT_TRUE(out.sawReady);
+    EXPECT_EQ(out.result, exit_reason::kFirmwareRestart);
+    EXPECT_TRUE(out.sawFirmwareRestart);
+    EXPECT_TRUE(out.sawDisconnect);
+    EXPECT_FALSE(out.mcuConnected);
+    // The 'reset' command reached the device: firmware reboot state.
+    EXPECT_FALSE(out.deviceFinalized);
+}
+
 // -- bed_mesh/dump_mesh webhooks endpoint (KLIPPY-042) ------------------------------
 
 TEST(HostInstance, BedMeshDumpMeshEndpoint) {

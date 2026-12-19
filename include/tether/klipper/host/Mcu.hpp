@@ -265,6 +265,12 @@ private:
     std::string resetCmd_;
     std::string configResetCmd_;
     bool isMcuBridge_ = false;
+    /// Guards the forced klippy:firmware_restart bridge handler against
+    /// duplicate registration when the serial session re-identifies
+    /// within the same Printer lifetime (upstream _mcu_identify runs
+    /// once per Printer; host2 CAN/transport retries can re-run
+    /// finishSerialConnected).
+    bool bridgeRestartHandlerRegistered_ = false;
 
     // MCUStatsHelper state.
     StatusMap statusInfo_;
