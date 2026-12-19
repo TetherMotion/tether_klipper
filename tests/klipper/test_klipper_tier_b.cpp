@@ -1,12 +1,11 @@
 /**
  * @file test_klipper_tier_b.cpp
- * @brief Tests for Tier B features: extended commands, UDS endpoints,
- *        printer objects, and MotionReconstructor improvements.
+ * @brief Tests for Tier B features: UDS endpoints and
+ *        MotionReconstructor.  (Extended-command parser tests and
+ *        facade printer-object tests were removed with the facade.)
  */
 
-#include "tether/klipper/klippy/GCodeExecutor.hpp"
 #include "tether/klipper/klippy/KlippyServer.hpp"
-#include "tether/klipper/klippy/PrinterObjects.hpp"
 #include "tether/klipper/motion/MotionReconstructor.hpp"
 #include "tether/klipper/objects/Stepper.hpp"
 
@@ -22,80 +21,6 @@
 using namespace tether::klipper::klippy;
 using namespace tether::klipper::motion;
 using namespace tether::klipper::objects;
-
-// ============================================================================
-// B1: Extended G-code command tests
-// ============================================================================
-
-TEST(TierBExtendedCommands, ParsingKeyValueParams) {
-    std::string line = "SET_SERVO SERVO=my_servo ANGLE=45.0";
-    auto parsed = parseGcodeLine(line);
-    ASSERT_TRUE(parsed.has_value());
-    auto& g = *parsed;
-
-    EXPECT_EQ(g.code, "SET_SERVO");
-    EXPECT_TRUE(g.isExtendedCommand());
-    EXPECT_TRUE(g.hasNamed("SERVO"));
-    EXPECT_EQ(g.getNamed("SERVO"), "my_servo");
-    EXPECT_TRUE(g.hasNamed("ANGLE"));
-    EXPECT_NEAR(g.getNamedDouble("ANGLE"), 45.0, 0.001);
-}
-
-TEST(TierBExtendedCommands, NoParams) {
-    std::string line = "BED_MESH_CLEAR";
-    auto parsed = parseGcodeLine(line);
-    ASSERT_TRUE(parsed.has_value());
-    auto& g = *parsed;
-
-    EXPECT_EQ(g.code, "BED_MESH_CLEAR");
-    EXPECT_TRUE(g.isExtendedCommand());
-    EXPECT_TRUE(g.namedParams.empty());
-}
-
-TEST(TierBExtendedCommands, MultipleParams) {
-    std::string line = "SET_GCODE_OFFSET X=10.5 Y=20.0 Z=0.2 ADJUST=1";
-    auto parsed = parseGcodeLine(line);
-    ASSERT_TRUE(parsed.has_value());
-    auto& g = *parsed;
-
-    EXPECT_EQ(g.code, "SET_GCODE_OFFSET");
-    EXPECT_TRUE(g.isExtendedCommand());
-    EXPECT_NEAR(g.getNamedDouble("X"), 10.5, 0.001);
-    EXPECT_NEAR(g.getNamedDouble("Y"), 20.0, 0.001);
-    EXPECT_NEAR(g.getNamedDouble("Z"), 0.2, 0.001);
-    EXPECT_EQ(g.getNamed("ADJUST"), "1");
-}
-
-TEST(TierBExtendedCommands, GetNamedInt) {
-    std::string line = "SET_IDLE_TIMEOUT TIMEOUT=300";
-    auto parsed = parseGcodeLine(line);
-    ASSERT_TRUE(parsed.has_value());
-    auto& g = *parsed;
-
-    EXPECT_EQ(g.code, "SET_IDLE_TIMEOUT");
-    EXPECT_EQ(g.getNamedInt("TIMEOUT", 0), 300);
-}
-
-TEST(TierBExtendedCommands, DefaultValues) {
-    std::string line = "SET_HEATER_TEMPERATURE HEATER=extruder";
-    auto parsed = parseGcodeLine(line);
-    ASSERT_TRUE(parsed.has_value());
-    auto& g = *parsed;
-
-    EXPECT_EQ(g.code, "SET_HEATER_TEMPERATURE");
-    EXPECT_EQ(g.getNamed("HEATER", ""), "extruder");
-    EXPECT_NEAR(g.getNamedDouble("TARGET", 200.0), 200.0, 0.001);
-}
-
-TEST(TierBExtendedCommands, RegularGcodeNotExtended) {
-    std::string line = "G1 X10 Y20 F1500";
-    auto parsed = parseGcodeLine(line);
-    ASSERT_TRUE(parsed.has_value());
-    auto& g = *parsed;
-
-    EXPECT_FALSE(g.isExtendedCommand());
-    EXPECT_TRUE(g.namedParams.empty());
-}
 
 // ============================================================================
 // B2: UDS endpoint tests
@@ -186,141 +111,6 @@ TEST(TierBUds, UpdateStatus) {
     server.setUpdateStatus("klipper", "up_to_date");
     server.setUpdateStatus("moonraker", "update_available");
     SUCCEED();
-}
-
-// ============================================================================
-// B3+B4: Printer object tests
-// ============================================================================
-
-TEST(TierBPrinterObjects, NewObjectsExist) {
-    EXPECT_EQ(std::make_shared<OutputPinObject>("output_pin")->name(), "output_pin");
-    EXPECT_EQ(std::make_shared<PWMToolObject>("pwm_tool")->name(), "pwm_tool");
-    EXPECT_EQ(std::make_shared<TemperatureFanObject>("temperature_fan")->name(), "temperature_fan");
-    EXPECT_EQ(std::make_shared<ControllerFanObject>("controller_fan")->name(), "controller_fan");
-    EXPECT_EQ(std::make_shared<HeaterFanObject>("heater_fan")->name(), "heater_fan");
-    EXPECT_EQ(std::make_shared<FanGenericObject>("fan_generic")->name(), "fan_generic");
-    EXPECT_EQ(std::make_shared<LedObject>("led")->name(), "led");
-    EXPECT_EQ(std::make_shared<DotstarObject>("dotstar")->name(), "dotstar");
-    EXPECT_EQ(std::make_shared<ServoObject>("servo")->name(), "servo");
-    EXPECT_EQ(std::make_shared<BltouchObject>()->name(), "bltouch");
-    EXPECT_EQ(std::make_shared<ZTiltObject>()->name(), "z_tilt");
-    EXPECT_EQ(std::make_shared<QuadGantryLevelObject>()->name(), "quad_gantry_level");
-    EXPECT_EQ(std::make_shared<ScrewsTiltAdjustObject>()->name(), "screws_tilt_adjust");
-    EXPECT_EQ(std::make_shared<BedScrewsObject>()->name(), "bed_screws");
-    EXPECT_EQ(std::make_shared<DeltaCalibrateObject>()->name(), "delta_calibrate");
-    EXPECT_EQ(std::make_shared<SkewCorrectionObject>()->name(), "skew_correction");
-    EXPECT_EQ(std::make_shared<InputShaperObject>()->name(), "input_shaper");
-#if TETHER_ENABLE_PRESSURE_ADVANCE
-    EXPECT_EQ(std::make_shared<PressureAdvanceObject>()->name(), "pressure_advance");
-#endif
-    EXPECT_EQ(std::make_shared<ExcludeObjectObject>()->name(), "exclude_object");
-    EXPECT_EQ(std::make_shared<ZThermalAdjustObject>()->name(), "z_thermal_adjust");
-    EXPECT_EQ(std::make_shared<HeaterGenericObject>("heater_generic")->name(), "heater_generic");
-    EXPECT_EQ(std::make_shared<TemperatureProbeObject>("temperature_probe")->name(), "temperature_probe");
-    EXPECT_EQ(std::make_shared<ForceMoveObject>()->name(), "force_move");
-    EXPECT_EQ(std::make_shared<DualCarriageObject>()->name(), "dual_carriage");
-    EXPECT_EQ(std::make_shared<ExtruderStepperObject>("extruder_stepper")->name(), "extruder_stepper");
-    EXPECT_EQ(std::make_shared<ManualStepperObject>("manual_stepper")->name(), "manual_stepper");
-    EXPECT_EQ(std::make_shared<EndstopPhaseObject>("endstop_phase")->name(), "endstop_phase");
-    EXPECT_EQ(std::make_shared<SafeZHomeObject>()->name(), "safe_z_home");
-    EXPECT_EQ(std::make_shared<BedTiltObject>()->name(), "bed_tilt");
-    EXPECT_EQ(std::make_shared<MultiPinObject>("multi_pin")->name(), "multi_pin");
-    EXPECT_EQ(std::make_shared<ButtonObject>("button")->name(), "button");
-    EXPECT_EQ(std::make_shared<SmartEffectorObject>()->name(), "smart_effector");
-    EXPECT_EQ(std::make_shared<TmcDriverObject>("tmc2209")->name(), "tmc2209");
-}
-
-TEST(TierBPrinterObjects, ServoFields) {
-    auto servo = std::make_shared<ServoObject>("servo");
-    servo->setAngle(90.0);
-    servo->setWidth(1500.0);
-
-    auto status = servo->status({});
-    ASSERT_TRUE(status.find("angle") != status.end());
-    EXPECT_NEAR(status["angle"].asDouble(), 90.0, 0.001);
-    ASSERT_TRUE(status.find("width") != status.end());
-    EXPECT_NEAR(status["width"].asDouble(), 1500.0, 0.001);
-}
-
-TEST(TierBPrinterObjects, TemperatureFanFields) {
-    auto tempFan = std::make_shared<TemperatureFanObject>("temperature_fan");
-    tempFan->setTemperature(45.0);
-    tempFan->setTarget(50.0);
-    tempFan->setSpeed(0.75);
-
-    auto status = tempFan->status({});
-    EXPECT_NEAR(status["temperature"].asDouble(), 45.0, 0.001);
-    EXPECT_NEAR(status["target"].asDouble(), 50.0, 0.001);
-    EXPECT_NEAR(status["speed"].asDouble(), 0.75, 0.001);
-}
-
-TEST(TierBPrinterObjects, InputShaperFields) {
-    auto inputShaper = std::make_shared<InputShaperObject>();
-    inputShaper->setShaperFreqX(45.0);
-    inputShaper->setShaperTypeX("ei");
-    inputShaper->setShaperFreqY(55.0);
-    inputShaper->setShaperTypeY("mzv");
-
-    auto status = inputShaper->status({});
-    EXPECT_NEAR(status["shaper_freq_x"].asDouble(), 45.0, 0.001);
-    EXPECT_EQ(status["shaper_type_x"].asString(), "ei");
-    EXPECT_NEAR(status["shaper_freq_y"].asDouble(), 55.0, 0.001);
-    EXPECT_EQ(status["shaper_type_y"].asString(), "mzv");
-}
-
-TEST(TierBPrinterObjects, ToolheadNewFields) {
-    ToolheadObject toolhead;
-    toolhead.setMaxVelocity(500.0);
-    toolhead.setMaxAccel(3000.0);
-    toolhead.setMaxAccelToDecel(1500.0);
-    toolhead.setPrintTime(10.5);
-    toolhead.setEstimatedPrintTime(12.0);
-    toolhead.setStalls(2);
-
-    auto status = toolhead.status({});
-    ASSERT_TRUE(status.find("max_velocity") != status.end());
-    EXPECT_NEAR(status["max_velocity"].asDouble(), 500.0, 0.001);
-    ASSERT_TRUE(status.find("max_accel_to_decel") != status.end());
-    EXPECT_NEAR(status["max_accel_to_decel"].asDouble(), 1500.0, 0.001);
-    ASSERT_TRUE(status.find("print_time") != status.end());
-    EXPECT_NEAR(status["print_time"].asDouble(), 10.5, 0.001);
-    ASSERT_TRUE(status.find("stalls") != status.end());
-    EXPECT_EQ(status["stalls"].asInt(), 2);
-}
-
-TEST(TierBPrinterObjects, ConfigfilePendingItems) {
-    ConfigfileObject configfile;
-    configfile.setSaveConfigPending(true);
-    std::map<std::string, std::string> items;
-    items["stepper_z position_endstop"] = "0.5";
-    items["probe z_offset"] = "0.1";
-    configfile.setSaveConfigPendingItems(items);
-
-    auto status = configfile.status({});
-    ASSERT_TRUE(status.find("save_config_pending") != status.end());
-    EXPECT_TRUE(status["save_config_pending"].asBool());
-    ASSERT_TRUE(status.find("save_config_pending_items") != status.end());
-}
-
-TEST(TierBPrinterObjects, GcodeMoveNewFields) {
-    GcodeMoveObject gcodeMove;
-    gcodeMove.setPosition({10, 20, 30, 0});
-    gcodeMove.setGcodePosition({10, 20, 30, 0});
-
-    auto status = gcodeMove.status({});
-    ASSERT_TRUE(status.find("homing_origin") != status.end());
-    ASSERT_TRUE(status.find("scale") != status.end());
-}
-
-TEST(TierBPrinterObjects, ExcludeObjectFields) {
-    auto excludeObj = std::make_shared<ExcludeObjectObject>();
-    excludeObj->setCurrentObject("cube");
-    excludeObj->setExcludedObjects({"cube", "cylinder"});
-    excludeObj->setObjects({"cube", "cylinder", "sphere"});
-
-    auto status = excludeObj->status({});
-    EXPECT_EQ(status["current_object"].asString(), "cube");
-    ASSERT_TRUE(status.find("objects") != status.end());
 }
 
 // ============================================================================
