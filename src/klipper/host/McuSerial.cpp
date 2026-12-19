@@ -351,7 +351,12 @@ void McuSerial::dispatchDecoded(const protocol::DecodedMessage& msg,
 {
     const auto* entry = dict_.lookupMsgid(msg.msgid);
     ResponseParams params;
-    params.items["#msgid"] = statusInt(msg.msgid);
+    // Upstream '#msgid' reports the signed wire value; ids >= 0x8000 are
+    // the wrapped form of negative firmware msgids.
+    params.items["#msgid"] = statusInt(
+        msg.msgid & 0x8000
+            ? static_cast<int32_t>(static_cast<int16_t>(msg.msgid))
+            : static_cast<int32_t>(msg.msgid));
     params.items["#receive_time"] = statusDouble(receiveTime);
 
     std::string name;

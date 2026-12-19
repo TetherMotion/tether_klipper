@@ -141,7 +141,17 @@ inline std::optional<uint32_t> decodeParamUnsigned(const uint8_t*& p, const uint
  * @return Number of bytes written (1..5).
  */
 inline size_t encodeMsgId(uint16_t msgid, uint8_t* out) {
-    return encodeParam(static_cast<int32_t>(msgid), out);
+    // Firmware dictionaries assign negative msgids to asynchronous
+    // messages (uptime=-2, clock=-1, shutdown=-4, stats=-3,
+    // is_shutdown=-5, starting=-6, plus a block of negative command ids
+    // such as config_reset=-12). DataDictionary stores them wrapped into
+    // uint16_t (two's complement); values with the top bit set are the
+    // wrapped negatives and must be emitted as their signed value so the
+    // wire bytes match upstream PT_int32 encoding.
+    const int32_t v = (msgid & 0x8000)
+                          ? static_cast<int32_t>(static_cast<int16_t>(msgid))
+                          : static_cast<int32_t>(msgid);
+    return encodeParam(v, out);
 }
 
 /**
@@ -152,8 +162,13 @@ inline size_t encodeMsgId(uint16_t msgid, uint8_t* out) {
  */
 inline std::optional<uint16_t> decodeMsgId(const uint8_t*& p, const uint8_t* end) {
     auto v = decodeParam(p, end);
-    if (!v || *v < 0 || *v > 0xFFFF) return std::nullopt;
-    return static_cast<uint16_t>(*v);
+    if (!v) return std::nullopt;
+    // Upstream msgids are PT_int32; negative ids (async messages such as
+    // uptime=-2 / clock=-1) arrive sign-extended. The dictionary keys them
+    // by their two's-complement uint16_t wrap, so decode the same way.
+    // Values outside the int16 range cannot be dictionary entries.
+    if (*v < -32768 || *v > 32767) return std::nullopt;
+    return static_cast<uint16_t>(static_cast<uint32_t>(*v) & 0xFFFFu);
 }
 
 } // namespace tether::klipper::protocol

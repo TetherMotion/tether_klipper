@@ -168,8 +168,8 @@ TEST(KlipperVlqExt, MsgIdTwoByteRange) {
 }
 
 TEST(KlipperVlqExt, MsgIdThreeByteRange) {
-    // PT_int32 VLQ: values >= 12288 take three bytes.
-    for (uint16_t v : {12288u, 16383u, 20000u, 65535u}) {
+    // PT_int32 VLQ: positive values >= 12288 take three bytes.
+    for (uint16_t v : {12288u, 16383u, 20000u}) {
         uint8_t buf[4];
         size_t len = encodeMsgId(v, buf);
         ASSERT_EQ(len, 3u) << "msgid " << v << " should encode in 3 bytes";
@@ -178,6 +178,31 @@ TEST(KlipperVlqExt, MsgIdThreeByteRange) {
         ASSERT_TRUE(decoded.has_value());
         EXPECT_EQ(*decoded, v);
     }
+}
+
+TEST(KlipperVlqExt, MsgIdNegativeFirmwareIds) {
+    // Upstream firmware dictionaries assign negative msgids to
+    // asynchronous messages (uptime=-2, clock=-1, shutdown=-4, stats=-3,
+    // is_shutdown=-5, starting=-6) and to a block of command ids
+    // (config_reset=-12, ...).  DataDictionary stores them wrapped into
+    // uint16_t (two's complement); encode/decode must round-trip the
+    // wrapped form with the signed wire encoding.
+    for (int32_t v : {-1, -2, -3, -4, -5, -6, -7, -12, -32}) {
+        const uint16_t wrapped = static_cast<uint16_t>(v);
+        uint8_t buf[8];
+        size_t len = encodeMsgId(wrapped, buf);
+        // Negative ids in [-32,-1] take a single PT_int32 byte.
+        ASSERT_EQ(len, 1u) << "msgid " << v << " should encode in 1 byte";
+        const uint8_t* p = buf;
+        auto decoded = decodeMsgId(p, buf + len);
+        ASSERT_TRUE(decoded.has_value());
+        EXPECT_EQ(*decoded, wrapped);
+    }
+    // Spot-check the exact wire bytes upstream produces: -1 -> 0x7f,
+    // -2 -> 0x7e (matches a captured 'uptime' response msgid).
+    uint8_t buf[8];
+    ASSERT_EQ(encodeMsgId(static_cast<uint16_t>(-2), buf), 1u);
+    EXPECT_EQ(buf[0], 0x7e);
 }
 
 TEST(KlipperVlqExt, DecodeParamTruncated) {
