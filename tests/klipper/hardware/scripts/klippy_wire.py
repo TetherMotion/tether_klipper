@@ -1289,15 +1289,29 @@ class KlippyPeer:
         return self.query("get_clock", {}, "clock")
 
     def allocate_oids(self, count):
-        return self.query("allocate_oids", {"count": count},
-                          "allocated_oids")
+        """Send allocate_oids count=%u — fire-and-forget, no response.
 
-    def clock_sync(self, samples=8):
+        Upstream mcu.py:_finalize_config/_send_cfg_init_commands sends
+        'allocate_oids count=%d' via serial.send() during config
+        (klippy/mcu.py:1012,1026-1030); firmware DECL_COMMAND
+        (src/basecmd.c:227-235) produces no reply and no 'allocated_oids'
+        response exists in the data dictionary.  Returns None."""
+        self.send_command("allocate_oids", count=count)
+        return None
+
+    def clock_sync(self, samples=8, sample_interval=0.050):
         """Approximate klippy ClockSync.connect: uptime anchor + N get_clock.
 
         Returns dict with measured freq estimate, nominal CLOCK_FREQ,
         and per-sample data.  Does not implement the full regression —
         sufficient to validate clock conversion sanity on hardware.
+
+        sample_interval defaults to 0.050 s matching upstream
+        clocksync.py:44-49 (reactor.pause(monotonic()+0.050) between
+        get_clock samples).  Device backends whose virtual clock only
+        advances in millisecond quanta (e.g. klipper_posdrive_sim)
+        otherwise return identical ticks for back-to-back queries and
+        the frequency estimate collapses to zero.
         """
         up = self.get_uptime()
         high = up.get("high", 0)
@@ -1306,7 +1320,9 @@ class KlippyPeer:
         samples_data = []
         last_clock32 = int(up.get("clock", 0))
         last64 = clock0
-        for _ in range(samples):
+        for i in range(samples):
+            if i:
+                time.sleep(sample_interval)
             r = self.query("get_clock", {}, "clock")
             c32 = int(r.get("clock", 0)) & 0xFFFFFFFF
             diff = (c32 - last_clock32) & 0xFFFFFFFF
