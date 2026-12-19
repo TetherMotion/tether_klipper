@@ -7,9 +7,9 @@
  * they must be valid upstream printer.cfg files AND loadable by host2.
  * Each config is driven through HostInstance against a loopback
  * KlipperDevice pair (the same pattern as test_klipper_host2_instance)
- * and must reach klippy:ready.  The RP2040 config needs gpioN pin names
- * in the MCU dictionary — added test-locally since a real RP2040
- * firmware dictionary would advertise them.
+ * and must reach klippy:ready.  The RP2040 config's gpioN pin names
+ * resolve via the gpio0..gpio29 range in the standard dictionary,
+ * matching what real RP2040 firmware dictionaries advertise.
  */
 
 #include <gtest/gtest.h>
@@ -61,17 +61,15 @@ struct McpuRig {
     }
 };
 
-protocol::DataDictionary makeDict(bool withGpioPins) {
+protocol::DataDictionary makeDict() {
     config::KlipperConfig kcfg;
     config::withStandardCommands(kcfg, 180000000);
+    // The standard dictionary's pin enum covers PA0..PG15 plus the
+    // RP2040-style gpio0..gpio29 range, matching what real RP2040
+    // firmware dictionaries advertise.
     kcfg.addResponse("shutdown static_string_id=%s clock=%u")
         .addResponse("is_shutdown static_string_id=%s clock=%u")
         .addResponse("starting");
-    if (withGpioPins) {
-        // RP2040 firmware dictionaries advertise gpio0..gpio29; the
-        // standard STM32 pin enum (PA0..PG15) does not cover them.
-        kcfg.addEnumRange("pin", "gpio0", 128, 30);
-    }
     return kcfg.build();
 }
 
@@ -88,13 +86,10 @@ struct RunResult {
 };
 
 /// Drive a config through HostInstance to klippy:ready (or watchdog).
-/// @p withGpioPins extends the MCU dictionary with gpio0..gpio29 (the
-/// RP2040 rig); harmless for STM32 pin names.
-RunResult runConfig(const fs::path& cfgPath, bool withGpioPins) {
+RunResult runConfig(const fs::path& cfgPath) {
     RunResult out;
-    // One dictionary serves every MCU in the config — the gpio pin
-    // range is a superset and does not collide with PA0..PG15.
-    auto dict = makeDict(withGpioPins);
+    // One dictionary serves every MCU in the config.
+    auto dict = makeDict();
 
     std::vector<std::unique_ptr<McpuRig>> rigs;
     std::map<std::string, std::shared_ptr<transport::IByteStreamTransport>>
@@ -150,23 +145,19 @@ RunResult runConfig(const fs::path& cfgPath, bool withGpioPins) {
 }
 
 TEST(HardwareConfigs, AllFiveReachKlippyReady) {
-    struct Case {
-        const char* file;
-        bool gpioPins;
+    const char* cases[] = {
+        "printer_single_mcu_stm32.cfg",
+        "printer_single_mcu_rp2040.cfg",
+        "printer_dual_mcu.cfg",
+        "printer_motion_only.cfg",
+        "printer_tmc2209.cfg",
     };
-    const Case cases[] = {
-        {"printer_single_mcu_stm32.cfg", false},
-        {"printer_single_mcu_rp2040.cfg", true},
-        {"printer_dual_mcu.cfg", false},
-        {"printer_motion_only.cfg", false},
-        {"printer_tmc2209.cfg", false},
-    };
-    for (const auto& c : cases) {
-        fs::path p = configsDir() / c.file;
+    for (const char* c : cases) {
+        fs::path p = configsDir() / c;
         ASSERT_TRUE(fs::exists(p)) << p;
-        RunResult r = runConfig(p, c.gpioPins);
+        RunResult r = runConfig(p);
         EXPECT_TRUE(r.reachedReady)
-            << c.file << " state: " << r.state << " result: " << r.result;
+            << c << " state: " << r.state << " result: " << r.result;
     }
 }
 

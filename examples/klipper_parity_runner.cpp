@@ -24,6 +24,7 @@
 
 #include "common/SimPrinter.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -87,6 +88,20 @@ void runFixture(const std::string& cfgPath)
 
     Tether::Examples::SimPrinter::Options opts;
     opts.heaterTauSeconds = 2.0;
+    // One simulated device per 'mcu'/'mcu <name>' section so multi-MCU
+    // configs get independent endpoints (SimPrinter assigns them in
+    // section order).
+    {
+        size_t mcuSections = 0;
+        std::istringstream lines(cfgText);
+        std::string line;
+        while (std::getline(lines, line)) {
+            if (line.rfind("[mcu", 0) == 0 &&
+                (line.size() == 4 || line[4] == ' ' || line[4] == ']'))
+                ++mcuSections;
+        }
+        opts.simulatedMcuCount = std::max<size_t>(mcuSections, 1);
+    }
 
     std::unique_ptr<Tether::Examples::SimPrinter> sim;
     std::vector<std::string> logs;

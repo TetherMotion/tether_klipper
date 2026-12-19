@@ -326,6 +326,9 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
     config.addEnumRange("pin", "PE0", 64, 16);
     config.addEnumRange("pin", "PF0", 80, 16);
     config.addEnumRange("pin", "PG0", 96, 16);
+    // RP2040-style gpio names (sim dictionary only — real firmware
+    // dictionaries carry the port's own numbering).
+    config.addEnumRange("pin", "gpio0", 112, 30);
     config.addEnumValue("spi_bus", "spi1", 0);
     config.addEnumValue("spi_bus", "spi2", 1);
     config.addEnumValue("spi_bus", "spi3", 2);

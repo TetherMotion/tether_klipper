@@ -71,6 +71,13 @@ struct SimPrinterOptions {
     double heaterTauSeconds = 5.0;
     /// Ambient temperature written to fresh sensor_path files (°C).
     double ambientTempC = 25.0;
+    /**
+     * @brief Number of simulated MCUs.  Each 'mcu*' config section is
+     * wired to its own SimulatedMcu in section order; configs with more
+     * MCU sections than this reuse devices round-robin (single-device
+     * behavior for the default of 1).
+     */
+    size_t simulatedMcuCount = 1;
     /// Forward to HostInstance start args (debugoutput, ...).
     host::StartArgs startArgs;
     /**
@@ -92,8 +99,14 @@ public:
      * to run the connect sequence.
      */
     explicit SimPrinter(std::string configText, Options opts = {})
-        : opts_(opts), sim_(device::SimulatedMcu::standard(opts.clockFreqHz))
+        : opts_(opts)
     {
+        const size_t nSims = opts_.simulatedMcuCount
+                                 ? opts_.simulatedMcuCount
+                                 : size_t{1};
+        for (size_t i = 0; i < nSims; ++i)
+            sims_.push_back(std::make_unique<device::SimulatedMcu>(
+                device::SimulatedMcu::standard(opts_.clockFreqHz)));
         tempDir_ = std::filesystem::temp_directory_path() /
                    ("tether_sim_" + std::to_string(::getpid()) + "_" +
                     std::to_string(nextId_++));
@@ -144,12 +157,17 @@ public:
         host::HostInstance::Options hopts;
         hopts.startArgs = opts_.startArgs;
         hopts.startArgs.configFile = configPath_;
-        const std::shared_ptr<klipperxport::IByteStreamTransport> hostT =
-            sim_.hostTransport();
+        // Each 'mcu*' section gets its own simulated device, assigned
+        // in MCU-creation order (primary 'mcu' first, then 'mcu <name>'
+        // sections in config order).  Extra sections beyond
+        // simulatedMcuCount wrap around.
         hopts.mcuTransportFactory =
-            [hostT](const std::string&, const std::string&)
+            [this, nextSim = size_t{0}](const std::string&,
+                                        const std::string&)
+                mutable
                 -> std::shared_ptr<klipperxport::IByteStreamTransport> {
-            return hostT;
+            auto& sim = *sims_[nextSim++ % sims_.size()];
+            return sim.hostTransport();
         };
         inst_ = std::make_unique<host::HostInstance>(std::move(hopts));
 
@@ -211,7 +229,11 @@ public:
 
     host::HostInstance& instance() { return *inst_; }
     host::Printer& printer() { return inst_->printer(); }
-    device::SimulatedMcu& sim() { return sim_; }
+    device::SimulatedMcu& sim() { return *sims_.front(); }
+    const std::vector<std::unique_ptr<device::SimulatedMcu>>& sims() const
+    {
+        return sims_;
+    }
 
     bool isReady() const { return ready_; }
 
@@ -254,9 +276,11 @@ public:
                 inst_->printer().lookupObject("mcu", nullptr).get());
         if (mcu_) {
             mcu_->serial().setClockEst(
-                static_cast<double>(sim_.device().clock().frequency()),
+                static_cast<double>(
+                    sims_.front()->device().clock().frequency()),
                 inst_->reactor().monotonic(),
-                static_cast<int64_t>(sim_.device().clock().ticks64()));
+                static_cast<int64_t>(
+                    sims_.front()->device().clock().ticks64()));
         }
         // Slave the device clock to the reactor monotonic delta (the
         // host2 fixture's syncDeviceClock pattern): pump() advances
@@ -264,10 +288,13 @@ public:
         // so a wall-clocked device would let estPrintTime drift ahead
         // and skip stepgen windows (e.g. the G28 retract move).
         const double mt0 = inst_->reactor().monotonic();
-        sim_.pumpDevice();
+        for (auto& sim : sims_)
+            sim->pumpDevice();
         updateThermal(dt);
         inst_->reactor().pause(inst_->reactor().monotonic() + dt);
-        sim_.advanceClockSeconds(inst_->reactor().monotonic() - mt0);
+        const double elapsed = inst_->reactor().monotonic() - mt0;
+        for (auto& sim : sims_)
+            sim->advanceClockSeconds(elapsed);
     }
 
     template <typename Pred>
@@ -417,9 +444,9 @@ private:
     }
 
     Options opts_;
-    // Declaration order matters: inst_ is destroyed before sim_ so the
-    // host (which holds the loopback host transport) dies first.
-    device::SimulatedMcu sim_;
+    // Declaration order matters: inst_ is destroyed before sims_ so
+    // the host (which holds the loopback host transports) dies first.
+    std::vector<std::unique_ptr<device::SimulatedMcu>> sims_;
     std::unique_ptr<host::HostInstance> inst_;
     std::filesystem::path tempDir_;
     std::string configPath_;
