@@ -7,8 +7,14 @@
 #include "tether/klipper/host/Webhooks.hpp"
 
 #include "tether/klipper/host/GcodeDispatch.hpp"
+#include "tether/klipper/host/Util.hpp"
+#include "tether/klipper/host/WebhookServerSocket.hpp"
 
 #include <unistd.h>
+
+#ifndef TETHER_KLIPPER_SOURCE_DIR
+#define TETHER_KLIPPER_SOURCE_DIR ""
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -522,10 +528,13 @@ void Webhooks::handleInfo(WebRequest& req)
     char host[256] = {};
     ::gethostname(host, sizeof(host) - 1);
     out.items["hostname"] = statusString(host);
-    // Upstream reports real paths; host2 has no Python install. The keys
-    // are preserved for client compatibility with documented values.
-    out.items["klipper_path"] = statusString("klipper");
-    out.items["python_path"] = statusString("");
+    // Upstream: klipper_path = klipper repo root, python_path =
+    // sys.executable. host2 equivalents: the tether_klipper source/install
+    // root (compile-time) and the running host binary.
+    out.items["klipper_path"] =
+        statusString(TETHER_KLIPPER_SOURCE_DIR);
+    out.items["python_path"] =
+        statusString(executablePath());
     out.items["process_id"] = statusInt(static_cast<int64_t>(::getpid()));
     out.items["user_id"] = statusInt(static_cast<int64_t>(::getuid()));
     out.items["group_id"] = statusInt(static_cast<int64_t>(::getgid()));

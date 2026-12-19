@@ -348,6 +348,8 @@ foreach(_tgt IN LISTS _klipper_variants)
         target_link_libraries(${_tgt} PRIVATE Threads::Threads)
     endif()
     target_link_libraries(${_tgt} PRIVATE tether_jinja2cpp Threads::Threads)
+    target_compile_definitions(${_tgt} PRIVATE
+        TETHER_KLIPPER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
     set_target_properties(${_tgt} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endforeach()
@@ -362,6 +364,14 @@ elseif(TARGET tether_klipper_static)
     add_library(tether::klipper ALIAS tether_klipper_static)
     add_library(Tether::Klipper ALIAS tether_klipper_static)
 endif()
+
+# Production klippy host executable (upstream klippy/klippy.py main()).
+add_executable(tether_klippy tools/tether_klippy.cpp)
+target_link_libraries(tether_klippy PRIVATE tether_klipper Threads::Threads)
+target_compile_definitions(tether_klippy PRIVATE
+    TETHER_KLIPPER_VERSION="${PROJECT_VERSION}")
+set_target_properties(tether_klippy PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # --- tether_klipper_http -------------------------------------------------------
 if(TETHER_KLIPPER_HTTP)
