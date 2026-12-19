@@ -228,3 +228,51 @@ TEST(TierBMotionReconstructor, SinglePoint) {
     EXPECT_EQ(accel.size(), 1u);
     EXPECT_NEAR(accel[0], 0.0, 0.0001);
 }
+// ============================================================================
+
+TEST(KlipperConfigLoading, LoadConfigFile) {
+    std::string configPath = "/tmp/tether_test_config_" + std::to_string(getpid()) + ".cfg";
+    {
+        std::ofstream f(configPath);
+        f << "[stepper_x]\nstep_pin: PA0\n";
+        f << "[extruder]\nnozzle_diameter: 0.4\n";
+    }
+
+    UdsServerConfig cfg;
+    cfg.socketPath = "/tmp/tether_test_uds_" + std::to_string(getpid());
+    KlippyServer server(cfg);
+    EXPECT_TRUE(server.loadConfigFile(configPath));
+    auto& parser = server.configParser();
+    EXPECT_TRUE(parser.hasSection("stepper_x"));
+    EXPECT_TRUE(parser.hasSection("extruder"));
+
+    std::filesystem::remove(configPath);
+    ::unlink(cfg.socketPath.c_str());
+}
+
+TEST(KlipperConfigLoading, LoadNonexistentConfig) {
+    UdsServerConfig cfg;
+    cfg.socketPath = "/tmp/tether_test_uds2_" + std::to_string(getpid());
+    KlippyServer server(cfg);
+    EXPECT_FALSE(server.loadConfigFile("/nonexistent/path/printer.cfg"));
+    ::unlink(cfg.socketPath.c_str());
+}
+
+TEST(KlipperConfigLoading, LoadConfigFromConfigPath) {
+    std::string configPath = "/tmp/tether_test_config2_" + std::to_string(getpid()) + ".cfg";
+    {
+        std::ofstream f(configPath);
+        f << "[printer]\nkinematics: cartesian\n";
+    }
+
+    UdsServerConfig cfg;
+    cfg.socketPath = "/tmp/tether_test_uds3_" + std::to_string(getpid());
+    cfg.configFile = configPath;
+    KlippyServer server(cfg);
+    EXPECT_TRUE(server.loadConfig());
+    auto& parser = server.configParser();
+    EXPECT_TRUE(parser.hasSection("printer"));
+
+    std::filesystem::remove(configPath);
+    ::unlink(cfg.socketPath.c_str());
+}
