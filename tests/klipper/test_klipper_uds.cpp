@@ -4,7 +4,7 @@
  */
 
 #include "tether/klipper/klippy/KlippyUdsServer.hpp"
-#include "tether/klipper/klippy/AdvancedObjects.hpp"
+#include "tether/klipper/klippy/BedMeshPrinterObject.hpp"
 #include "tether/klipper/objects/BedLevel.hpp"
 
 #include <atomic>

@@ -1,5 +1,5 @@
 /**
- * @file klipper_klippy_instance.cpp
+ * @file klipper_host2_demo.cpp
  * @brief Example: full host2 printer integration demo.
  *
  * @details

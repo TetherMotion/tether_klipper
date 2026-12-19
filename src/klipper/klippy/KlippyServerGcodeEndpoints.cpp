@@ -4,7 +4,7 @@
  */
 
 #include "tether/klipper/klippy/KlippyServer.hpp"
-#include "tether/klipper/klippy/AdvancedObjects.hpp"
+#include "tether/klipper/klippy/JsonValue.hpp"
 #include "tether/klipper/klippy/KlippyUdsHelpText.hpp"
 
 #include <algorithm>

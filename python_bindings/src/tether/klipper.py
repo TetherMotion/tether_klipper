@@ -2,22 +2,18 @@
 Klipper module for Tether.
 
 Provides Python access to the tether_klipper C++ library, including:
-- Thermal control (heaters, sensors, PID)
+- Thermal control (heaters, sensors)
 - Homing and probing
 - Bed leveling / mesh compensation
 - Peripherals (fans, LEDs, filament sensors, pulse counters)
 - TMC UART stepper driver interface
-- G-code executor
+- G-code line parser
 - Printer state machine
 - Config file parser (printer.cfg) and validator
 - Debug flags and diagnostic gate
 - Delta printer kinematics
-- TMC driver configuration
-- Filament load/unload
-- Multi-MCU coordination
-- Skew correction
-- Case light
-- Printer object wrappers (UDS status)
+- JsonValue (UDS/Moonraker protocol type)
+- Peripheral device classes
 """
 
 from ._klipper import (
@@ -41,14 +37,9 @@ from ._klipper import (
     PulseCounter,
     # TMC UART
     TmcUart,
-    # G-code executor
+    # G-code line parser
     GcodeLine,
-    PrinterMotionState,
-    GCodeExecutor,
     parse_gcode_line,
-    # G-code macros
-    GcodeMacro,
-    GcodeMacroRegistry,
     # Printer state machine
     PrinterState,
     PrinterStateMachine,
@@ -59,14 +50,6 @@ from ._klipper import (
     # Debug
     DebugFlag,
     DebugManager,
-    # Advanced objects
-    VirtualSdcard,
-    ShaperType,
-    InputShaperParams,
-    InputShaper,
-    shaper_type_to_string,
-    FirmwareRetractionParams,
-    FirmwareRetraction,
     # JSON value (UDS protocol)
     JsonValue,
     JsonValueType,
@@ -76,19 +59,6 @@ from ._klipper import (
     DeltaGeometry,
     DeltaEndstopAdjust,
     DeltaPrinter,
-    # TMC driver configuration
-    TmcDriverParams,
-    TmcDriverConfig,
-    # Filament loader
-    FilamentLoader,
-    # Multi-MCU coordination
-    SecondaryMcuConfig,
-    MultiMcuManager,
-    # Skew correction
-    SkewParams,
-    SkewCorrection,
-    # Case light
-    CaseLight,
     # Config validator
     ConfigValidationResult,
     ConfigValidator,
@@ -102,27 +72,7 @@ from ._klipper import (
     TrsyncState,
     Trsync,
     HallFilamentSensor,
-    # PrinterObject wrapper classes
-    DigitalOutObject,
-    PWMOutObject,
-    AnalogInObject,
-    SpiObject,
-    I2cObject,
-    EndstopObject,
-    TrsyncObject,
-    HallFilamentSensorObject,
-    PulseCounterObject,
-    NeopixelObject,
-    TmcUartObject,
 )
-
-# Pressure advance is an opt-in feature (TETHER_ENABLE_PRESSURE_ADVANCE).
-# When compiled out, the C++ extension does not export these classes.
-try:
-    from ._klipper import PressureAdvanceParams, PressureAdvance  # noqa: F401
-    _HAS_PRESSURE_ADVANCE = True
-except ImportError:
-    _HAS_PRESSURE_ADVANCE = False
 
 __all__ = [
     "ThermistorParams", "Thermistor", "HeaterPIDParams", "Heater",
@@ -130,30 +80,14 @@ __all__ = [
     "BedMesh",
     "Fan", "LedColor", "Neopixel", "FilamentSensor", "PulseCounter",
     "TmcUart",
-    "GcodeLine", "PrinterMotionState", "GCodeExecutor", "parse_gcode_line",
-    "GcodeMacro", "GcodeMacroRegistry",
+    "GcodeLine", "parse_gcode_line",
     "PrinterState", "PrinterStateMachine", "printer_state_to_string",
     "ConfigSection", "ConfigParser",
     "DebugFlag", "DebugManager",
-    "VirtualSdcard",
-    "ShaperType", "InputShaperParams", "InputShaper", "shaper_type_to_string",
-    "FirmwareRetractionParams", "FirmwareRetraction",
     "JsonValue", "JsonValueType",
     "PrinterObject",
     "DeltaGeometry", "DeltaEndstopAdjust", "DeltaPrinter",
-    "TmcDriverParams", "TmcDriverConfig",
-    "FilamentLoader",
-    "SecondaryMcuConfig", "MultiMcuManager",
-    "SkewParams", "SkewCorrection",
-    "CaseLight",
     "ConfigValidationResult", "ConfigValidator",
     "DigitalOut", "PWMOut", "AnalogIn", "Spi", "I2c",
     "Endstop", "TrsyncState", "Trsync", "HallFilamentSensor",
-    "DigitalOutObject", "PWMOutObject", "AnalogInObject",
-    "SpiObject", "I2cObject",
-    "EndstopObject", "TrsyncObject", "HallFilamentSensorObject",
-    "PulseCounterObject", "NeopixelObject", "TmcUartObject",
 ]
-
-if _HAS_PRESSURE_ADVANCE:
-    __all__ += ["PressureAdvanceParams", "PressureAdvance"]

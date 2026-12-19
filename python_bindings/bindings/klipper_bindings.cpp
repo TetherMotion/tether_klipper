@@ -12,12 +12,13 @@
 #include "tether/klipper/objects/BedLevel.hpp"
 #include "tether/klipper/objects/Peripherals.hpp"
 #include "tether/klipper/objects/TmcUart.hpp"
-#include "tether/klipper/klippy/GCodeExecutor.hpp"
-#include "tether/klipper/klippy/AdvancedObjects.hpp"
-#include "tether/klipper/klippy/PrinterObjects.hpp"
+#include "tether/klipper/klippy/GCodeParser.hpp"
+#include "tether/klipper/klippy/JsonValue.hpp"
+#include "tether/klipper/klippy/PrinterObject.hpp"
 #include "tether/klipper/klippy/PrinterStateMachine.hpp"
 #include "tether/klipper/config/ConfigParser.hpp"
 #include "tether/klipper/debug/Debug.hpp"
+#include "tether/kinematics/DeltaPrinter.hpp"
 
 namespace py = pybind11;
 using namespace tether::klipper::objects;
@@ -25,9 +26,7 @@ using namespace tether::klipper::klippy;
 using namespace tether::klipper::config;
 using namespace tether::klipper::debug;
 namespace objects = tether::klipper::objects;
-// Delta printer types live in tether::kinematics (pulled in via
-// klippy/AdvancedObjects.hpp); previously reached unqualified through
-// the KlippyInstance.hpp include chain.
+// Delta printer types live in tether::kinematics.
 using tether::kinematics::DeltaEndstopAdjust;
 using tether::kinematics::DeltaGeometry;
 using tether::kinematics::DeltaPrinter;
@@ -188,35 +187,6 @@ PYBIND11_MODULE(_klipper, m) {
     // ----------------------------------------------------------------
     // G-code executor
     // ----------------------------------------------------------------
-    py::class_<GcodeLine>(m, "GcodeLine")
-        .def_readonly("code", &GcodeLine::code)
-        .def_readonly("comment", &GcodeLine::comment)
-        .def("has", &GcodeLine::has)
-        .def("get", &GcodeLine::get, py::arg("key"), py::arg("default_val") = 0.0);
-
-    m.def("parse_gcode_line", &parseGcodeLine);
-
-    py::class_<PrinterMotionState>(m, "PrinterMotionState")
-        .def(py::init<>())
-        .def_property("absolute_coordinates",
-                       &PrinterMotionState::absoluteCoordinates,
-                       &PrinterMotionState::setAbsoluteCoordinates)
-        .def_readwrite("absolute_extrude", &PrinterMotionState::absoluteExtrude)
-        .def_readwrite("feedrate", &PrinterMotionState::feedrate)
-        .def_readwrite("homed_axes", &PrinterMotionState::homedAxes);
-
-    py::class_<GCodeExecutor, std::shared_ptr<GCodeExecutor>>(m, "GCodeExecutor")
-        .def(py::init<GcodeCallbacks, PrinterMotionState*>(),
-             py::arg("callbacks"), py::arg("state") = nullptr)
-        .def("execute", &GCodeExecutor::execute)
-        .def("execute_line", &GCodeExecutor::executeLine)
-        .def_property_readonly("state", [](const GCodeExecutor& e) {
-            return e.state();
-        });
-
-    // ----------------------------------------------------------------
-    // Printer state machine
-    // ----------------------------------------------------------------
     py::enum_<PrinterState>(m, "PrinterState")
         .value("Startup", PrinterState::Startup)
         .value("Ready", PrinterState::Ready)
@@ -236,6 +206,18 @@ PYBIND11_MODULE(_klipper, m) {
         .def("is_terminal", &PrinterStateMachine::isTerminal);
 
     m.def("printer_state_to_string", &printerStateToString);
+
+    // ----------------------------------------------------------------
+    // G-code line parser
+    // ----------------------------------------------------------------
+
+    py::class_<GcodeLine>(m, "GcodeLine")
+        .def_readonly("code", &GcodeLine::code)
+        .def_readonly("comment", &GcodeLine::comment)
+        .def("has", &GcodeLine::has)
+        .def("get", &GcodeLine::get, py::arg("key"), py::arg("default_val") = 0.0);
+
+    m.def("parse_gcode_line", &parseGcodeLine);
 
     // ----------------------------------------------------------------
     // Config parser
@@ -283,106 +265,6 @@ PYBIND11_MODULE(_klipper, m) {
         .def("log", &DebugManager::log)
         .def("set_log_callback", &DebugManager::setLogCallback);
 
-    // ----------------------------------------------------------------
-    // Advanced objects
-    // ----------------------------------------------------------------
-
-    // Virtual SD card
-    py::class_<VirtualSdcard, std::shared_ptr<VirtualSdcard>>(m, "VirtualSdcard")
-        .def(py::init<std::string>())
-        .def("list_files", &VirtualSdcard::listFiles)
-        .def("select_file", &VirtualSdcard::selectFile)
-        .def("start_print", &VirtualSdcard::startPrint)
-        .def("pause_print", &VirtualSdcard::pausePrint)
-        .def("resume_print", &VirtualSdcard::resumePrint)
-        .def("cancel_print", &VirtualSdcard::cancelPrint)
-        .def("read_chunk", &VirtualSdcard::readChunk,
-             py::arg("max_lines") = 32)
-        .def("reset_position", &VirtualSdcard::resetPosition)
-        .def("seek", &VirtualSdcard::seek)
-        .def_property_readonly("is_active", &VirtualSdcard::isActive)
-        .def_property_readonly("is_paused", &VirtualSdcard::isPaused)
-        .def_property_readonly("file_path", &VirtualSdcard::filePath)
-        .def_property_readonly("file_size", &VirtualSdcard::fileSize)
-        .def_property_readonly("file_position", &VirtualSdcard::filePosition)
-        .def_property_readonly("progress", &VirtualSdcard::progress);
-
-    // Pressure advance
-#if TETHER_ENABLE_PRESSURE_ADVANCE
-    py::class_<PressureAdvanceParams>(m, "PressureAdvanceParams")
-        .def(py::init<>())
-        .def_readwrite("pressure_advance", &PressureAdvanceParams::pressureAdvance)
-        .def_readwrite("smooth_time", &PressureAdvanceParams::smoothTime);
-
-    py::class_<PressureAdvance, std::shared_ptr<PressureAdvance>>(m, "PressureAdvance")
-        .def(py::init<PressureAdvanceParams>())
-        .def("set_params", &PressureAdvance::setParams)
-        .def("set_enabled", &PressureAdvance::setEnabled)
-        .def("is_enabled", &PressureAdvance::isEnabled)
-        .def("is_active", &PressureAdvance::isActive)
-        .def("compute_extrusion", &PressureAdvance::computeExtrusion)
-        .def("smooth_extrusion_rate", &PressureAdvance::smoothExtrusionRate)
-        .def("reset", &PressureAdvance::reset);
-#endif
-
-    // Input shaper
-    py::enum_<ShaperType>(m, "ShaperType")
-        .value("None", ShaperType::None)
-        .value("ZV", ShaperType::ZV)
-        .value("ZVD", ShaperType::ZVD)
-        .value("MZV", ShaperType::MZV)
-        .value("EI", ShaperType::EI)
-        .value("DampedEI", ShaperType::DampedEI);
-
-    py::class_<InputShaperParams>(m, "InputShaperParams")
-        .def(py::init<>())
-        .def_readwrite("type", &InputShaperParams::type)
-        .def_readwrite("freq", &InputShaperParams::freq)
-        .def_readwrite("damping", &InputShaperParams::damping);
-
-    py::class_<InputShaper, std::shared_ptr<InputShaper>>(m, "InputShaper")
-        .def(py::init<InputShaperParams>())
-        .def("set_params", &InputShaper::setParams)
-        .def("is_active", &InputShaper::isActive)
-        .def("shape_acceleration", &InputShaper::shapeAcceleration)
-        .def("shaping_delay", &InputShaper::shapingDelay);
-
-    m.def("shaper_type_to_string", &shaperTypeToString);
-
-    // Firmware retraction
-    py::class_<FirmwareRetractionParams>(m, "FirmwareRetractionParams")
-        .def(py::init<>())
-        .def_readwrite("retract_length", &FirmwareRetractionParams::retractLength)
-        .def_readwrite("retract_speed", &FirmwareRetractionParams::retractSpeed)
-        .def_readwrite("unretract_length", &FirmwareRetractionParams::unretractLength)
-        .def_readwrite("unretract_speed", &FirmwareRetractionParams::unretractSpeed)
-        .def_readwrite("z_hop", &FirmwareRetractionParams::zHop);
-
-    py::class_<FirmwareRetraction, std::shared_ptr<FirmwareRetraction>>(m, "FirmwareRetraction")
-        .def(py::init<FirmwareRetractionParams>())
-        .def("set_params", &FirmwareRetraction::setParams)
-        .def("retract", &FirmwareRetraction::retract)
-        .def("unretract", &FirmwareRetraction::unretract)
-        .def("is_retracted", &FirmwareRetraction::isRetracted)
-        .def("z_hop", &FirmwareRetraction::zHop);
-
-    // G-code macros
-    py::class_<GcodeMacro>(m, "GcodeMacro")
-        .def(py::init<>())
-        .def_readwrite("name", &GcodeMacro::name)
-        .def_readwrite("gcode", &GcodeMacro::gcode)
-        .def_readwrite("description", &GcodeMacro::description);
-
-    py::class_<GcodeMacroRegistry, std::shared_ptr<GcodeMacroRegistry>>(m, "GcodeMacroRegistry")
-        .def(py::init<>())
-        .def("register_macro", &GcodeMacroRegistry::registerMacro)
-        .def("unregister_macro", &GcodeMacroRegistry::unregisterMacro)
-        .def("has_macro", &GcodeMacroRegistry::hasMacro)
-        .def("list_macros", &GcodeMacroRegistry::listMacros)
-        .def("expand_macro", &GcodeMacroRegistry::expandMacro);
-
-    // ----------------------------------------------------------------
-    // JsonValue (needed for PrinterObject status() returns)
     // ----------------------------------------------------------------
     py::enum_<JsonValue::Type>(m, "JsonValueType")
         .value("Null", JsonValue::Type::Null)
@@ -459,124 +341,6 @@ PYBIND11_MODULE(_klipper, m) {
             py::arg("x"), py::arg("y"), py::arg("z"))
         .def("inverse_actuator_kinematics", &DeltaPrinter::inverseActuatorKinematics,
             py::arg("tower_a"), py::arg("tower_b"), py::arg("tower_c"));
-
-    // ----------------------------------------------------------------
-    // TMC driver configuration (M907-M914)
-    // ----------------------------------------------------------------
-    py::class_<TmcDriverParams>(m, "TmcDriverParams",
-        "TMC driver parameters for a single axis.")
-        .def(py::init<>())
-        .def_readwrite("run_current", &TmcDriverParams::runCurrent)
-        .def_readwrite("hold_current", &TmcDriverParams::holdCurrent)
-        .def_readwrite("stealth_chop", &TmcDriverParams::stealthChop)
-        .def_readwrite("spread_threshold", &TmcDriverParams::spreadThreshold)
-        .def_readwrite("bump_sensitivity", &TmcDriverParams::bumpSensitivity)
-        .def_readwrite("diag_pin", &TmcDriverParams::diagPin);
-
-    py::class_<TmcDriverConfig, std::shared_ptr<TmcDriverConfig>>(m, "TmcDriverConfig",
-        "TMC driver configuration manager (M907-M914).")
-        .def(py::init<>())
-        .def("set_run_current", &TmcDriverConfig::setRunCurrent)
-        .def("set_hold_current", &TmcDriverConfig::setHoldCurrent)
-        .def("set_stealth_chop", &TmcDriverConfig::setStealthChop)
-        .def("set_spread_threshold", &TmcDriverConfig::setSpreadThreshold)
-        .def("set_bump_sensitivity", &TmcDriverConfig::setBumpSensitivity)
-        .def("set_diag_pin", &TmcDriverConfig::setDiagPin)
-        .def("params", &TmcDriverConfig::params,
-            py::return_value_policy::reference)
-        .def("axes", &TmcDriverConfig::axes);
-
-    // ----------------------------------------------------------------
-    // Filament loader (M701-M708)
-    // ----------------------------------------------------------------
-    py::class_<FilamentLoader, std::shared_ptr<FilamentLoader>>(m, "FilamentLoader",
-        "Filament load/unload state and operations (M701-M708).")
-        .def(py::init<>())
-        .def("set_load_callback", &FilamentLoader::setLoadCallback)
-        .def("set_unload_callback", &FilamentLoader::setUnloadCallback)
-        .def("set_purge_callback", &FilamentLoader::setPurgeCallback)
-        .def("set_retract_callback", &FilamentLoader::setRetractCallback)
-        .def("load_filament", &FilamentLoader::loadFilament)
-        .def("unload_filament", &FilamentLoader::unloadFilament)
-        .def("load_to_tool", &FilamentLoader::loadToTool)
-        .def("unload_from_tool", &FilamentLoader::unloadFromTool)
-        .def("purge", &FilamentLoader::purge)
-        .def("retract", &FilamentLoader::retract)
-        .def("set_sensor_state", &FilamentLoader::setSensorState)
-        .def("report_sensor_state", &FilamentLoader::reportSensorState)
-        .def("is_loaded", &FilamentLoader::isLoaded)
-        .def("set_load_length", &FilamentLoader::setLoadLength)
-        .def("set_tool_load_length", &FilamentLoader::setToolLoadLength)
-        .def("set_load_speed", &FilamentLoader::setLoadSpeed)
-        .def("set_purge_length", &FilamentLoader::setPurgeLength)
-        .def("set_purge_speed", &FilamentLoader::setPurgeSpeed)
-        .def("set_retract_length", &FilamentLoader::setRetractLength)
-        .def("set_retract_speed", &FilamentLoader::setRetractSpeed);
-
-    // ----------------------------------------------------------------
-    // Multi-MCU coordination (M860-M876)
-    // ----------------------------------------------------------------
-    py::class_<SecondaryMcuConfig>(m, "SecondaryMcuConfig",
-        "Secondary MCU configuration.")
-        .def(py::init<>())
-        .def_readwrite("id", &SecondaryMcuConfig::id)
-        .def_readwrite("serial_path", &SecondaryMcuConfig::serialPath)
-        .def_readwrite("baud_rate", &SecondaryMcuConfig::baudRate)
-        .def_readwrite("enabled", &SecondaryMcuConfig::enabled)
-        .def_readwrite("clock_freq", &SecondaryMcuConfig::clockFreq)
-        .def_readwrite("connected", &SecondaryMcuConfig::connected)
-        .def_readwrite("firmware_version", &SecondaryMcuConfig::firmwareVersion)
-        .def_readwrite("bytes_read", &SecondaryMcuConfig::bytesRead)
-        .def_readwrite("bytes_write", &SecondaryMcuConfig::bytesWrite)
-        .def_readwrite("retransmits", &SecondaryMcuConfig::retransmits);
-
-    py::class_<MultiMcuManager, std::shared_ptr<MultiMcuManager>>(m, "MultiMcuManager",
-        "Multi-MCU coordination manager (M860-M876).")
-        .def(py::init<>())
-        .def("set_serial_path", &MultiMcuManager::setSerialPath)
-        .def("set_baud_rate", &MultiMcuManager::setBaudRate)
-        .def("set_enabled", &MultiMcuManager::setEnabled)
-        .def("set_clock_freq", &MultiMcuManager::setClockFreq)
-        .def("get_status", &MultiMcuManager::getStatus)
-        .def("update_stats", &MultiMcuManager::updateStats)
-        .def("set_firmware_version", &MultiMcuManager::setFirmwareVersion)
-        .def("mcu_ids", &MultiMcuManager::mcuIds)
-        .def("get_mcu", [](const MultiMcuManager& mgr, int id) {
-            const auto* mcu = mgr.getMcu(id);
-            return mcu ? std::optional<SecondaryMcuConfig>(*mcu)
-                       : std::optional<SecondaryMcuConfig>();
-        }, py::arg("id"));
-
-    // ----------------------------------------------------------------
-    // Skew correction (M852)
-    // ----------------------------------------------------------------
-    py::class_<SkewParams>(m, "SkewParams",
-        "Skew correction parameters.")
-        .def(py::init<>())
-        .def_readwrite("xy", &SkewParams::xy)
-        .def_readwrite("xz", &SkewParams::xz)
-        .def_readwrite("yz", &SkewParams::yz);
-
-    py::class_<SkewCorrection, std::shared_ptr<SkewCorrection>>(m, "SkewCorrection",
-        "Skew correction manager (M852).")
-        .def(py::init<>())
-        .def("set_params", &SkewCorrection::setParams)
-        .def_property_readonly("params", &SkewCorrection::params,
-            py::return_value_policy::reference)
-        .def("correct", &SkewCorrection::correct,
-            py::arg("x"), py::arg("y"), py::arg("z"))
-        .def("is_active", &SkewCorrection::isActive);
-
-    // ----------------------------------------------------------------
-    // Case light (M355)
-    // ----------------------------------------------------------------
-    py::class_<CaseLight, std::shared_ptr<CaseLight>>(m, "CaseLight",
-        "Case light controller (M355).")
-        .def(py::init<>())
-        .def("set_state", &CaseLight::setState,
-            py::arg("on"), py::arg("brightness"))
-        .def_property_readonly("is_on", &CaseLight::isOn)
-        .def_property_readonly("brightness", &CaseLight::brightness);
 
     // ----------------------------------------------------------------
     // Config validator
@@ -697,73 +461,4 @@ PYBIND11_MODULE(_klipper, m) {
             py::arg("nominal") = 1.75, py::arg("tolerance") = 0.1)
         .def_property_readonly("oid", &objects::HallFilamentSensor::oid);
 
-    // ----------------------------------------------------------------
-    // PrinterObject wrapper classes
-    // ----------------------------------------------------------------
-    py::class_<DigitalOutObject, PrinterObject, std::shared_ptr<DigitalOutObject>>(
-        m, "DigitalOutObject",
-        "Digital output pin printer object (UDS wrapper).")
-        .def(py::init<std::shared_ptr<objects::DigitalOut>, std::string>(),
-             py::arg("dev"), py::arg("name") = "output_pin");
-
-    py::class_<PWMOutObject, PrinterObject, std::shared_ptr<PWMOutObject>>(
-        m, "PWMOutObject",
-        "PWM output pin printer object (UDS wrapper).")
-        .def(py::init<std::shared_ptr<objects::PWMOut>, std::string>(),
-             py::arg("dev"), py::arg("name") = "pwm_tool");
-
-    py::class_<AnalogInObject, PrinterObject, std::shared_ptr<AnalogInObject>>(
-        m, "AnalogInObject",
-        "Analog input printer object (UDS wrapper).")
-        .def(py::init<std::shared_ptr<objects::AnalogIn>, std::string>(),
-             py::arg("dev"), py::arg("name") = "analog_pin");
-
-    py::class_<SpiObject, PrinterObject, std::shared_ptr<SpiObject>>(
-        m, "SpiObject",
-        "SPI bus printer object (UDS wrapper).")
-        .def(py::init<std::shared_ptr<objects::Spi>, std::string>(),
-             py::arg("dev"), py::arg("name") = "spi_bus");
-
-    py::class_<I2cObject, PrinterObject, std::shared_ptr<I2cObject>>(
-        m, "I2cObject",
-        "I2C bus printer object (UDS wrapper).")
-        .def(py::init<std::shared_ptr<objects::I2c>, std::string>(),
-             py::arg("dev"), py::arg("name") = "i2c_bus");
-
-    py::class_<EndstopObject, PrinterObject, std::shared_ptr<EndstopObject>>(
-        m, "EndstopObject",
-        "Endstop printer object (UDS wrapper).")
-        .def(py::init<std::shared_ptr<objects::Endstop>, std::string>(),
-             py::arg("dev"), py::arg("name"));
-
-    py::class_<TrsyncObject, PrinterObject, std::shared_ptr<TrsyncObject>>(
-        m, "TrsyncObject",
-        "TRsync printer object (UDS wrapper).")
-        .def(py::init<std::shared_ptr<objects::Trsync>, std::string>(),
-             py::arg("dev"), py::arg("name") = "trsync");
-
-    py::class_<HallFilamentSensorObject, PrinterObject,
-               std::shared_ptr<HallFilamentSensorObject>>(
-        m, "HallFilamentSensorObject",
-        "Hall filament sensor printer object (UDS wrapper).")
-        .def(py::init<std::shared_ptr<objects::HallFilamentSensor>, std::string>(),
-             py::arg("dev"), py::arg("name") = "hall_filament_sensor");
-
-    py::class_<PulseCounterObject, PrinterObject, std::shared_ptr<PulseCounterObject>>(
-        m, "PulseCounterObject",
-        "Pulse counter printer object (UDS wrapper).")
-        .def(py::init<std::shared_ptr<objects::PulseCounter>, std::string>(),
-             py::arg("dev"), py::arg("name") = "pulse_counter");
-
-    py::class_<NeopixelObject, PrinterObject, std::shared_ptr<NeopixelObject>>(
-        m, "NeopixelObject",
-        "Neopixel printer object (UDS wrapper).")
-        .def(py::init<std::shared_ptr<objects::Neopixel>, std::string>(),
-             py::arg("dev"), py::arg("name") = "neopixel");
-
-    py::class_<TmcUartObject, PrinterObject, std::shared_ptr<TmcUartObject>>(
-        m, "TmcUartObject",
-        "TMC UART printer object (UDS wrapper).")
-        .def(py::init<std::shared_ptr<objects::TmcUart>, std::string>(),
-             py::arg("dev"), py::arg("name") = "tmc_uart");
 }

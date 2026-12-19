@@ -53,84 +53,6 @@ class TestDeltaPrinter(unittest.TestCase):
         self.assertAlmostEqual(back[2], z, places=2)
 
 
-class TestTmcDriverConfig(unittest.TestCase):
-    """TMC driver configuration."""
-
-    def test_create_and_set_params(self):
-        cfg = klipper.TmcDriverConfig()
-        cfg.set_run_current("x", 1.2)
-        cfg.set_hold_current("x", 0.8)
-        p = cfg.params("x")
-        self.assertAlmostEqual(p.run_current, 1.2, places=2)
-        self.assertAlmostEqual(p.hold_current, 0.8, places=2)
-
-
-class TestFilamentLoader(unittest.TestCase):
-    """FilamentLoader M701-M708 commands."""
-
-    def test_load_unload_callbacks(self):
-        fl = klipper.FilamentLoader()
-        loaded = {"value": False}
-        unloaded = {"value": False}
-
-        def on_load(speed, length, extra):
-            loaded["value"] = True
-
-        def on_unload(speed, length, extra):
-            unloaded["value"] = True
-
-        fl.set_load_callback(on_load)
-        fl.set_unload_callback(on_unload)
-        fl.load_filament(100)  # load 100mm
-        fl.unload_filament(100)  # unload 100mm
-        self.assertTrue(loaded["value"])
-        self.assertTrue(unloaded["value"])
-
-
-class TestMultiMcuManager(unittest.TestCase):
-    """Multi-MCU coordination."""
-
-    def test_default_no_mcus(self):
-        mgr = klipper.MultiMcuManager()
-        self.assertEqual(len(mgr.mcu_ids()), 0)
-
-
-class TestSkewCorrection(unittest.TestCase):
-    """Skew correction."""
-
-    def test_default_params(self):
-        sc = klipper.SkewCorrection()
-        p = sc.params
-        self.assertAlmostEqual(p.xy, 0.0, places=4)
-        self.assertAlmostEqual(p.xz, 0.0, places=4)
-        self.assertAlmostEqual(p.yz, 0.0, places=4)
-
-    def test_set_params(self):
-        sc = klipper.SkewCorrection()
-        p = klipper.SkewParams()
-        p.xy = 0.01
-        p.xz = 0.02
-        p.yz = 0.03
-        sc.set_params(p)
-        p2 = sc.params
-        self.assertAlmostEqual(p2.xy, 0.01, places=4)
-        self.assertAlmostEqual(p2.xz, 0.02, places=4)
-        self.assertAlmostEqual(p2.yz, 0.03, places=4)
-
-
-class TestCaseLight(unittest.TestCase):
-    """CaseLight peripheral."""
-
-    def test_default_state(self):
-        cl = klipper.CaseLight()
-        self.assertFalse(cl.is_on)
-
-    def test_set_state(self):
-        cl = klipper.CaseLight()
-        cl.set_state(True, 0.5)
-        self.assertTrue(cl.is_on)
-
-
 class TestConfigValidator(unittest.TestCase):
     """Config validation."""
 
@@ -246,24 +168,6 @@ class TestJsonValue(unittest.TestCase):
         v = klipper.JsonValue("test")
         s = v.dump()
         self.assertIn("test", s)
-
-
-class TestFirmwareRetraction(unittest.TestCase):
-    """FirmwareRetraction params."""
-
-    def test_set_and_retract(self):
-        params = klipper.FirmwareRetractionParams()
-        params.retract_length = 3.0
-        params.retract_speed = 35.0
-        params.unretract_length = 0.0
-        params.unretract_speed = 15.0
-        params.z_hop = 0.4
-        fr = klipper.FirmwareRetraction(params)
-        self.assertFalse(fr.is_retracted())
-        fr.retract()
-        self.assertTrue(fr.is_retracted())
-        fr.unretract()
-        self.assertFalse(fr.is_retracted())
 
 
 class TestThermistor(unittest.TestCase):

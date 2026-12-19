@@ -4,7 +4,7 @@
  */
 
 #include "tether/klipper/klippy/KlippyServer.hpp"
-#include "tether/klipper/klippy/AdvancedObjects.hpp"
+#include "tether/klipper/klippy/JsonValue.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -119,21 +119,11 @@ std::map<std::string, JsonValue> VirtualSdcardObject::status(
         if (fields.empty() || std::find(fields.begin(), fields.end(), name) != fields.end())
             result[name] = std::move(val);
     };
-    if (sd_) {
-        // Delegate to the real VirtualSdcard
-        addField("progress", JsonValue(sd_->progress()));
-        addField("is_active", JsonValue(sd_->isActive()));
-        addField("file_path", JsonValue(sd_->filePath()));
-        addField("file_size", JsonValue(static_cast<int64_t>(sd_->fileSize())));
-        addField("file_position", JsonValue(static_cast<int64_t>(sd_->filePosition())));
-    } else {
-        // Fallback to manual state
-        addField("progress", JsonValue(progress_));
-        addField("is_active", JsonValue(isActive_));
-        addField("file_path", JsonValue(filePath_));
-        addField("file_size", JsonValue(static_cast<int64_t>(fileSize_)));
-        addField("file_position", JsonValue(static_cast<int64_t>(filePosition_)));
-    }
+    addField("progress", JsonValue(progress_));
+    addField("is_active", JsonValue(isActive_));
+    addField("file_path", JsonValue(filePath_));
+    addField("file_size", JsonValue(static_cast<int64_t>(fileSize_)));
+    addField("file_position", JsonValue(static_cast<int64_t>(filePosition_)));
     return result;
 }
 

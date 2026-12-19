@@ -4,7 +4,7 @@
  *        flow-adaptive heater compensation.
  *
  * @details
- * KlippyInstance never runs heater loops itself (the application calls
+ * The host never runs heater loops inside the motion path (the application calls
  * Heater::control() / FlowAdaptiveHeaterController::compute()), so the
  * heater compensation needs a way to learn the current extrusion flow
  * without coupling to the dispatcher. This small thread-unsafe-by-design

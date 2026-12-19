@@ -3,7 +3,7 @@
  * @brief Interface for KlipperDevice (extracted for layer separation and testability).
  *
  * @details
- * This interface allows the klippy layer (KlippyInstance) to depend on an
+ * This interface allows the klippy/host layer to depend on an
  * abstraction rather than the concrete KlipperDevice implementation. This
  * breaks the direct dependency from klippy -> device and enables mocking
  * the device in tests.
@@ -21,7 +21,7 @@ namespace tether::klipper::device {
 /**
  * @brief Interface for the Klipper device's motion-related operations.
  *
- * This interface exposes only the methods that KlippyInstance needs to call
+ * This interface exposes only the methods that host-side code needs to call
  * on the device. The full KlipperDevice class implements this interface
  * plus many more methods used internally by the device layer.
  */

@@ -77,8 +77,10 @@ threading model, and performance characteristics.
 
 ### Key Layers (top to bottom)
 
-1. **KlippyInstance** — Top-level orchestrator (header-only)
-2. **KlippyServer** — Business logic: endpoints, state, data stores (transport-agnostic)
+1. **host::Printer / HostInstance** — Production host: loads printer.cfg,
+   wires modules, runs the `Reactor` loop, owns `GCodeDispatch` + `get_status()`
+2. **KlippyServer + KlippyServerHost2** — Moonraker service layer; the
+   bridge mirrors host2 state into the server object registry (temporary)
 3. **KlippyUdsServer** — Thin UDS transport (delegates to KlippyServer)
 4. **KlippyHttpServer** — Thin HTTP/WebSocket transport for Mainsail/Fluidd (delegates to KlippyServer)
 5. **KlippyHost** — MCU communication client
@@ -290,14 +292,12 @@ See `docs/extrusion/DeconvolutionControllers.md` and
 
 ### Klipper integration
 
-- **Config**: `[extruder]` keys `deconvolution_controller`, `deconvolution_enabled`,
-  `deconvolution_lambda`, `lti_pad_to_power_of_two`, `overlap_add_block_size`,
-  `overlap_add_overlap_ratio`, `arx_na`, `arx_nb`, `state_space_state_dim`,
-  `state_space_input_dim`, `state_space_output_dim`
-- **G-code**: `SET_DECONVOLUTION_CONTROLLER ENABLE=1 CONTROLLER=lti_freq LAMBDA=0.001`
-- **Status object**: `deconvolution` exposes `controller`, `enabled`, `lambda`
-- **Accessors**: `KlippyInstance::ltiDeconvolver()`, `overlapAddDeconvolver()`,
-  `arxInverseFilter()`, `stateSpaceEstimator()`, `applyDeconvolutionSettings()`
+Not yet ported to host2. The facade-era integration
+(`KlippyInstance::ltiDeconvolver()` etc., `[extruder]` `deconvolution_*`
+keys, `SET_DECONVOLUTION_CONTROLLER`, `deconvolution` status object) was
+removed with `KlippyInstance`; the controllers themselves live in Tether
+`include/tether/control/extrusion/`. Re-integration should target a host2
+extruder module — see issue tracker for parity work.
 
 ## Klipper↔Modbus bridge
 

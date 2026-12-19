@@ -168,21 +168,13 @@ private:
 };
 
 /**
- * @brief The virtual_sdcard printer object.
+ * @brief The virtual_sdcard printer object (stub mode).
  *
- * Wraps a VirtualSdcard instance and exposes its status via UDS.
- * If no VirtualSdcard is provided, falls back to manual setters.
+ * Exposes virtual-sdcard status via UDS through manual setters; the
+ * host2 stack feeds real state through Host2StatusObject adapters.
  */
 class VirtualSdcardObject : public PrinterObject {
 public:
-    /**
-     * @brief Construct with a VirtualSdcard backend.
-     * @param sd  Shared virtual-sd implementation backing this object.
-     */
-    explicit VirtualSdcardObject(std::shared_ptr<class VirtualSdcard> sd)
-        : sd_(std::move(sd)) {}
-
-    /**@brief Construct as a standalone stub (manual setters). */
     VirtualSdcardObject() = default;
 
     std::string name() const override { return "virtual_sdcard"; }
@@ -195,7 +187,7 @@ public:
                 "file_size"};
     }
 
-    // Manual setters (for stub mode when no VirtualSdcard is wired)
+    // Manual setters
     void setProgress(double p) { progress_ = p; }
     void setActive(bool a) { isActive_ = a; }
     void setFilePath(const std::string& p) { filePath_ = p; }
@@ -203,8 +195,6 @@ public:
     void setFilePosition(size_t p) { filePosition_ = p; }
 
 private:
-    std::shared_ptr<class VirtualSdcard> sd_;
-    // Fallback state (used when sd_ is null)
     double progress_ = 0.0;
     bool isActive_ = false;
     std::string filePath_;

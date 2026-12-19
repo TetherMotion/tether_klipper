@@ -16,7 +16,8 @@
  */
 
 #include "tether/klipper/klippy/KlippyServer.hpp"
-#include "tether/klipper/klippy/AdvancedObjects.hpp"
+#include "tether/klipper/klippy/JsonValue.hpp"
+#include "tether/klipper/klippy/BedMeshPrinterObject.hpp"
 
 #include <algorithm>
 #include <map>

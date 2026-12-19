@@ -12,8 +12,8 @@
  *     -> MotionTranslator<4> -> std::vector<AxisStepSequence>
  *     -> sendCallback (typically KlippyHost::sendStepSequences)
  *
- * This is the missing link between KlippyInstance (the host emulator / object
- * model) and KlippyHost + KlipperDevice (the protocol + motion execution).
+ * This is the missing link between the host2 printer object model and
+ * KlippyHost + KlipperDevice (the protocol + motion execution).
  *
  * Usage:
  * @code
@@ -27,7 +27,7 @@
  *   disp.setSendCallback([&](const auto& seqs){ return host.sendStepSequences(seqs); });
  *   disp.setClockProvider([&](){ return host.clockSync().mcuClockNow(); });
  *   disp.setKinematicsTransform(kt);
- *   // Wire into KlippyInstance:
+ *   // Wire into the host2 g-code move path:
  *   cb.move = [&](double x,double y,double z,double e,double s){ disp.move(x,y,z,e,s); };
  * @endcode
  */

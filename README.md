@@ -13,10 +13,11 @@ and the native HTTP/WebSocket server for Mainsail/Fluidd frontends.
 - **Printer objects** — the full klippy object model: heaters, fans,
   extruders, bed mesh/leveling, probes, TMC drivers, LEDs, input shaper,
   firmware retraction, virtual sdcard, g-code macros, and more
-- **G-code execution** — parser, executor, macro expansion, extended commands
-- **klippy host emulation** — `KlippyInstance`, `KlippyHost`, `Reactor`,
-  module ports; runs against `SimulatedMcu` or real Klipper MCU firmware
-  (incl. the host2 serial/UDS bridge work)
+- **G-code execution** — `GCodeDispatch` coroutine dispatcher, macro
+  expansion, extended commands
+- **klippy host emulation** — host2 `Printer`/`HostInstance`/`Reactor`
+  stack running against `SimulatedMcu` or real Klipper MCU firmware
+  (serial/PTY/file transports)
 - **Servers** — `KlippyServer` (transport-agnostic business logic),
   `KlippyUdsServer` (Moonraker-compatible UDS), `KlippyHttpServer`
   (Drogon HTTP/WebSocket, 120+ endpoints)

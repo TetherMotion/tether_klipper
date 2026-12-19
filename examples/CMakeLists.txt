@@ -14,7 +14,7 @@ foreach(exe IN ITEMS
         klipper_posdrive_sim
         klipper_clock_sync
         klipper_gpio_pwm
-        klipper_klippy_instance
+        klipper_host2_demo
         klipper_thermal_control
         klipper_multi_mcu
         klipper_gcode_commands

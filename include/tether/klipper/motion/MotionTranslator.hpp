@@ -34,7 +34,6 @@
 #include "tether/motion_planner/FeedforwardLaw.hpp"
 
 #if TETHER_ENABLE_PRESSURE_ADVANCE
-#include "tether/klipper/klippy/PressureAdvance.hpp"
 #include "tether/control/extrusion/ExtrusionPressureModels.hpp"
 #include "tether/control/extrusion/PressureFlowLut.hpp"
 #include "tether/motion_planner/analytical/extrusion/AnalyticalExtrusionTypes.hpp"

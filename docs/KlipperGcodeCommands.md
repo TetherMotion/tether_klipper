@@ -355,10 +355,10 @@ Feature Limitations Relative to Main Tether Parser
 
 Tether ships two G-code interpreters:
 
-1. **Klipper G-code executor** (``tether::klipper::klippy::GCodeExecutor``) —
-   a lightweight parser designed for 3D printer control via Moonraker
-   frontends. It supports the standard RepRap/Klipper G/M command set plus
-   50+ Klipper extended commands (``SET_*``, ``BED_MESH_*``, etc.).
+1. **Klipper host g-code dispatch** (``tether::klipper::host::GCodeDispatch``) —
+   the host2 coroutine dispatcher that executes the standard RepRap/Klipper
+   G/M command set plus 50+ Klipper extended commands (``SET_*``,
+   ``BED_MESH_*``, etc.) on the reactor.
 2. **Tether RS274/NGC interpreter** (``tether::gcode::GCodeInterpreter``) — a
    full LinuxCNC-compatible interpreter with control flow, variables,
    expressions, tool compensation, and canned cycles.

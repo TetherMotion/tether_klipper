@@ -1,236 +1,161 @@
 # Klipper Module Architecture
 
 This document describes the architecture of the `tether_klipper` component,
-which implements a Klipper-compatible firmware emulation layer for Tether.
+which implements a Klipper-compatible host for Tether.
 
-## Module Dependency Diagram
+## Production topology
+
+The production path is **host2-native**: a `tether::klipper::host::Printer`
+loads `printer.cfg`, wires MCU transports and host modules, and runs the
+`Reactor` event loop.  Two service surfaces sit on top:
+
+- `tether::klipper::http::KlippyHttpServer` — Moonraker-compatible HTTP +
+  WebSocket API (Mainsail/Fluidd), served directly from host2 state.
+- `klippy::KlippyServer` / `KlippyServerHost2` — the legacy UDS + service
+  layer.  `KlippyServer` is printer-agnostic (objects registry, file roots,
+  job history, auth); `KlippyServerHost2` is a **temporary bridge** that
+  mirrors host2 `get_status()` snapshots into the server's object registry
+  and routes gcode/print-control endpoints through host2 `GCodeDispatch`.
+  It exists only so the full Moonraker surface keeps working while the
+  HTTP-native path matures; new work should target `KlippyHttpServer`.
+
+The legacy `KlippyInstance` facade (header-only orchestrator that owned a
+`GCodeExecutor`, `PrinterObjectRegistry`, `KlippyState` and the whole
+`PrinterObjects*` object graph) has been **removed**.  What remains in
+`include/tether/klipper/klippy/` is the service/Moonraker layer
+(`KlippyServer*`, `KlippyUdsServer*`, `JsonValue`, `PrinterObject` SPI,
+`PrinterState(Machine)`, `GCodeParser`, `MultiMcuManager`) plus a few
+standalone helpers (`FileSystemProvider`, `GCodeExportBridge`,
+`BedMeshPrinterObject`).
+
+## Module dependency diagram
 
 ```
-                          ┌──────────────────────────────────┐
-                          │         KlippyInstance           │
-                          │  (top-level orchestrator)        │
-                          │                                  │
-                          │  ┌──────────┐  ┌──────────────┐  │
-                          │  │KlippyHost│  │KlippyUdsServer│  │
-                          │  │(MCU comm)│  │  (JSON-RPC)  │  │
-                          │  └────┬─────┘  └──────┬───────┘  │
-                          │       │               │          │
-                          │  ┌────▼─────┐  ┌──────▼───────┐  │
-                          │  │  Motion  │  │   Printer    │  │
-                          │  │Translator│  │ObjectRegistry│  │
-                          │  └────┬─────┘  └──────────────┘  │
-                          │       │                          │
-                          │  ┌────▼─────────────────────┐     │
-                          │  │   IGlipperDevice (iface)  │     │
-                          │  └────────┬────────────────┘     │
-                          └───────────┼──────────────────────┘
-                                      │
-                          ┌───────────▼──────────────────┐
-                          │      KlipperDevice            │
-                          │  (protocol + peripherals)     │
-                          │                               │
-                          │  ┌─────────┐  ┌────────────┐  │
-                          │  │DataDict │  │CommandTable│  │
-                          │  └─────────┘  └────────────┘  │
-                          │  ┌─────────┐  ┌────────────┐  │
-                          │  │McuClock │  │StepScheduler│ │
-                          │  └─────────┘  └────────────┘  │
-                          └───────────┬──────────────────┘
-                                      │
-                          ┌───────────▼──────────────────┐
-                          │   IByteStreamTransport        │
-                          │  ┌────────┐ ┌──────────────┐  │
-                          │  │ Loopback│ │   Pipe       │  │
-                          │  │Transport│ │  Transport   │  │
-                          │  └────────┘ └──────────────┘  │
-                          └───────────────────────────────┘
+        ┌────────────────────────────────────────────┐
+        │           KlippyHttpServer (http/)         │  Moonraker HTTP/WS
+        │         served from host2 get_status()     │
+        └─────────────────────┬──────────────────────┘
+                              │
+   ┌──────────────────────────┼───────────────────────────┐
+   │            KlippyServer + KlippyServerHost2          │  UDS/Moonraker bridge
+   │   (objects registry ⇐ mirrored host2 snapshots)     │
+   └──────────────────────────┬───────────────────────────┘
+                              │
+        ┌─────────────────────▼──────────────────────┐
+        │      host::Printer / HostInstance           │  production host
+        │   config load → modules → Reactor loop      │
+        │   GCodeDispatch, get_status, gcode/script   │
+        └───────┬───────────────────────┬────────────┘
+                │                       │
+     ┌──────────▼──────────┐   ┌────────▼───────────────┐
+     │  host modules       │   │  MCU transports        │
+     │  (kinematics,       │   │  (serial, CAN, file,   │
+     │   toolhead, heaters,│   │   simulated, PTY)      │
+     │   bed mesh, probes…)│   └────────┬───────────────┘
+     └─────────────────────┘            │
+                          ┌─────────────▼──────────────┐
+                          │  KlipperDevice / protocol  │  MCU-side protocol
+                          │  (data dict, command       │  handler + step
+                          │   blocks, VLQ, CRC16)      │  generation
+                          └────────────────────────────┘
 ```
 
-### Layer Dependencies (top to bottom)
+### Layer dependencies (top to bottom)
 
-1. **KlippyInstance** — Top-level orchestrator. Wires together all
-   subsystems. Depends on `IKlipperDevice` (interface), not the concrete
-   `KlipperDevice`.
-2. **KlippyHost** — MCU communication client. Connects to a device,
-   downloads the data dictionary, syncs the clock, and sends commands.
-3. **KlippyUdsServer** — Unix domain socket JSON-RPC server. Exposes
-   Moonraker-compatible endpoints for external clients.
-4. **MotionTranslator** — Converts Tether `MotionPlan` into Klipper
-   `queue_step` command sequences. Has no dependency on the klippy layer.
-5. **KlipperDevice** — Device-side protocol handler. Serves the data
-   dictionary, processes command blocks, and executes motion.
-6. **Transport** — Byte-stream transport abstraction (loopback, pipe, TCP).
+1. **host::Printer / HostInstance** — top-level orchestrator. Loads the
+   config (`host/ConfigFile`, `ConfigWrapper`), registers modules
+   (`host/AllModules` + per-module files), and runs the `Reactor` loop.
+   Owns `GCodeDispatch` for `gcode/script` and the `get_status()` object
+   tree consumed by both HTTP and the UDS bridge.
+2. **KlippyServerHost2** — temporary bridge attaching host2 state to the
+   klippy service layer (see header doc for the full contract).
+3. **KlippyServer / KlippyUdsServer** — Moonraker-oriented service layer.
+   Printer-agnostic; all printer state arrives through registered
+   `klippy::PrinterObject` adapters or the host2 bridge.
+4. **KlipperDevice** — device-side protocol handler serving the data
+   dictionary, command blocks and step generation to MCUs.
+5. **Transport** — byte-stream abstraction (serial, pipe, file, PTY,
+   loopback for tests).
 
-### Key Interface Boundaries
+### Key interface boundaries
 
-- `IKlipperDevice` — Abstract interface for the device's motion operations
-  (`start`, `pump`, `advanceClock`, `registerStepper`, `enableStepperMotion`).
-  Allows `KlippyInstance` to depend on an abstraction rather than the concrete
-  `KlipperDevice` implementation.
+- `klippy::PrinterObject` — SPI for objects exposed via UDS `objects/*`.
+  Host2 objects are adapted through `Host2StatusObject`; builtin objects
+  (webhooks, gcode_move, toolhead, configfile, pause_resume,
+  virtual_sdcard, display_status) live in `PrinterObjectsBuiltin.hpp`.
+- `klippy::JsonValue` — Moonraker/UDS protocol JSON type (~1400 uses in
+  the service layer). Not a general JSON library.
+- `host::Reactor` — single-threaded event loop; all host2 callbacks and
+  timers run on it. UDS/HTTP endpoints post work back via
+  `Reactor::post`.
 
-- `IByteStreamTransport` — Abstract transport interface. Allows the host and
-  device to communicate over any byte-stream medium (loopback for testing,
-  pipe for subprocess, TCP for network).
-
-- `MotionBlockSink` — Abstract sink for motion blocks. Allows the device to
-  feed reconstructed motion data to any consumer.
-
-## Threading Model
+## Threading model
 
 ```
 ┌─────────────────────────────────────────────────────┐
-│                   Main Thread                        │
-│                                                      │
-│  KlippyInstance::pump()  ◄── called periodically     │
-│    ├── KlippyHost::pump()     (MCU communication)    │
-│    ├── KlipperDevice::pump()  (device event loop)    │
-│    └── MotionTranslator::translate()                 │
-│                                                      │
+│              Reactor thread (host2)                  │
+│   Printer event loop: transports, timers, gcode     │
+│   dispatch, get_status snapshots                     │
 ├─────────────────────────────────────────────────────┤
-│              UDS Event Thread                        │
-│                                                      │
-│  KlippyUdsServer::eventLoop()  ◄── runs continuously │
-│    ├── accept() new client connections               │
-│    ├── read() JSON-RPC requests                      │
-│    ├── dispatch to endpoint handlers                 │
-│    └── write() JSON-RPC responses                    │
-│                                                      │
+│              UDS event thread                        │
+│   KlippyUdsServer: accept/read/dispatch/write        │
+│   (recursive_mutex guards server state)              │
 ├─────────────────────────────────────────────────────┤
-│         Step Scheduler Thread (optional)             │
-│                                                      │
-│  StepScheduler::tick()  ◄── timer-driven             │
-│    └── fires step callbacks at scheduled clock times │
-│                                                      │
+│              HTTP/Drogon threads                     │
+│   KlippyHttpServer: Moonraker REST + WebSocket       │
 └─────────────────────────────────────────────────────┘
 ```
 
-### Thread Safety
+- **Reactor** is single-threaded; all host2 objects are only touched from
+  it. Cross-thread access goes through `Reactor::post` or the
+  `KlippyServerHost2` alive-guarded callbacks.
+- **KlippyUdsServer** uses `std::recursive_mutex`; endpoint handlers may
+  call back into server methods.
+- **KlippyServerHost2** status reads happen on the calling (UDS/HTTP)
+  thread — the same cross-thread read profile the old facade objects had.
+  Actions that touch host2 coroutines are posted to the reactor.
 
-- **KlippyUdsServer** uses a `std::recursive_mutex` to protect internal
-  state. Endpoint handlers are called with the mutex held. The event loop
-  acquires the mutex for each iteration.
+## Performance characteristics
 
-- **KlippyInstance** is NOT thread-safe. All methods must be called from
-  the same thread (typically the main thread). The UDS server runs on its
-  own thread and communicates with the instance via the mutex-protected
-  `PrinterObjectRegistry`.
+- **Protocol**: VLQ-encoded message blocks, CRC-16 CCITT. Data-dictionary
+  and command-table lookups are `O(log n)`.
+- **host2 gcode dispatch**: coroutine-based; long-running commands
+  (homing, mesh calibration) yield on the reactor.
+- **UDS server**: hand-written JSON parser/serializer, single-threaded
+  `poll()` loop, ~64KB read buffer per client.
+- **HTTP server**: Drogon; JSON via glaze.
 
-- **KlipperDevice** is NOT thread-safe. All methods must be called from
-  the same thread. The optional `StepScheduler` runs on the calling thread
-  (not a separate thread) when `tickStepScheduler()` is called.
+## Key design decisions
 
-- **KlippyHost** is NOT thread-safe. All methods must be called from the
-  same thread as the owning `KlippyInstance`.
+### 1. host2 is the production path
 
-### Concurrency Guidelines
+`host::Printer` + `Reactor` is the only supported runtime. The
+`KlippyInstance` facade was removed once `KlippyServerHost2` could mirror
+host2 state into the Moonraker service layer — no second object graph
+exists anymore.
 
-1. Call `KlippyInstance::pump()` from the main thread periodically.
-2. The UDS server manages its own thread; do not call UDS methods directly
-   from the main thread.
-3. If using the `StepScheduler`, call `tickStepScheduler()` from the main
-   thread (it uses `std::chrono::steady_clock` for timing).
-4. Use `KlippyInstance::waitStepScheduler()` to block until all scheduled
-   steps complete (with optional timeout).
+### 2. KlippyServerHost2 is a temporary bridge
 
-## Performance Characteristics
+It exists to keep the full Moonraker surface (UDS objects/*, file
+endpoints, job queue, users) working while `KlippyHttpServer` coverage
+catches up. New endpoints should be implemented host2-natively in the
+HTTP layer; the bridge should shrink, not grow.
 
-### Protocol Layer
+### 3. Printer-agnostic service layer
 
-- **MessageBlock encoding**: O(n) where n = content length. CRC-16 CCITT
-  is computed over header + content. Typical block size: 5-64 bytes.
-- **VLQ encoding**: O(1) per parameter. Average 2-3 bytes per parameter.
-- **DataDictionary lookup**: O(log n) via `std::map` (n = number of
-  commands, typically 20-50).
-- **CommandTable dispatch**: O(log n) via `std::map` (n = number of
-  registered handlers, typically 30-100).
+`KlippyServer` never sees `host::Printer`. It consumes `PrinterObject`
+status snapshots and gcode callbacks — which is what made the facade
+removal possible without touching the endpoint code.
 
-### Transport Layer
+### 4. Single-threaded reactor
 
-- **LoopbackTransport**: In-memory ring buffer. O(1) read/write.
-  No system calls. Used for testing.
-- **PipeTransport**: OS pipe. O(n) read/write. One syscall per operation.
-  Used for subprocess communication.
-- **TcpTransport**: TCP socket. O(n) read/write. One syscall per operation.
-  Used for network communication.
+All host2 state mutations happen on the reactor thread. This avoids
+locking in the hot path; cross-thread service calls are marshalled
+through posted callbacks with an alive-flag guard so the bridge can be
+torn down in any order.
 
-### Motion Layer
+### 5. VLQ + CRC16 wire protocol
 
-- **MotionTranslator**: O(s * a) where s = number of samples and
-  a = number of axes. Each sample produces one `StepCommand` per axis.
-  Typical: 1000 samples * 4 axes = 4000 commands per move.
-- **StepScheduler**: O(n log n) for scheduling n steps. Uses a priority
-  queue (min-heap) ordered by clock time. Real-time execution via
-  `std::chrono::steady_clock` with microsecond precision.
-- **MotionReconstructor**: O(n) for reconstructing n step commands into
-  a trajectory. Used for analysis only (not real-time).
-
-### UDS Server
-
-- **JSON parsing**: O(n) where n = input length. Hand-written recursive
-  descent parser. No external dependency.
-- **JSON serialization**: O(n) where n = value tree size.
-- **Endpoint dispatch**: O(log n) via `std::map` (n = number of endpoints,
-  typically 30-80).
-- **Client handling**: Single-threaded event loop using `poll()`.
-  Supports up to ~100 concurrent clients. Each client has a 64KB
-  read buffer.
-
-### Memory Usage
-
-- **KlippyInstance**: ~500KB base, plus ~1KB per registered printer object.
-- **KlipperDevice**: ~100KB base, plus ~100 bytes per peripheral OID.
-- **KlippyUdsServer**: ~50KB base, plus ~64KB per connected client.
-- **MotionTranslator**: ~10KB base, plus ~100 bytes per pending command.
-- **DataDictionary**: ~5KB for a typical 30-command dictionary.
-
-### Latency
-
-- **MCU command round-trip**: ~1ms (loopback), ~5ms (pipe), ~10ms (TCP).
-  Dominated by transport latency.
-- **UDS request handling**: ~0.1ms for simple endpoints, ~1ms for endpoints
-  that trigger G-code execution.
-- **Clock sync**: ~10ms for 5 samples (converges in 3-5 samples).
-- **Step execution**: ~10us per step (StepScheduler, real-time).
-
-## Key Design Decisions
-
-### 1. Header-Only KlippyInstance
-
-`KlippyInstance` is implemented entirely in a header file. This was chosen
-to allow inlining of the hot-path `pump()` method, which is called
-thousands of times per second. The trade-off is longer compile times.
-
-### 2. Recursive Mutex in UDS Server
-
-The UDS server uses `std::recursive_mutex` because endpoint handlers may
-call back into server methods (e.g., to query printer state). This allows
-handlers to be written without worrying about deadlock, at the cost of
-slightly reduced performance compared to a non-recursive mutex.
-
-### 3. Interface Extraction (IKlipperDevice)
-
-`KlipperDevice` implements `IKlipperDevice` to break the dependency from
-the klippy layer to the device layer. `KlippyInstance` holds a
-`std::unique_ptr<IKlipperDevice>` and exposes `IKlipperDevice*` to callers.
-This allows mocking the device in tests and swapping implementations.
-
-### 4. Separate Config Header
-
-`KlipperDeviceConfig` is extracted to a separate header
-(`KlipperDeviceConfig.hpp`) so that clients can construct a config without
-including the full `KlipperDevice.hpp` (which pulls in the protocol,
-clock, and motion headers).
-
-### 5. VLQ Encoding for Wire Protocol
-
-The Klipper wire protocol uses variable-length quantity (VLQ) encoding
-for message IDs and parameters. This minimizes wire overhead for small
-values (common case) while supporting the full 10-bit message ID range
-and 32-bit parameter values.
-
-### 6. Single-Threaded Device Pump
-
-The device event loop (`pump()`) is single-threaded and non-blocking.
-It reads available data from the transport, parses complete blocks,
-dispatches commands, and sends acks. This avoids the complexity of
-multi-threaded protocol handling while maintaining responsiveness.
+Unchanged from upstream Klipper: variable-length quantities minimize
+wire overhead; CRC-16 CCITT detects corruption. MCU-facing behavior is
+parity-tested against `dependencies/reference/klipper`.

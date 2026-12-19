@@ -12,20 +12,21 @@
  *   6. Demonstrate clock sync between primary and secondary MCUs.
  */
 
-#include "tether/klipper/klippy/AdvancedObjects.hpp"
+#include "tether/klipper/clock/MultiMcuSync.hpp"
 #include "tether/klipper/clock/McuClock.hpp"
 #include "tether/klipper/clock/ClockSync.hpp"
+#include "tether/klipper/klippy/MultiMcuManager.hpp"
 
 #include <cstdio>
 #include <chrono>
 #include <memory>
 
-using namespace tether::klipper::klippy;
+
 using namespace tether::klipper::clock;
 
 int main() {
     // 1. Create a MultiMcuManager
-    MultiMcuManager mgr;
+    tether::klipper::klippy::MultiMcuManager mgr;
     std::printf("MultiMcuManager created\n");
 
     // 2. Register secondary MCUs with serial paths and baud rates

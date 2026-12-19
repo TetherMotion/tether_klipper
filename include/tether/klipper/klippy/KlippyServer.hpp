@@ -185,7 +185,7 @@ public:
 
     // ------------------------------------------------------------------
     // External handler callbacks (set by the host integration layer:
-    // KlippyInstance callbacks or KlippyServerHost2)
+    // KlippyServerHost2 or a custom backend)
     // ------------------------------------------------------------------
 
     void setGcodeScriptHandler(std::function<void(const std::string&)> handler);
