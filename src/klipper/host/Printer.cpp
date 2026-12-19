@@ -381,6 +381,8 @@ void Printer::setRolloverInfo(const std::string& name,
         rolloverInfo_[name] = *info;
     else
         rolloverInfo_.erase(name);
+    if (rolloverForwarder_)
+        rolloverForwarder_(name, info);
     if (log && info && logSink_)
         logSink_(*info);
 }

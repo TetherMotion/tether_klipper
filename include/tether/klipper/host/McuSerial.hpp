@@ -90,6 +90,16 @@ public:
      * Retries transport open every 5s for up to 90s like upstream.
      */
     void connect();
+    /**
+     * @brief Upstream serialhdl.connect_file + msgparser.process_identify
+     *        (decompress=False): klippy debugoutput mode. Installs the data
+     *        dictionary parsed from the raw JSON file bytes and opens the
+     *        (file-backed) transport; no identify handshake, nothing is
+     *        ever read back. Invokes onConnect() on success.
+     * @throws McuError on missing JSON support, dictionary parse failure,
+     *         or transport open failure.
+     */
+    void connectFileOutput(std::string_view dictJson);
     /// Upstream disconnect(): stop pump, close transport, fail waiters.
     void disconnect();
     bool isConnected() const { return connected_; }

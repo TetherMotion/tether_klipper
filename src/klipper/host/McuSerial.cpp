@@ -98,6 +98,33 @@ void McuSerial::startSession()
     sendIdentifyRequest();
 }
 
+void McuSerial::connectFileOutput(std::string_view dictJson)
+{
+    if (disconnecting_)
+        return;
+    connectRequested_ = false;
+    disconnecting_ = false;
+    if (!transport_->open())
+        throw McuError(warnPrefix_ +
+                       "Unable to open debugoutput file");
+#ifdef TETHER_ENABLE_KLIPPER_JSON
+    protocol::DataDictionary dict;
+    if (!dict.fromJson(dictJson))
+        throw McuError(warnPrefix_ +
+                       "Failed to decode data dictionary file");
+    dict_ = std::move(dict);
+    commandTable_ = std::make_unique<protocol::CommandTable>(dict_);
+#else
+    (void)dictJson;
+    throw McuError(warnPrefix_ +
+                   "Data dictionary file requires JSON support");
+#endif
+    identifying_ = false;
+    connected_ = true;
+    if (onConnect_)
+        onConnect_();
+}
+
 void McuSerial::sendIdentifyRequest()
 {
     auto content = identifyClient_.buildRequestContent();

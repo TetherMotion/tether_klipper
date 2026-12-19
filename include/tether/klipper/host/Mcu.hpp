@@ -172,6 +172,7 @@ public:
 private:
     // Event handlers (registered in ctor).
     void onMcuIdentify();       // klippy:mcu_identify -> attach + identify
+    void attachFile();          // debugoutput: connect_file path
     void onConnectEvent();      // klippy:connect -> config state machine
     void onShutdownEvent();     // klippy:shutdown -> emergency_stop
     void onFirmwareRestart();   // klippy:firmware_restart
@@ -185,6 +186,9 @@ private:
 
     // klippy:connect config state machine.
     void connectQueryConfig();
+    /// Upstream MCUConfigHelper._send_get_config — fileoutput returns a
+    /// fixed dummy instead of a wire round trip.
+    void sendGetConfig(ResponseCallback cb);
     void connectConfigReply1(const ResponseParams& params);
     void connectConfigReply2(const ResponseParams& params);
     void finalizeConfig();

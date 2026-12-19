@@ -16,6 +16,7 @@
 #include "tether/klipper/motion/MotionQueuing.hpp"
 #include "tether/utils/Crc.hpp"
 
+#include "tether/klipper/transport/FileTransport.hpp"
 #include "tether/klipper/transport/PipeTransport.hpp"
 
 #include <cerrno>
@@ -23,6 +24,8 @@
 #include <cmath>
 #include <exception>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
@@ -147,7 +150,15 @@ Mcu::Mcu(ConfigWrapper& config, std::shared_ptr<McuClockSync> clocksync,
     // PipeTransport.open() performs the actual open, so construction is
     // side-effect free.
     std::shared_ptr<transport::IByteStreamTransport> transport;
-    if (transportOverride) {
+    // Upstream _attach_file: debugoutput mode routes blocks to a per-MCU
+    // output file ('mcu' -> debugoutput, others -> debugoutput-<name>).
+    const bool fileoutput =
+        printer_->startArgs().debugoutput.has_value();
+    if (fileoutput && !transportOverride) {
+        const std::string& dout = *printer_->startArgs().debugoutput;
+        transport = std::make_shared<transport::FileTransport>(
+            name_ == "mcu" ? dout : dout + "-" + name_);
+    } else if (transportOverride) {
         transport = std::move(transportOverride);
     } else {
         transport::PipeTransportConfig pc;
@@ -227,9 +238,38 @@ void Mcu::connectMcu() { onMcuIdentify(); }
 
 void Mcu::onMcuIdentify()
 {
+    if (isFileoutput()) {
+        // Upstream _mcu_identify -> _attach_file: skips
+        // check_restart_on_attach (that lives in _attach).
+        attachFile();
+        return;
+    }
     // MCURestartHelper.check_restart_on_attach (rpi_usb power probe).
     checkRestartOnAttach();
     serial_->connect();
+}
+
+void Mcu::attachFile()
+{
+    // Upstream MCUConnectHelper._attach_file: per-MCU output file plus
+    // the matching dictionary ('dictionary' for 'mcu',
+    // 'dictionary_<name>' otherwise), fed to serial.connect_file.
+    const StartArgs& args = printer_->startArgs();
+    const std::string dictKey =
+        name_ == "mcu" ? "dictionary" : "dictionary_" + name_;
+    const std::string& dictPath = args[dictKey];
+    if (dictPath.empty())
+        throw McuError("MCU '" + name_ +
+                       "' fileoutput mode requires start_args '" +
+                       dictKey + "'");
+    std::ifstream dfile(dictPath, std::ios::binary);
+    if (!dfile)
+        throw McuError("MCU '" + name_ +
+                       "' unable to open data dictionary '" + dictPath +
+                       "'");
+    const std::string dictData((std::istreambuf_iterator<char>(dfile)),
+                               std::istreambuf_iterator<char>());
+    serial_->connectFileOutput(dictData);
 }
 
 void Mcu::onDisconnectEvent() { serial_->disconnect(); }
@@ -243,8 +283,12 @@ void Mcu::onSerialConnected()
     mcuFreq_ = serial_->getConstantFloat("CLOCK_FREQ");
     statsSumSqBase_ = serial_->getConstantFloat("STATS_SUMSQ_BASE");
 
-    // Clock sync connect (upstream _attach -> clocksync.connect).
-    clocksync_.connect(*serial_);
+    // Clock sync connect — upstream uses clocksync.connect_file in
+    // debugoutput mode (fixed clock estimate, no get_clock queries).
+    if (isFileoutput())
+        clocksync_.connectFile(*serial_);
+    else
+        clocksync_.connect(*serial_);
 
     // MCURestartHelper._mcu_identify.
     if (serial_->dict().lookupCommand("reset"))
@@ -378,8 +422,7 @@ void Mcu::connectQueryConfig()
     // The reply callbacks run inside the serial pump (outside _connect's
     // try block upstream), so route failures through the shared connect
     // error mapping instead of the reactor error handler.
-    serial_->sendWithResponseCb(
-        "get_config", "config",
+    sendGetConfig(
         [this](const ResponseParams& p) {
             try {
                 connectConfigReply1(p);
@@ -387,8 +430,24 @@ void Mcu::connectQueryConfig()
                 reportConnectFailure(*printer_,
                                      std::current_exception());
             }
-        },
-        {}, 5);
+        });
+}
+
+void Mcu::sendGetConfig(ResponseCallback cb)
+{
+    if (isFileoutput()) {
+        // Upstream MCUConfigHelper._send_get_config fileoutput branch:
+        // returns a fixed dummy — no wire round trip, get_config is never
+        // written to the debugoutput file.
+        ResponseParams p;
+        p.items["is_config"] = statusInt(0);
+        p.items["move_count"] = statusInt(500);
+        p.items["crc"] = statusInt(0);
+        cb(p);
+        return;
+    }
+    serial_->sendWithResponseCb("get_config", "config", std::move(cb),
+                                {}, 5);
 }
 
 void Mcu::connectConfigReply1(const ResponseParams& params)
@@ -437,8 +496,7 @@ void Mcu::connectConfigReply1(const ResponseParams& params)
     sendConfigInitCommands(cfgInitCmds);
 
     // Second get_config to confirm.
-    serial_->sendWithResponseCb(
-        "get_config", "config",
+    sendGetConfig(
         [this](const ResponseParams& p) {
             try {
                 connectConfigReply2(p);
@@ -446,8 +504,7 @@ void Mcu::connectConfigReply1(const ResponseParams& params)
                 reportConnectFailure(*printer_,
                                      std::current_exception());
             }
-        },
-        {}, 5);
+        });
 }
 
 void Mcu::sendConfigInitCommands(const std::vector<std::string>& cmds)

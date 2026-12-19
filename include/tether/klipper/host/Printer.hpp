@@ -251,6 +251,15 @@ public:
     void setRolloverInfo(const std::string& name,
                          const std::optional<std::string>& info,
                          bool log = true);
+    /// Upstream bglogger.set_rollover_info forwarding: when set, every
+    /// setRolloverInfo call is mirrored to the callback (e.g. a
+    /// KlippyFileLogger surviving printer restarts).
+    void setRolloverInfoForwarder(
+        std::function<void(const std::string&,
+                           const std::optional<std::string>&)> fn)
+    {
+        rolloverForwarder_ = std::move(fn);
+    }
     void setLogSink(std::function<void(const std::string&)> sink)
     {
         logSink_ = std::move(sink);
@@ -292,6 +301,9 @@ private:
     std::shared_ptr<PrinterConfig> config_;
     ModuleRegistry registry_;
     std::unordered_map<std::string, std::string> rolloverInfo_;
+    std::function<void(const std::string&,
+                       const std::optional<std::string>&)>
+        rolloverForwarder_;
     std::function<void(const std::string&)> logSink_;
 
     // Recursion guard for load_object (upstream relies on Python recursion
