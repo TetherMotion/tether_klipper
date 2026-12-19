@@ -67,9 +67,6 @@ from ._klipper import (
     shaper_type_to_string,
     FirmwareRetractionParams,
     FirmwareRetraction,
-    # KlippyInstance
-    KlippyInstanceConfig,
-    KlippyInstance,
     # JSON value (UDS protocol)
     JsonValue,
     JsonValueType,
@@ -141,7 +138,6 @@ __all__ = [
     "VirtualSdcard",
     "ShaperType", "InputShaperParams", "InputShaper", "shaper_type_to_string",
     "FirmwareRetractionParams", "FirmwareRetraction",
-    "KlippyInstanceConfig", "KlippyInstance",
     "JsonValue", "JsonValueType",
     "PrinterObject",
     "DeltaGeometry", "DeltaEndstopAdjust", "DeltaPrinter",

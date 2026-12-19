@@ -14,7 +14,6 @@
 #include "tether/klipper/objects/TmcUart.hpp"
 #include "tether/klipper/klippy/GCodeExecutor.hpp"
 #include "tether/klipper/klippy/AdvancedObjects.hpp"
-#include "tether/klipper/klippy/KlippyInstance.hpp"
 #include "tether/klipper/klippy/PrinterObjects.hpp"
 #include "tether/klipper/klippy/PrinterStateMachine.hpp"
 #include "tether/klipper/config/ConfigParser.hpp"
@@ -26,6 +25,12 @@ using namespace tether::klipper::klippy;
 using namespace tether::klipper::config;
 using namespace tether::klipper::debug;
 namespace objects = tether::klipper::objects;
+// Delta printer types live in tether::kinematics (pulled in via
+// klippy/AdvancedObjects.hpp); previously reached unqualified through
+// the KlippyInstance.hpp include chain.
+using tether::kinematics::DeltaEndstopAdjust;
+using tether::kinematics::DeltaGeometry;
+using tether::kinematics::DeltaPrinter;
 
 PYBIND11_MODULE(_klipper, m) {
     m.doc() = "Tether Klipper module bindings";
@@ -375,25 +380,6 @@ PYBIND11_MODULE(_klipper, m) {
         .def("has_macro", &GcodeMacroRegistry::hasMacro)
         .def("list_macros", &GcodeMacroRegistry::listMacros)
         .def("expand_macro", &GcodeMacroRegistry::expandMacro);
-
-    // ----------------------------------------------------------------
-    // KlippyInstance
-    // ----------------------------------------------------------------
-    py::class_<KlippyInstanceConfig>(m, "KlippyInstanceConfig")
-        .def(py::init<>())
-        .def_readwrite("sdcard_dir", &KlippyInstanceConfig::sdcardDir)
-        .def_readwrite("min_extrude_temp", &KlippyInstanceConfig::minExtrudeTemp);
-
-    py::class_<KlippyInstance, std::shared_ptr<KlippyInstance>>(m, "KlippyInstance")
-        .def(py::init<KlippyInstanceConfig>())
-        .def("start", &KlippyInstance::start)
-        .def("stop", &KlippyInstance::stop)
-        .def("execute_gcode", &KlippyInstance::executeGcode)
-        .def("register_macro", &KlippyInstance::registerMacro)
-        .def("load_config", &KlippyInstance::loadConfig)
-        .def_property_readonly("server", [](KlippyInstance& i) -> KlippyServer& { return i.server(); }, py::return_value_policy::reference)
-        .def_property_readonly("sdcard", [](KlippyInstance& i) -> VirtualSdcard& { return i.sdcard(); }, py::return_value_policy::reference)
-        .def_property_readonly("macros", [](KlippyInstance& i) -> GcodeMacroRegistry& { return i.macros(); }, py::return_value_policy::reference);
 
     // ----------------------------------------------------------------
     // JsonValue (needed for PrinterObject status() returns)
