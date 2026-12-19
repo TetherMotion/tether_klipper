@@ -200,6 +200,23 @@ void KlipperDevice::enableDefaultCommands() {
                  protocol::ParamValue{static_cast<int32_t>(status)}});
         });
 
+    // stepper_get_position oid=%c — upstream firmware always answers
+    // this query (klippy:connect asks every stepper for its position).
+    // Report the tracked Stepper position; oids without a registered
+    // Stepper report 0 rather than leaving the host's query hanging.
+    onCommand("stepper_get_position oid=%c",
+        [this](const std::vector<protocol::ParamValue>& params) {
+            if (params.empty()) return;
+            uint8_t oid = protocol::clampCast<uint8_t>(params[0].integer);
+            int64_t pos = 0;
+            auto it = steppers_.find(oid);
+            if (it != steppers_.end())
+                pos = it->second->position();
+            sendResponse("stepper_position oid=%c pos=%i",
+                {params[0],
+                 protocol::ParamValue{static_cast<int32_t>(pos)}});
+        });
+
     // shutdown — enter shutdown state.
     onCommand("shutdown",
         [this](const std::vector<protocol::ParamValue>&) {
