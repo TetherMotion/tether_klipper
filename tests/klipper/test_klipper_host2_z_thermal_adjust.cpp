@@ -124,7 +124,7 @@ struct Fixture {
             });
 
         // Same load order as the exclude_object MoveFixture.
-        ConfigWrapper toolheadCfg = f.section("toolhead");
+        ConfigWrapper toolheadCfg = f.section("printer");
         toolhead_ = std::make_shared<ToolHead>(toolheadCfg);
         printer->addObject("toolhead", toolhead_);
         ConfigWrapper root = f.rootSection();

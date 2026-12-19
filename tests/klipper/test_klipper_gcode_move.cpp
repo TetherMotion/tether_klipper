@@ -116,7 +116,7 @@ std::string cartesianConfig(bool withExtruder = true)
     std::string cfg =
         std::string(
             "[mcu]\nserial = /tmp/klipper_gcode_move_test\n\n"
-            "[toolhead]\n"
+            "[printer]\n"
             "kinematics = cartesian\n"
             "max_velocity = 100\n"
             "max_accel = 1000\n"
@@ -213,7 +213,7 @@ struct GmFixture {
     ConfigWrapper rootSection()
     {
         return ConfigWrapper(printer.get(), &fileconfig_, tracking_,
-                             "");
+                             "printer");
     }
 
     void ready() { printer->sendEvent("klippy:ready"); }

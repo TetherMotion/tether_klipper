@@ -104,7 +104,7 @@ std::string baseConfig(const std::string& shaperSection)
 {
     return std::string(
                "[mcu]\nserial = /tmp/klipper_is_test\n\n"
-               "[toolhead]\n"
+               "[printer]\n"
                "kinematics = cartesian\n"
                "max_velocity = 100\n"
                "max_accel = 1000\n"
@@ -150,7 +150,7 @@ struct IsFixture {
            .addResponse("starting");
         mcu_->serial().dict() = kcfg.build();
 
-        ConfigWrapper thCfg = section("toolhead");
+        ConfigWrapper thCfg = section("printer");
         auto th = std::make_shared<ToolHead>(thCfg);
         printer->addObject("toolhead", th);
         toolhead_ = th;
@@ -185,7 +185,7 @@ struct IsFixture {
     ConfigWrapper rootSection()
     {
         return ConfigWrapper(printer.get(), &fileconfig_, tracking_,
-                             "");
+                             "printer");
     }
 
     ConfigWrapper section(const std::string& name)

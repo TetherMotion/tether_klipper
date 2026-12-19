@@ -99,7 +99,7 @@ TEST(PrinterModules, SingletonModuleLoad) {
     Fixture f;
     ConfigFile fc = ConfigFileReader::buildFileconfig("[bed_mesh]\nx=1\n", "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper config(nullptr, &fc, tracking, "");
+    ConfigWrapper config(nullptr, &fc, tracking, "printer");
 
     f.printer.moduleRegistry().registerModule(
         "bed_mesh", ModuleKind::Singleton,
@@ -118,7 +118,7 @@ TEST(PrinterModules, PrefixModuleLoad) {
     ConfigFile fc = ConfigFileReader::buildFileconfig(
         "[output_pin fan]\npin = PA1\n", "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper config(nullptr, &fc, tracking, "");
+    ConfigWrapper config(nullptr, &fc, tracking, "printer");
 
     // Register both factories; prefix used for suffixed section.
     f.printer.moduleRegistry().registerModule(
@@ -139,7 +139,7 @@ TEST(PrinterModules, MissingModuleDefaultAndError) {
     Fixture f;
     ConfigFile fc = ConfigFileReader::buildFileconfig("[nosuch x]\n", "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper config(nullptr, &fc, tracking, "");
+    ConfigWrapper config(nullptr, &fc, tracking, "printer");
 
     EXPECT_THROW(f.printer.loadObject(config, "nosuch x"), ConfigError);
     // default=None -> nullptr, no throw.
@@ -152,7 +152,7 @@ TEST(PrinterModules, RecursiveLoadIsControlledError) {
     Fixture f;
     ConfigFile fc = ConfigFileReader::buildFileconfig("[loop a]\n", "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper config(nullptr, &fc, tracking, "");
+    ConfigWrapper config(nullptr, &fc, tracking, "printer");
 
     f.printer.moduleRegistry().registerModule(
         "loop", ModuleKind::PrefixRequired, ModuleRegistry::Factory{},

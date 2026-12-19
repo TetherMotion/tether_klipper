@@ -64,11 +64,12 @@ std::string bridgeConfigText()
         "max_z_accel = 100\n"
         "square_corner_velocity = 5\n";
     return std::string("[printer]\nkinematics = cartesian\n\n[mcu]\n") +
-           "serial = /tmp/klipper_host_server_test\n\n[toolhead]\n" +
+           "serial = /tmp/klipper_host_server_test\n\n[printer]\n" +
            toolheadParams + "\n" +
            stepperSection('x', 0) + stepperSection('y', 2) +
            stepperSection('z', 4) +
-           "\n[print_stats]\n\n[pause_resume]\n\n[respond]\n\n"
+           "\n[print_stats]\n\n[pause_resume]\n\n[display_status]\n\n"
+           "[respond]\n\n"
            "[bed_mesh]\n"
            "mesh_min = 10,10\n"
            "mesh_max = 190,190\n"
@@ -210,8 +211,9 @@ TEST(KlippyServerHost2Bridge, ObjectsMirroredAndQueryable) {
     KlippyServerHost2 bridge(server, env.inst->printer());
 
     // objects/list mirrors the host2 get_status set in registration
-    // order.  display_status is a host2 default module (toolhead loads
-    // it unconditionally); virtual_sdcard stays section-driven.
+    // order.  display_status is section-driven upstream; the config
+    // above carries an explicit [display_status] section.
+    // virtual_sdcard stays section-driven.
     const auto objs = server.listObjects();
     for (const char* expected :
          {"toolhead", "gcode_move", "webhooks", "print_stats",

@@ -210,7 +210,7 @@ struct Fixture {
     /// Load a module section through the module registry.
     std::shared_ptr<PrinterObject> load(const std::string& section)
     {
-        ConfigWrapper root(&printer, &fileconfig_, tracking_, "");
+        ConfigWrapper root(&printer, &fileconfig_, tracking_, "printer");
         return printer.loadObject(root, section);
     }
 

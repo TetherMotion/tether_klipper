@@ -126,7 +126,7 @@ TEST(AdvancedProbeHelpers, LookupZEndstopConfig)
         "[carriage b]\naxis = z\n",
         "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper root(nullptr, &fc, tracking, "");
+    ConfigWrapper root(nullptr, &fc, tracking, "printer");
 
     // stepper_z wins over carriage sections.
     auto cfg = lookupZEndstopConfig(root);
@@ -141,7 +141,7 @@ TEST(AdvancedProbeHelpers, LookupZEndstopConfigCarriage)
         "[carriage b]\naxis = z\n",
         "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper root(nullptr, &fc, tracking, "");
+    ConfigWrapper root(nullptr, &fc, tracking, "printer");
 
     auto cfg = lookupZEndstopConfig(root);
     ASSERT_TRUE(cfg.has_value());
@@ -153,7 +153,7 @@ TEST(AdvancedProbeHelpers, LookupZEndstopConfigNone)
     ConfigFile fc = ConfigFileReader::buildFileconfig(
         "[carriage a]\naxis = x\n", "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper root(nullptr, &fc, tracking, "");
+    ConfigWrapper root(nullptr, &fc, tracking, "printer");
     EXPECT_FALSE(lookupZEndstopConfig(root).has_value());
 }
 

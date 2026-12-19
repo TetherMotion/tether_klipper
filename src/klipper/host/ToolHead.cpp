@@ -768,25 +768,23 @@ void addPrinterObjectsToolhead(ConfigWrapper& config)
     Printer* printer = config.getPrinter();
     if (!printer)
         return;
-    ConfigWrapper thConfig = config.getSection("toolhead");
-    printer->addObject("toolhead",
-                       std::make_shared<ToolHead>(thConfig));
+    // Upstream toolhead.add_printer_objects: the root wrapper is bound
+    // to the [printer] section, so ToolHead reads kinematics, velocity
+    // limits, and related motion settings directly from it.
+    printer->addObject("toolhead", std::make_shared<ToolHead>(config));
     registerToolHeadCommands(printer);
     // Upstream toolhead.add_printer_objects: kinematics.extruder
     // loads [extruder]/[extruderN] sections before the default modules.
     addPrinterObjectsExtruder(config);
     // Upstream default modules (toolhead.add_printer_objects). Modules
     // whose tickets have not landed yet are skipped via hasModule.
+    // aio_executor, print_stats, pause_resume, display_status, and
+    // exclude_object are NOT unconditional upstream: they are created by
+    // explicit config sections or lazily by their consumers
+    // (virtual_sdcard, filament sensors, display, [exclude_object]).
     static const char* kDefaultModules[] = {
         "gcode_move", "homing", "idle_timeout", "statistics",
-        "manual_probe", "tuning_tower", "garbage_collection",
-        // KLIPPY-037 print-lifecycle modules.  Upstream loads these via
-        // config sections only; Tether treats them as core defaults so
-        // Moonraker-facing objects (print_stats, pause_resume,
-        // display_status) exist whenever the modules are registered.
-        // virtual_sdcard stays section-driven ([virtual_sdcard] path=...).
-        "aio_executor", "print_stats", "pause_resume", "display_status",
-        "exclude_object"};
+        "manual_probe", "tuning_tower", "garbage_collection"};
     for (const char* name : kDefaultModules) {
         if (printer->moduleRegistry().hasModule(name))
             printer->loadObject(config, name);

@@ -66,7 +66,7 @@ struct Fixture {
     {
         ConfigFile fc = ConfigFileReader::buildFileconfig(cfgText, "test");
         auto tracking = std::make_shared<ConfigAccessTracking>();
-        ConfigWrapper root(&printer, &fc, tracking, "");
+        ConfigWrapper root(&printer, &fc, tracking, "printer");
         return printer.loadObject(root, section);
     }
 

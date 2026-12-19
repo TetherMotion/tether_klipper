@@ -40,7 +40,7 @@ namespace {
 std::string config()
 {
     return "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-           "[toolhead]\n"
+           "[printer]\n"
            "kinematics = cartesian\n"
            "max_velocity = 200\n"
            "max_accel = 2000\n"
@@ -370,7 +370,7 @@ struct MoveFixture {
 
         // Same load order as the filament fixtures: toolhead, default
         // modules, [extruder], then the test object — all pre-connect.
-        ConfigWrapper toolheadCfg = f.section("toolhead");
+        ConfigWrapper toolheadCfg = f.section("printer");
         toolhead_ = std::make_shared<ToolHead>(toolheadCfg);
         printer->addObject("toolhead", toolhead_);
         ConfigWrapper root = f.rootSection();
@@ -524,7 +524,7 @@ struct TuningFixture {
         // Same load order as MoveFixture; tuning_tower joins the
         // toolhead default modules (upstream loads it after the
         // extruder objects, before klippy:connect).
-        ConfigWrapper toolheadCfg = f.section("toolhead");
+        ConfigWrapper toolheadCfg = f.section("printer");
         toolhead_ = std::make_shared<ToolHead>(toolheadCfg);
         printer->addObject("toolhead", toolhead_);
         ConfigWrapper root = f.rootSection();

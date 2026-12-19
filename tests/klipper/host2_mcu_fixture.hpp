@@ -106,7 +106,7 @@ std::string cartesianConfig()
 {
     return std::string(
                "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-               "[toolhead]\n"
+               "[printer]\n"
                "kinematics = cartesian\n"
                "max_velocity = 200\n"
                "max_accel = 2000\n"
@@ -253,7 +253,7 @@ struct HomingFixture {
     ConfigWrapper rootSection()
     {
         return ConfigWrapper(printer.get(), &fileconfig_, tracking_,
-                             "");
+                             "printer");
     }
 
     ConfigWrapper section(const std::string& name)
@@ -265,7 +265,7 @@ struct HomingFixture {
     std::shared_ptr<ToolHead> makeToolHead(
         std::initializer_list<const char*> extraObjects = {})
     {
-        ConfigWrapper cfg = section("toolhead");
+        ConfigWrapper cfg = section("printer");
         auto th = std::make_shared<ToolHead>(cfg);
         printer->addObject("toolhead", th);
         // Upstream toolhead.add_printer_objects loads the default

@@ -36,7 +36,7 @@ namespace {
 std::string toolheadSection(const std::string& kinematics)
 {
     return "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-           "[toolhead]\n"
+           "[printer]\n"
            "kinematics = " + kinematics + "\n"
            "max_velocity = 200\n"
            "max_accel = 2000\n"
@@ -332,7 +332,7 @@ TEST(KinematicsHost2, DeltaForwardAtCenter)
     };
     std::string cfg =
         "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-        "[toolhead]\n"
+        "[printer]\n"
         "kinematics = delta\n"
         "max_velocity = 200\n"
         "max_accel = 2000\n"
@@ -379,7 +379,7 @@ TEST(KinematicsHost2, PolarForwardConvertsBedAngleAndArmRadius)
     };
     std::string cfg =
         "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-        "[toolhead]\n"
+        "[printer]\n"
         "kinematics = polar\n"
         "max_velocity = 200\n"
         "max_accel = 2000\n" +
@@ -423,7 +423,7 @@ TEST(KinematicsHost2, WinchForwardTrilateratesFromAnchorDistances)
     };
     std::string cfg =
         "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-        "[toolhead]\n"
+        "[printer]\n"
         "kinematics = winch\n"
         "max_velocity = 200\n"
         "max_accel = 2000\n" +
@@ -474,7 +474,7 @@ TEST(KinematicsHost2, RotaryDeltaForwardAtCenterIsSymmetric)
     };
     std::string cfg =
         "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-        "[toolhead]\n"
+        "[printer]\n"
         "kinematics = rotary_delta\n"
         "max_velocity = 200\n"
         "max_accel = 2000\n"
@@ -522,7 +522,7 @@ TEST(KinematicsHost2, DeltesianForwardUsesPillarArms)
     };
     std::string cfg =
         "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-        "[toolhead]\n"
+        "[printer]\n"
         "kinematics = deltesian\n"
         "max_velocity = 200\n"
         "max_accel = 2000\n" +
@@ -597,7 +597,7 @@ TEST(KinematicsHost2, DeltaHomeHomesAllTowersTogether)
     };
     std::string cfg =
         "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-        "[toolhead]\n"
+        "[printer]\n"
         "kinematics = delta\n"
         "max_velocity = 200\n"
         "max_accel = 2000\n"
@@ -638,7 +638,7 @@ TEST(KinematicsHost2, WinchHomeSetsHomedPositionWithoutMoving)
     };
     std::string cfg =
         "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-        "[toolhead]\n"
+        "[printer]\n"
         "kinematics = winch\n"
         "max_velocity = 200\n"
         "max_accel = 2000\n" +
@@ -681,7 +681,7 @@ TEST(KinematicsHost2, PolarHomeHomesXyAndZTogether)
     };
     std::string cfg =
         "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-        "[toolhead]\n"
+        "[printer]\n"
         "kinematics = polar\n"
         "max_velocity = 200\n"
         "max_accel = 2000\n" +

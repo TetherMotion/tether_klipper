@@ -480,7 +480,7 @@ inline void printStatusValue(const host::StatusValue& v, int indent)
     }
 }
 
-/// [mcu] + [printer] + [toolhead] header shared by simBaseConfig and
+/// [mcu] + [printer] header shared by simBaseConfig and
 /// configs that need extra sections (multi-Z slaves, leveling modules).
 inline std::string simConfigHeader()
 {
@@ -489,9 +489,6 @@ inline std::string simConfigHeader()
         "serial = /tmp/tether_sim_printer\n"
         "\n"
         "[printer]\n"
-        "kinematics = cartesian\n"
-        "\n"
-        "[toolhead]\n"
         "kinematics = cartesian\n"
         "max_velocity = 200\n"
         "max_accel = 2000\n"

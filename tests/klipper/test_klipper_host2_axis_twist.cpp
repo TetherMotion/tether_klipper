@@ -49,7 +49,7 @@ struct MathFixture {
         ConfigFile fc =
             ConfigFileReader::buildFileconfig(cfgText, "test.cfg");
         auto tracking = std::make_shared<ConfigAccessTracking>();
-        ConfigWrapper root(printer.get(), &fc, tracking, "");
+        ConfigWrapper root(printer.get(), &fc, tracking, "printer");
         auto obj = printer->loadObject(root, "axis_twist_compensation");
         held_.push_back(obj);
         return dynamic_cast<AxisTwistCompensation*>(obj.get());
@@ -210,7 +210,7 @@ std::string axisTwistConfig(const std::string& extra = "")
     return std::string(
                "[printer]\nkinematics = cartesian\n\n"
                "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-               "[toolhead]\n"
+               "[printer]\n"
                "kinematics = cartesian\n"
                "max_velocity = 200\n"
                "max_accel = 2000\n"

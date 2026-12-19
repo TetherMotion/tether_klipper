@@ -108,7 +108,7 @@ std::string cartesianConfig(const std::string& toolheadExtra = "")
 {
     return std::string(
                "[mcu]\nserial = /tmp/klipper_kin_test\n\n"
-               "[toolhead]\n"
+               "[printer]\n"
                "kinematics = cartesian\n"
                "max_velocity = 100\n"
                "max_accel = 1000\n"
@@ -150,7 +150,7 @@ struct KinFixture {
 
     std::shared_ptr<ToolHead> makeToolHead()
     {
-        ConfigWrapper cfg = section("toolhead");
+        ConfigWrapper cfg = section("printer");
         auto th = std::make_shared<ToolHead>(cfg);
         printer->addObject("toolhead", th);
         return th;
@@ -538,7 +538,7 @@ TEST(CartesianKinematics, CalcPositionUsesRailNames)
 TEST(CartesianKinematics, DualCarriageSectionIsConfigError)
 {
     KinFixture f(cartesianConfig("[dual_carriage]\naxis = x\n"));
-    ConfigWrapper cfg = f.section("toolhead");
+    ConfigWrapper cfg = f.section("printer");
     EXPECT_THROW(std::make_shared<ToolHead>(cfg), ConfigError);
 }
 
@@ -550,7 +550,7 @@ TEST(NoneKinematics, NoRailsAndPermissiveMoves)
 {
     KinFixture f(std::string(
         "[mcu]\nserial = /tmp/klipper_kin_test\n\n"
-        "[toolhead]\n"
+        "[printer]\n"
         "kinematics = none\n"
         "max_velocity = 100\n"
         "max_accel = 1000\n"));
@@ -580,10 +580,10 @@ TEST(KinematicsRegistry, UnknownNameIsConfigError)
 {
     KinFixture f(std::string(
         "[mcu]\nserial = /tmp/klipper_kin_test\n\n"
-        "[toolhead]\n"
+        "[printer]\n"
         "kinematics = bogus_kin\n"
         "max_velocity = 100\n"
         "max_accel = 1000\n"));
-    ConfigWrapper cfg = f.section("toolhead");
+    ConfigWrapper cfg = f.section("printer");
     EXPECT_THROW(std::make_shared<ToolHead>(cfg), ConfigError);
 }

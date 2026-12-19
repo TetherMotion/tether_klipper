@@ -88,7 +88,7 @@ std::string testConfig(const std::string& tmirPath)
 {
     return std::string(
                "[mcu]\nserial = /tmp/klipper_ir_texec_test\n\n"
-               "[toolhead]\n"
+               "[printer]\n"
                "kinematics = cartesian\n"
                "max_velocity = 100\n"
                "max_accel = 1000\n"
@@ -221,7 +221,7 @@ struct TexecFixture {
         printer->addObject("mcu", mcu_);
         mcu_->serial().dict() = dict_;
 
-        ConfigWrapper thCfg = section("toolhead");
+        ConfigWrapper thCfg = section("printer");
         auto th = std::make_shared<ToolHead>(thCfg);
         printer->addObject("toolhead", th);
         toolhead_ = th;
@@ -253,7 +253,7 @@ struct TexecFixture {
     ConfigWrapper rootSection()
     {
         return ConfigWrapper(printer.get(), &fileconfig_, tracking_,
-                             "");
+                             "printer");
     }
 
     ConfigWrapper section(const std::string& name)
@@ -427,7 +427,7 @@ TEST(IrTexecModule, UnknownBlockAndMissingFile) {
     auto fc2 = ConfigFileReader::buildFileconfig(
         testConfig("/tmp/klipper_ir_texec_missing.tmir"), "test2.cfg");
     auto tracking2 = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper root2(&printer2, &fc2, tracking2, "");
+    ConfigWrapper root2(&printer2, &fc2, tracking2, "printer");
     printer2.loadObject(root2, "ir_texec");
 
     auto* g2 = dynamic_cast<GcodeDispatch*>(

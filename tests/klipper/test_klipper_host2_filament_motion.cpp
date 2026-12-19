@@ -172,7 +172,7 @@ struct MotionFixture {
 
         // Toolhead first (extruders need it), then the default modules
         // and [extruder] — all before the klippy:connect handshake.
-        ConfigWrapper toolheadCfg = base_->section("toolhead");
+        ConfigWrapper toolheadCfg = base_->section("printer");
         auto th = std::make_shared<ToolHead>(toolheadCfg);
         printer->addObject("toolhead", th);
         ConfigWrapper root = base_->rootSection();

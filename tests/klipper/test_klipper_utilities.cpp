@@ -102,7 +102,7 @@ std::string utilityPrinterConfig(const std::string& extra = "")
 {
     return std::string(
                "[mcu]\nserial = /tmp/klipper_util_test\n\n"
-               "[toolhead]\n"
+               "[printer]\n"
                "kinematics = cartesian\n"
                "max_velocity = 100\n"
                "max_accel = 1000\n"
@@ -139,7 +139,7 @@ struct LightFixture {
         ConfigFile fc =
             ConfigFileReader::buildFileconfig(cfgText, "test");
         auto tracking = std::make_shared<ConfigAccessTracking>();
-        ConfigWrapper root(printer.get(), &fc, tracking, "");
+        ConfigWrapper root(printer.get(), &fc, tracking, "printer");
         return printer->loadObject(root, section);
     }
 
@@ -198,7 +198,7 @@ struct HeavyFixture : LightFixture {
         printer->addObject("mcu", mcu_);
 
         ConfigWrapper thCfg(printer.get(), &fileconfig_, tracking_,
-                            "toolhead");
+                            "printer");
         toolhead_ = std::make_shared<ToolHead>(thCfg);
         printer->addObject("toolhead", toolhead_);
 

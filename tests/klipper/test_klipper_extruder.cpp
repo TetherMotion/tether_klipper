@@ -129,7 +129,7 @@ std::string cartesianConfig()
 {
     return std::string(
                "[mcu]\nserial = /tmp/klipper_extruder_test\n\n"
-               "[toolhead]\n"
+               "[printer]\n"
                "kinematics = cartesian\n"
                "max_velocity = 100\n"
                "max_accel = 1000\n"
@@ -206,7 +206,7 @@ struct ExFixture {
             });
 
         // Toolhead must exist before extruders register themselves.
-        ConfigWrapper thCfg = section("toolhead");
+        ConfigWrapper thCfg = section("printer");
         auto th = std::make_shared<ToolHead>(thCfg);
         printer->addObject("toolhead", th);
         toolhead_ = th;
@@ -215,7 +215,7 @@ struct ExFixture {
     ConfigWrapper rootSection()
     {
         return ConfigWrapper(printer.get(), &fileconfig_, tracking_,
-                             "");
+                             "printer");
     }
 
     ConfigWrapper section(const std::string& name)

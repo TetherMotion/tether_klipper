@@ -273,7 +273,7 @@ private:
 
 /**
  * @brief Upstream toolhead.add_printer_objects(config): phase-1 provider
- * that loads [toolhead] and registers the 'toolhead' object.
+ * that loads [printer] and registers the 'toolhead' object.
  */
 void addPrinterObjectsToolhead(ConfigWrapper& config);
 

@@ -96,7 +96,7 @@ std::string cartesianConfig()
 {
     return std::string(
                "[mcu]\nserial = /tmp/klipper_th_test\n\n"
-               "[toolhead]\n"
+               "[printer]\n"
                "kinematics = cartesian\n"
                "max_velocity = 100\n"
                "max_accel = 1000\n"
@@ -133,7 +133,7 @@ struct ThFixture {
     ConfigWrapper rootSection()
     {
         return ConfigWrapper(printer.get(), &fileconfig_, tracking_,
-                             "");
+                             "printer");
     }
 
     ConfigWrapper section(const std::string& name)
@@ -144,7 +144,7 @@ struct ThFixture {
 
     std::shared_ptr<ToolHead> makeToolHead()
     {
-        ConfigWrapper cfg = section("toolhead");
+        ConfigWrapper cfg = section("printer");
         auto th = std::make_shared<ToolHead>(cfg);
         printer->addObject("toolhead", th);
         return th;

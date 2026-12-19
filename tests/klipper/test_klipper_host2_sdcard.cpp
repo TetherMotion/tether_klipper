@@ -82,7 +82,7 @@ struct Fixture {
             "\n[pause_resume]\n";
         ConfigFile fc = ConfigFileReader::buildFileconfig(cfg, "test");
         auto tracking = std::make_shared<ConfigAccessTracking>();
-        ConfigWrapper root(&printer, &fc, tracking, "");
+        ConfigWrapper root(&printer, &fc, tracking, "printer");
         for (const char* s :
              {"gcode_move", "gcode_macro", "aio_executor", "print_stats",
               "virtual_sdcard", "pause_resume"})

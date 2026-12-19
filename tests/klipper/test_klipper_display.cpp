@@ -230,7 +230,7 @@ struct Fixture {
                                         FakeLcdChip** chipOut)
     {
         auto [fc, tracking] = makeConfig(cfgText);
-        ConfigWrapper root(&printer, fc, tracking, "");
+        ConfigWrapper root(&printer, fc, tracking, "printer");
         ConfigWrapper section = root.getSection("display");
         auto chip = std::make_unique<FakeLcdChip>();
         *chipOut = chip.get();

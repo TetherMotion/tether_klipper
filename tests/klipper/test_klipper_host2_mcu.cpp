@@ -609,7 +609,7 @@ TEST(McuProvider, CreatesMcuAndSecondary) {
     ConfigFile fc = ConfigFileReader::buildFileconfig(
         "[mcu]\nserial = /tmp/a\n[mcu aux]\nserial = /tmp/b\n", "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper root(&printer, &fc, tracking, "");
+    ConfigWrapper root(&printer, &fc, tracking, "printer");
 
     // Transport override isn't possible through the provider (it builds
     // PipeTransports); just verify objects are created without connecting.

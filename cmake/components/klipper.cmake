@@ -256,6 +256,14 @@ foreach(_tgt IN LISTS _variants)
         target_link_libraries(${_tgt} PUBLIC tether_identification_shared)
     endif()
 
+    # Motion IR codec (IrTexec decodes TMIR blocks via
+    # GCodeExport::irDecodeBinary); optional component.
+    if(TARGET tether_export_static)
+        target_link_libraries(${_tgt} PUBLIC tether_export_static)
+    elseif(TARGET tether_export_shared)
+        target_link_libraries(${_tgt} PUBLIC tether_export_shared)
+    endif()
+
     # CAN transport requires HAL and SocketCAN libs
     if(TETHER_ENABLE_KLIPPER_CAN)
         if(TARGET tether_hal_static)

@@ -192,7 +192,7 @@ TEST(DuplicatePinOverride, MissingPinsObjectFails)
     ConfigFile fc = ConfigFileReader::buildFileconfig(
         "[duplicate_pin_override]\npins = PA1\n", "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper root(&printer, &fc, tracking, "");
+    ConfigWrapper root(&printer, &fc, tracking, "printer");
     ModuleRegistry registry;
     registerMiscModules(registry);
     printer.moduleRegistry() = registry;
@@ -224,7 +224,7 @@ TEST(Cs1237, RequiresPinsObject)
         "dout_pin = PA1\nsclk_pin = PA2\n",
         "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper root(&printer, &fc, tracking, "");
+    ConfigWrapper root(&printer, &fc, tracking, "printer");
     // No pins object and no mcu — upstream would fail at
     // printer.lookup_object('pins').
     EXPECT_THROW(cs1237Create(root), ConfigError);
@@ -303,7 +303,7 @@ struct MultiPinFixture {
         ConfigFile fc = ConfigFileReader::buildFileconfig(
             "[multi_pin mp]\n" + sectionBody, "t");
         tracking_ = std::make_shared<ConfigAccessTracking>();
-        ConfigWrapper root(&printer, &fc, tracking_, "");
+        ConfigWrapper root(&printer, &fc, tracking_, "printer");
         return std::dynamic_pointer_cast<PrinterMultiPin>(
             printer.loadObject(root, "multi_pin mp"));
     }

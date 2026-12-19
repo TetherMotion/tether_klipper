@@ -3,7 +3,7 @@
 
 // Kinematics interface — port of upstream klippy/kinematics/*.py
 // (pinned Klipper commit).  Toolhead owns one Kinematics instance chosen
-// by the `kinematics` option of the [toolhead] section; factories are
+// by the `kinematics` option of the [printer] section; factories are
 // registered in KinematicsRegistry (upstream importlib kinematics.<name>).
 
 #include <functional>

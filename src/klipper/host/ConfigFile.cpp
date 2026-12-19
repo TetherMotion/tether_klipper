@@ -1302,8 +1302,7 @@ void ConfigValidator::checkUnused(
         std::string lname = toLower(sectionName);
         if (!validSections.count(lname))
             throw ConfigError("Section '" + sectionName +
-                              "' contains no printer objects or accessed "
-                              "options");
+                              "' is not a valid config section");
         for (const auto& opt : fileconfig.options(sectionName))
         {
             std::string lopt = toLower(opt);
@@ -1312,8 +1311,8 @@ void ConfigValidator::checkUnused(
             if (accessTracking_ &&
                 accessTracking_->count({lname, lopt}))
                 continue;
-            throw ConfigError("Option '" + opt + "' in section '" +
-                              sectionName + "' is not accessed");
+            throw ConfigError("Option '" + opt + "' is not valid in section '" +
+                              sectionName + "'");
         }
     }
 }
@@ -1346,7 +1345,7 @@ ConfigWrapper PrinterConfig::readConfig(const std::string& filename)
     configStore_.push_back(std::move(fc));
     ConfigFile* stored = &configStore_.back();
     return ConfigWrapper(printer_, stored, validator_.accessTracking(),
-                         /*section=*/"", this);
+                         /*section=*/"printer", this);
 }
 
 ConfigWrapper PrinterConfig::readMainConfig(const std::string& filename)
@@ -1356,7 +1355,7 @@ ConfigWrapper PrinterConfig::readMainConfig(const std::string& filename)
     mainAutosave_ = std::move(autosave);
     mainConfigLoaded_ = true;
     auto tracking = validator_.startAccessTracking(mainAutosave_);
-    return ConfigWrapper(printer_, &mainConfig_, tracking, "", this);
+    return ConfigWrapper(printer_, &mainConfig_, tracking, "printer", this);
 }
 
 std::string PrinterConfig::configDump(const ConfigFile& fileconfig) const

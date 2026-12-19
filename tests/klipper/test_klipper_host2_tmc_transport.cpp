@@ -253,7 +253,7 @@ private:
 std::string minimalConfig()
 {
     return "[mcu]\nserial = /tmp/klipper_homing_test\n\n"
-           "[toolhead]\n"
+           "[printer]\n"
            "kinematics = cartesian\n"
            "max_velocity = 200\n"
            "max_accel = 2000\n\n"

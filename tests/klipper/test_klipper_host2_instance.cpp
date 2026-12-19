@@ -52,19 +52,18 @@ std::string stepperSection(char axis, int pinBase)
 
 std::string cartesianConfigText()
 {
-    // host2 splits upstream's [printer] section: ToolHead reads [toolhead]
-    // for motion params while probe/homing modules read [printer]
-    // kinematics only.
-    const std::string toolheadParams =
+    // Upstream layout: all motion params live in [printer]; ToolHead and
+    // the probe/homing modules read the same section.
+    const std::string printerParams =
         "kinematics = cartesian\n"
         "max_velocity = 100\n"
         "max_accel = 1000\n"
         "max_z_velocity = 10\n"
         "max_z_accel = 100\n"
         "square_corner_velocity = 5\n";
-    return std::string("[printer]\nkinematics = cartesian\n\n[mcu]\n") +
-           "serial = /tmp/klipper_host_instance_test\n\n[toolhead]\n" +
-           toolheadParams + "\n" +
+    return std::string("[printer]\n") + printerParams +
+           "\n[mcu]\n" +
+           "serial = /tmp/klipper_host_instance_test\n\n" +
            stepperSection('x', 0) + stepperSection('y', 2) +
            stepperSection('z', 4);
 }
@@ -250,6 +249,27 @@ TEST(HostInstance, UnknownConfigSectionFailsAtStartup) {
 
     // Strict unused/unknown-section validation runs inside readConfig:
     // a section host2 cannot load must halt startup, not be ignored.
+    auto [msg, category] = inst.printer().stateMessage();
+    EXPECT_EQ(category, "error");
+    EXPECT_NE(msg.find("Printer is halted"), std::string::npos);
+}
+
+TEST(HostInstance, LegacyToolheadSectionFailsAtStartup) {
+    // Upstream has no [toolhead] section: motion params live in [printer].
+    // A config using the old host2 split must fail validation, not be
+    // silently accepted.
+    TempConfigFile cfg(std::string(
+        "[mcu]\nserial = /tmp/klipper_host_instance_test\n\n"
+        "[printer]\nkinematics = cartesian\n\n"
+        "[toolhead]\nmax_velocity = 100\n"));
+
+    HostInstance::Options opts;
+    opts.startArgs.configFile = cfg.path();
+    HostInstance inst(std::move(opts));
+
+    inst.start();
+    inst.reactor().pause(inst.reactor().monotonic() + 0.2);
+
     auto [msg, category] = inst.printer().stateMessage();
     EXPECT_EQ(category, "error");
     EXPECT_NE(msg.find("Printer is halted"), std::string::npos);

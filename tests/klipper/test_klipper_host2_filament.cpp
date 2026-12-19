@@ -239,7 +239,7 @@ TEST(FilamentSwitchSensor, RunoutHelperInsertFlow)
         "insert_gcode = M117 INSERT_OK\n"
         "event_delay = 0.05\n", "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper root(&f.printer, &fc, tracking, "");
+    ConfigWrapper root(&f.printer, &fc, tracking, "printer");
 
     // display_status must be loaded for the M117 command to exist.
     auto dsObj = f.printer.loadObject(root, "display_status");
@@ -334,7 +334,7 @@ TEST(FilamentSwitchSensor, RunoutRunsPauseGcodeWhenConfigured)
         "pause_on_runout = True\n"
         "event_delay = 0.05\n", "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper root(&f.printer, &fc, tracking, "");
+    ConfigWrapper root(&f.printer, &fc, tracking, "printer");
 
     ASSERT_NE(f.printer.loadObject(root, "display_status"), nullptr);
     ASSERT_NE(f.printer.loadObject(root, "pause_resume"), nullptr);
@@ -397,7 +397,7 @@ TEST(FilamentSwitchSensor, EdgeReversalWithinEventDelayDoesNotFire)
         "runout_gcode = M117 RUNOUT\n"
         "event_delay = 0.5\n", "t");
     auto tracking = std::make_shared<ConfigAccessTracking>();
-    ConfigWrapper root(&f.printer, &fc, tracking, "");
+    ConfigWrapper root(&f.printer, &fc, tracking, "printer");
     auto dsObj = f.printer.loadObject(root, "display_status");
     ASSERT_NE(dsObj, nullptr);
     auto obj = f.printer.loadObject(root, "filament_switch_sensor FS");
