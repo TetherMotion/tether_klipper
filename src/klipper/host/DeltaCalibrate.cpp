@@ -317,9 +317,9 @@ std::string PrinterDeltaCalibrate::probeFinalize(
 
 Task<std::map<std::string, double>> detail::deltaCoordinateDescent(
     Reactor& reactor, Printer& printer, GcodeDispatch* gcode,
-    const std::vector<std::string>& adjParams,
+    std::vector<std::string> adjParams,
     std::map<std::string, double> params,
-    const std::function<double(const std::map<std::string, double>&)>&
+    std::function<double(const std::map<std::string, double>&)>
         errorFunc)
 {
     // Define potential changes.

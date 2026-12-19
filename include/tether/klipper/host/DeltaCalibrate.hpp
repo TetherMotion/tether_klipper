@@ -125,9 +125,9 @@ std::vector<DeltaDistanceEntry> deltaMeasurementsToDistances(
  */
 Task<std::map<std::string, double>> deltaCoordinateDescent(
     Reactor& reactor, Printer& printer, GcodeDispatch* gcode,
-    const std::vector<std::string>& adjParams,
+    std::vector<std::string> adjParams,
     std::map<std::string, double> params,
-    const std::function<double(const std::map<std::string, double>&)>&
+    std::function<double(const std::map<std::string, double>&)>
         errorFunc);
 
 } // namespace detail

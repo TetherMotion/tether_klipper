@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -175,16 +176,24 @@ TEST(DeltaCalibrateMath, CoordinateDescentConvergesToMinimum)
     MathFixture fx;
     auto result = std::make_shared<std::map<std::string, double>>();
     auto finished = std::make_shared<bool>(false);
-    Task<void> runner = [&]() -> Task<void> {
-        *result = co_await detail::deltaCoordinateDescent(
-            fx.reactor, *fx.printer, fx.gcode,
-            std::vector<std::string>{"a", "b"},
-            std::map<std::string, double>{{"a", 0.}, {"b", 0.}},
-            [](const std::map<std::string, double>& p) {
-                const double da = p.at("a") - 3.;
-                const double db = p.at("b") + 2.;
-                return da * da + db * db;
-            });
+    // adjParams/errorFunc must outlive the descent's suspensions — the
+    // callee takes them by const ref, so temporaries would dangle.
+    const std::vector<std::string> adjParams{"a", "b"};
+    const std::map<std::string, double> params{{"a", 0.}, {"b", 0.}};
+    const std::function<double(const std::map<std::string, double>&)>
+        errorFunc = [](const std::map<std::string, double>& p) {
+        const double da = p.at("a") - 3.;
+        const double db = p.at("b") + 2.;
+        return da * da + db * db;
+    };
+    Task<void> runner = [&fx, &result, &finished, &adjParams, &params,
+                         &errorFunc]() -> Task<void> {
+        // GCC 13 ICEs when co_awaiting the Task prvalue directly; await a
+        // named lvalue instead.
+        auto descent = detail::deltaCoordinateDescent(
+            fx.reactor, *fx.printer, fx.gcode, adjParams, params,
+            errorFunc);
+        *result = co_await descent;
         *finished = true;
         co_return;
     }();
@@ -201,12 +210,16 @@ TEST(DeltaCalibrateMath, CoordinateDescentFlatErrorStopsQuickly)
     MathFixture fx;
     auto result = std::make_shared<std::map<std::string, double>>();
     auto finished = std::make_shared<bool>(false);
-    Task<void> runner = [&]() -> Task<void> {
-        *result = co_await detail::deltaCoordinateDescent(
-            fx.reactor, *fx.printer, fx.gcode,
-            std::vector<std::string>{"a"},
-            std::map<std::string, double>{{"a", 1.5}},
-            [](const std::map<std::string, double>&) { return 1.; });
+    const std::vector<std::string> adjParams{"a"};
+    const std::map<std::string, double> params{{"a", 1.5}};
+    const std::function<double(const std::map<std::string, double>&)>
+        errorFunc = [](const std::map<std::string, double>&) { return 1.; };
+    Task<void> runner = [&fx, &result, &finished, &adjParams, &params,
+                         &errorFunc]() -> Task<void> {
+        auto descent = detail::deltaCoordinateDescent(
+            fx.reactor, *fx.printer, fx.gcode, adjParams, params,
+            errorFunc);
+        *result = co_await descent;
         *finished = true;
         co_return;
     }();

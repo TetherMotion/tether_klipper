@@ -162,7 +162,8 @@ KlippyServer::queryObjectsRequest(
         auto it = objects_.find(objName);
         if (it != objects_.end()) {
             // status({}) reports every field (empty = all convention).
-            res = it->second->status(fieldsOpt.value_or({}));
+            res = it->second->status(
+                fieldsOpt.value_or(std::vector<std::string>{}));
         }
         std::map<std::string, JsonValue> cres;
         if (!fieldsOpt.has_value()) {
