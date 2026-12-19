@@ -39,3 +39,19 @@ Jinja2Cpp is evaluated separately before macro parity work. Required checks:
 `if/elif/else`, `for` and `loop`, nested map/list/index/slice lookup,
 comparison/arithmetic/boolean operators, `in`, `is defined`, common filters,
 whitespace control, missing-key errors, and callable action functions.
+
+### Jinja dialect policy (P4.1, issue #22)
+
+Upstream `gcode_macro.py` builds `jinja2.Environment('{%', '%}', '{', '}')`:
+expressions are single-brace `{ expr }`, blocks `{% ... %}`, comments
+`{# ... #}`.  With that environment `{{ expr }}` is a `TemplateSyntaxError`.
+
+**Decision: `{{ ... }}` is a documented Tether extension.**  The port's
+normalizer rewrites upstream single-brace expressions to jinja2cpp's native
+`{{ }}` delimiters and additionally accepts literal `{{ ... }}` blocks.
+This is provably additive: upstream-valid templates only use `{`/`{%`/`{#`
+delimiters, whose normalization is unchanged, so no upstream-valid template
+can render differently.  `{% action_* %}` used as a block tag remains a
+syntax error, matching upstream (actions are callables inside expressions
+only).  Pinned by `TemplateEngineTest.DoubleBraceIsDocumentedExtension` and
+`TemplateEngineTest.InvalidSyntaxRejected`.

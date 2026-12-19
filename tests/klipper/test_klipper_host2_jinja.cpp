@@ -509,6 +509,57 @@ TEST(TemplateEngineTest, DifferentialKnownGaps) {
                             << " known-gap cases still diverge";
 }
 
+// -- P4.1 dialect policy -----------------------------------------------------
+//
+// DECISION (TetherKlipper#22): '{{ ... }}' is a documented Tether
+// extension, not an error.  Upstream builds its jinja2.Environment with
+// '{' '}' expression delimiters and would reject '{{ ... }}' as a
+// TemplateSyntaxError; the port keeps accepting it because it is
+// jinja2cpp's native expression syntax and the extension is provably
+// additive — upstream-valid templates only use '{ ... }'/'{% ... %}'
+// /'{# ... #}', whose normalization is unchanged, so no upstream-valid
+// template can change meaning.  '{% action_* %}' used as a *block* tag
+// remains invalid exactly like upstream (actions are callables inside
+// expressions only).
+
+TEST(TemplateEngineTest, DoubleBraceIsDocumentedExtension) {
+    TemplateEngine engine;
+    ASSERT_TRUE(engine.load("ext", "v={{ x }}").has_value());
+    auto input = renderInput();
+    input.variables["x"] = statusInt(41);
+
+    auto rendered = engine.render("ext", input);
+    ASSERT_TRUE(rendered.has_value());
+    EXPECT_EQ(*rendered, "v=41");
+
+    // The same expression in upstream single-brace syntax renders
+    // identically — the extension cannot shadow upstream syntax.
+    ASSERT_TRUE(engine.load("up", "v={ x }").has_value());
+    auto renderedUp = engine.render("up", input);
+    ASSERT_TRUE(renderedUp.has_value());
+    EXPECT_EQ(*renderedUp, "v=41");
+}
+
+TEST(TemplateEngineTest, InvalidSyntaxRejected) {
+    struct Case { const char* name; const char* tmpl; };
+    const Case cases[] = {
+        // Unknown block tag — upstream raises TemplateSyntaxError
+        // ("Encountered unknown tag") for the same input.
+        {"unknown_tag", "{% frobnicate %}x{% endfrobnicate %}"},
+        // Macro actions are callable expressions, not block tags —
+        // upstream rejects '{% action_raise_error(...) %}' the same way.
+        {"action_as_block", "{% action_raise_error(msg='x') %}"},
+        // Unterminated block / comment.
+        {"unclosed_block", "{% if true %}x"},
+        {"unclosed_comment", "a {# never closed"},
+    };
+    for (const auto& c : cases) {
+        TemplateEngine engine;
+        EXPECT_FALSE(engine.load(std::string("bad_") + c.name, c.tmpl).has_value())
+            << c.name << " unexpectedly loaded";
+    }
+}
+
 TEST(TemplateEngineTest, DifferentialMatrixRenderErrors) {
     // Upstream raises UndefinedError when an undefined value is further
     // subscripted/attributed.  These pin the upstream expectation so any

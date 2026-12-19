@@ -866,22 +866,100 @@ void appendJinjaBlock(std::string& out, std::string_view open,
     out += close;
 }
 
+/// First tag word of a '{% ... %}' block body (leading whitespace and
+/// '-'/'+' whitespace-control markers stripped), lowercased.
+/// "" for empty bodies.
+std::string jinjaBlockTag(const std::string& inner)
+{
+    const size_t p = inner.find_first_not_of(" \t\r\n-+");
+    if (p == std::string::npos)
+        return {};
+    const size_t e = inner.find_first_of(" \t\r\n", p);
+    std::string tag = inner.substr(
+        p, e == std::string::npos ? std::string::npos : e - p);
+    for (char& c : tag)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return tag;
+}
+
+/// True when a '{% set %}' block is the self-contained assignment form
+/// ('{% set x = expr %}'); the filter/block form
+/// ('{% set x | filter %} ... {% endset %}') has no top-level '='.
+bool jinjaSetIsAssignment(const std::string& inner)
+{
+    size_t i = inner.find_first_not_of(" \t\r\n-+");
+    if (i == std::string::npos || inner.compare(i, 3, "set") != 0)
+        return false;
+    i += 3;
+    char quote = 0;
+    bool escaped = false;
+    for (; i < inner.size(); ++i)
+    {
+        const char c = inner[i];
+        if (quote != 0)
+        {
+            if (escaped)
+                escaped = false;
+            else if (c == '\\')
+                escaped = true;
+            else if (c == quote)
+                quote = 0;
+            continue;
+        }
+        if (c == '\'' || c == '"')
+        {
+            quote = c;
+            continue;
+        }
+        if (c == '=')
+            return true;
+    }
+    return false;
+}
+
+/// Block tags that require a matching '{% end<tag> %}' (jinja2 set).
+/// 'raw' is tracked separately via inRaw; 'set' is conditional on the
+/// assignment-vs-block form.
+bool jinjaBlockNeedsEnd(const std::string& tag)
+{
+    static constexpr const char* kTags[] = {
+        "if",   "for",   "macro", "call",  "filter", "with",
+        "block", "trans", "autoescape"};
+    for (const char* t : kTags)
+        if (tag == t)
+            return true;
+    return false;
+}
+
 /// Normalize upstream single-brace jinja expressions for jinja2cpp.
 /// See the comment block above for the rules.
-std::string normalizeKlipperJinja(const std::string& source)
+///
+/// Upstream jinja2 raises TemplateSyntaxError on any unterminated
+/// delimiter ('{%', '{#', '{{', or a lone '{' expression) and on EOF
+/// inside an open block ('{% if %}' without '{% endif %}'); jinja2cpp
+/// silently auto-closes both, so the normalizer reports them as errors
+/// to preserve upstream behavior.
+std::expected<std::string, std::string>
+normalizeKlipperJinja(const std::string& source)
 {
     std::string out;
     out.reserve(source.size() + 32);
     const size_t n = source.size();
     size_t i = 0;
     bool inRaw = false;
+    // Open '{% block %}'-style tags awaiting their '{% end<tag> %}';
+    // jinja2cpp auto-closes them at EOF where upstream jinja2 raises
+    // TemplateSyntaxError, so balance is enforced here.
+    std::vector<std::string> blockStack;
     while (i < n)
     {
-        if (source[i] != '{' || i + 1 >= n)
+        if (source[i] != '{')
         {
             out += source[i++];
             continue;
         }
+        if (i + 1 >= n)
+            return std::unexpected("unterminated '{' expression");
         const char c2 = source[i + 1];
         if (inRaw)
         {
@@ -893,22 +971,14 @@ std::string normalizeKlipperJinja(const std::string& source)
             }
             const size_t end = findJinjaBlockEnd(source, i + 2, "%}");
             if (end == std::string::npos)
-            {
-                out.append(source, i, n - i);
-                break;
-            }
+                return std::unexpected(
+                    "unterminated '{%' block inside raw section");
             const std::string blk =
                 source.substr(i, end + 2 - i);
             const std::string inner = blk.substr(2, blk.size() - 4);
             if (trim(inner) == "endraw")
-            {
-                out += blk;
                 inRaw = false;
-            }
-            else
-            {
-                out += blk;
-            }
+            out += blk;
             i = end + 2;
             continue;
         }
@@ -916,19 +986,34 @@ std::string normalizeKlipperJinja(const std::string& source)
         {
             const size_t end = findJinjaBlockEnd(source, i + 2, "%}");
             if (end == std::string::npos)
-            {
-                out.append(source, i, n - i);
-                break;
-            }
+                return std::unexpected("unterminated '{%' block");
             const std::string blk = source.substr(i, end + 2 - i);
             const std::string inner = blk.substr(2, blk.size() - 4);
-            if (trim(inner) == "raw")
+            const std::string tag = jinjaBlockTag(inner);
+            if (tag == "raw")
             {
                 out += blk;
                 inRaw = true;
             }
             else
             {
+                if (!tag.empty() && tag.rfind("end", 0) == 0)
+                {
+                    const std::string open = tag.substr(3);
+                    if (jinjaBlockNeedsEnd(open) || open == "set")
+                    {
+                        if (blockStack.empty() ||
+                            blockStack.back() != open)
+                            return std::unexpected(
+                                "unexpected '" + tag + "' block tag");
+                        blockStack.pop_back();
+                    }
+                }
+                else if (jinjaBlockNeedsEnd(tag) ||
+                         (tag == "set" && !jinjaSetIsAssignment(inner)))
+                {
+                    blockStack.push_back(tag);
+                }
                 appendJinjaBlock(out, "{%", inner, "%}");
             }
             i = end + 2;
@@ -938,10 +1023,7 @@ std::string normalizeKlipperJinja(const std::string& source)
         {
             const size_t end = findJinjaBlockEnd(source, i + 2, "#}");
             if (end == std::string::npos)
-            {
-                out.append(source, i, n - i);
-                break;
-            }
+                return std::unexpected("unterminated '{#' comment");
             const std::string blk = source.substr(i, end + 2 - i);
             const std::string inner = blk.substr(2, blk.size() - 4);
             appendJinjaBlock(out, "{#", inner, "#}");
@@ -952,10 +1034,8 @@ std::string normalizeKlipperJinja(const std::string& source)
         {
             const size_t end = findJinjaBlockEnd(source, i + 2, "}}");
             if (end == std::string::npos)
-            {
-                out.append(source, i, n - i);
-                break;
-            }
+                return std::unexpected(
+                    "unterminated '{{' expression (Tether extension)");
             const std::string blk = source.substr(i, end + 2 - i);
             const std::string inner = blk.substr(2, blk.size() - 4);
             appendJinjaBlock(out, "{{", inner, "}}");
@@ -965,14 +1045,17 @@ std::string normalizeKlipperJinja(const std::string& source)
         // Single-brace expression: '{ expr }' -> '{{ expr }}'.
         const size_t end = findJinjaBlockEnd(source, i + 1, "}");
         if (end == std::string::npos)
-        {
-            out.append(source, i, n - i);
-            break;
-        }
+            return std::unexpected("unterminated '{' expression");
         const std::string inner = source.substr(i + 1, end - i - 1);
         appendJinjaBlock(out, "{{", inner, "}}");
         i = end + 1;
     }
+    if (inRaw)
+        return std::unexpected("unterminated '{% raw %}' block");
+    if (!blockStack.empty())
+        return std::unexpected(
+            std::string("unexpected end of template, expected 'end") +
+            blockStack.back() + "'");
     return out;
 }
 
@@ -1646,8 +1729,12 @@ TemplateEngine& TemplateEngine::operator=(TemplateEngine&&) noexcept = default;
 std::expected<void, KlipperError> TemplateEngine::load(const std::string& name,
                                                        const std::string& source) {
     jinja2::Template tpl;
-    const std::string normalized = normalizeKlipperJinja(source);
-    auto result = tpl.Load(normalized, name);
+    auto normalized = normalizeKlipperJinja(source);
+    if (!normalized.has_value())
+        return std::unexpected(KlipperError::config(
+            "Error loading template '" + name + "'\n" +
+            normalized.error()));
+    auto result = tpl.Load(*normalized, name);
     if (!result) {
         // Upstream TemplateSyntaxError format:
         //   "Error loading template 'name'\nline N: <source line> # <msg>"
