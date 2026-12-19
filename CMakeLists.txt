@@ -373,6 +373,14 @@ target_compile_definitions(tether_klippy PRIVATE
 set_target_properties(tether_klippy PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# Parity inventory dev helper (KLIPPY-001) — dependency-free scanner for
+# tests/klipper/parity/fixtures/*.cfg; regression-tested by
+# test_klipper_parity_inventory.cpp.
+add_executable(klipper_parity_inventory
+    tools/klipper_parity/generate_inventory.cpp)
+set_target_properties(klipper_parity_inventory PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- tether_klipper_http -------------------------------------------------------
 if(TETHER_KLIPPER_HTTP)
     file(GLOB_RECURSE KLIPPER_HTTP_SOURCES CONFIGURE_DEPENDS
