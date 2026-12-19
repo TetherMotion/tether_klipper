@@ -120,7 +120,7 @@ TemplateRenderInput renderInput() {
 
 TEST(TemplateEngineTest, HelloWorldAndVariables) {
     TemplateEngine engine;
-    ASSERT_TRUE(engine.load("hello", "Hello {{ name }}!").has_value());
+    ASSERT_TRUE(engine.load("hello", "Hello { name }!").has_value());
 
     auto input = renderInput();
     input.variables["name"] = statusString("world");
@@ -133,7 +133,7 @@ TEST(TemplateEngineTest, HelloWorldAndVariables) {
 TEST(TemplateEngineTest, ControlFlowForAndLoop) {
     TemplateEngine engine;
     ASSERT_TRUE(engine.load("flow",
-        "{% for x in items %}{{ loop.index }}:{{ x }};{% endfor %}").has_value());
+        "{% for x in items %}{ loop.index }:{ x };{% endfor %}").has_value());
 
     StatusList items;
     items.items.reserve(2);
@@ -151,7 +151,7 @@ TEST(TemplateEngineTest, ControlFlowForAndLoop) {
 TEST(TemplateEngineTest, NestedLookupDictAndList) {
     TemplateEngine engine;
     ASSERT_TRUE(engine.load("nested",
-        "{{ cfg.limits.max }}/{{ cfg['limits']['max'] }}/{{ pos[1] }}").has_value());
+        "{ cfg.limits.max }/{ cfg['limits']['max'] }/{ pos[1] }").has_value());
 
     StatusMap limits;
     limits.items["max"] = statusInt(100);
@@ -177,7 +177,7 @@ TEST(TemplateEngineTest, NestedLookupDictAndList) {
 TEST(TemplateEngineTest, SlicingFiltersAndOperators) {
     TemplateEngine engine;
     auto loadResult = engine.load("ops",
-        "{{ pos[:2]|join(',') }}|{% if 'a' in names %}in{% else %}out{% endif %}|{{ missing is defined }}");
+        "{ pos[:2]|join(',') }|{% if 'a' in names %}in{% else %}out{% endif %}|{ missing is defined }");
     ASSERT_TRUE(loadResult.has_value()) << (!loadResult ? loadResult.error().message() : "");
 
     StatusList pos;
@@ -202,8 +202,8 @@ TEST(TemplateEngineTest, SlicingFiltersAndOperators) {
 TEST(TemplateEngineTest, SliceVariants) {
     TemplateEngine engine;
     ASSERT_TRUE(engine.load("slices",
-        "{{ pos[-2:]|join(',') }}|{{ pos[::2]|join(',') }}|{{ pos[::-1]|join(',') }}|"
-        "{{ s[1:4] }}|{% for i in pos[1:3] %}{{ i }}{% endfor %}").has_value());
+        "{ pos[-2:]|join(',') }|{ pos[::2]|join(',') }|{ pos[::-1]|join(',') }|"
+        "{ s[1:4] }|{% for i in pos[1:3] %}{ i }{% endfor %}").has_value());
 
     StatusList pos;
     pos.items.reserve(4);
@@ -223,7 +223,10 @@ TEST(TemplateEngineTest, SliceVariants) {
 
 TEST(TemplateEngineTest, WhitespaceControlAndDefaultFilter) {
     TemplateEngine engine;
-    ASSERT_TRUE(engine.load("ws", "a {{- 'b' -}} c {{ missing|default('d') }}").has_value());
+    // '{{- -}}' whitespace control is jinja2cpp-native (Tether
+    // extension); upstream '{ - - }' is not honored — see
+    // DifferentialKnownGaps.ws_control.
+    ASSERT_TRUE(engine.load("ws", "a {{- 'b' -}} c { missing|default('d') }").has_value());
 
     auto rendered = engine.render("ws", renderInput());
     ASSERT_TRUE(rendered.has_value());
@@ -237,9 +240,9 @@ TEST(TemplateEngineTest, LazyPrinterStatusBinding) {
 
     TemplateEngine engine;
     ASSERT_TRUE(engine.load("printer",
-        "{{ printer.toolhead.position[0] }},{{ printer.toolhead.position[1] }}|"
-        "{{ printer['gcode_macro START_PRINT'].my_var }}|"
-        "{{ printer.toolhead.temperature }}").has_value());
+        "{ printer.toolhead.position[0] },{ printer.toolhead.position[1] }|"
+        "{ printer['gcode_macro START_PRINT'].my_var }|"
+        "{ printer.toolhead.temperature }").has_value());
 
     auto input = renderInput();
     input.printerStatus = &source;
@@ -259,7 +262,7 @@ TEST(TemplateEngineTest, PrinterUnknownObjectIsUndefined) {
     source.addObject("toolhead", makeToolheadStatus());
 
     TemplateEngine engine;
-    ASSERT_TRUE(engine.load("missing", "{{ printer.no_such_object is defined }}").has_value());
+    ASSERT_TRUE(engine.load("missing", "{ printer.no_such_object is defined }").has_value());
 
     auto input = renderInput();
     input.printerStatus = &source;
@@ -271,7 +274,7 @@ TEST(TemplateEngineTest, PrinterUnknownObjectIsUndefined) {
 
 TEST(TemplateEngineTest, ActionRespondInfo) {
     TemplateEngine engine;
-    ASSERT_TRUE(engine.load("act", "{{ action_respond_info('hello') }}done").has_value());
+    ASSERT_TRUE(engine.load("act", "{ action_respond_info('hello') }done").has_value());
 
     std::vector<std::string> messages;
     auto input = renderInput();
@@ -286,7 +289,7 @@ TEST(TemplateEngineTest, ActionRespondInfo) {
 
 TEST(TemplateEngineTest, ActionRaiseErrorFailsRender) {
     TemplateEngine engine;
-    ASSERT_TRUE(engine.load("raise", "{{ action_raise_error('boom') }}").has_value());
+    ASSERT_TRUE(engine.load("raise", "{ action_raise_error('boom') }").has_value());
 
     auto rendered = engine.render("raise", renderInput());
     EXPECT_FALSE(rendered.has_value());
@@ -295,7 +298,7 @@ TEST(TemplateEngineTest, ActionRaiseErrorFailsRender) {
 TEST(TemplateEngineTest, ActionCallRemoteMethodKwargs) {
     TemplateEngine engine;
     ASSERT_TRUE(engine.load("remote",
-        "{{ action_call_remote_method('print.start', filename='x.gcode', count=2) }}").has_value());
+        "{ action_call_remote_method('print.start', filename='x.gcode', count=2) }").has_value());
 
     std::string method;
     StatusMap kwargs;
@@ -316,7 +319,7 @@ TEST(TemplateEngineTest, ActionCallRemoteMethodKwargs) {
 
 TEST(TemplateEngineTest, ParamsAndRawparams) {
     TemplateEngine engine;
-    ASSERT_TRUE(engine.load("params", "{{ params.speed }}|{{ rawparams }}").has_value());
+    ASSERT_TRUE(engine.load("params", "{ params.speed }|{ rawparams }").has_value());
 
     auto input = renderInput();
     input.params["speed"] = statusDouble(42.0);

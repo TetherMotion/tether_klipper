@@ -126,7 +126,7 @@ TEST(GcodeMacro, JinjaExpressionsAndParams) {
     Fixture f;
     f.loadSection(
         "[gcode_macro CALC]\n"
-        "gcode = ECHO sum={{ 1 + 2 }} x={{ params.A }} y={{ params.B }}\n",
+        "gcode = ECHO sum={ 1 + 2 } x={ params.A } y={ params.B }\n",
         "gcode_macro CALC");
     f.ready();
     auto lines = f.run("CALC A=10 B=twenty");
@@ -138,7 +138,7 @@ TEST(GcodeMacro, TraditionalStyleParams) {
     // A macro named 'M900' is traditional; params are letter params.
     f.loadSection(
         "[gcode_macro M900]\n"
-        "gcode = ECHO s={{ params.S }} p={{ params.P }}\n",
+        "gcode = ECHO s={ params.S } p={ params.P }\n",
         "gcode_macro M900");
     f.ready();
     auto lines = f.run("M900 S100 P2");
@@ -149,7 +149,7 @@ TEST(GcodeMacro, RawparamsPreserved) {
     Fixture f;
     f.loadSection(
         "[gcode_macro RAW]\n"
-        "gcode = ECHO r={{ rawparams }}\n",
+        "gcode = ECHO r={ rawparams }\n",
         "gcode_macro RAW");
     f.ready();
     auto lines = f.run("RAW A=1  B=2");
@@ -192,7 +192,7 @@ TEST(GcodeMacro, ForLoopAndFilters) {
         "[gcode_macro LOOP]\n"
         "gcode =\n"
         "    {% for i in items %}\n"
-        "    ECHO n={{ i }}\n"
+        "    ECHO n={ i }\n"
         "    {% endfor %}\n"
         "variable_items = [3, 1, 2]\n",
         "gcode_macro LOOP");
@@ -210,7 +210,7 @@ TEST(GcodeMacro, PrinterObjectLookup) {
     f.printer.addObject("testobj", std::make_shared<StatusObject>(&f.printer));
     f.loadSection(
         "[gcode_macro LOOKUP]\n"
-        "gcode = ECHO tag={{ printer.testobj.tag }}\n",
+        "gcode = ECHO tag={ printer.testobj.tag }\n",
         "gcode_macro LOOKUP");
     f.ready();
     auto lines = f.run("LOOKUP");
@@ -222,7 +222,7 @@ TEST(GcodeMacro, PrinterBracketLookupAndIteration) {
     f.printer.addObject("testobj", std::make_shared<StatusObject>(&f.printer));
     f.loadSection(
         "[gcode_macro BRACKET]\n"
-        "gcode = ECHO t={{ printer[\"testobj\"].tag }} has={{ \"testobj\" in printer }}\n",
+        "gcode = ECHO t={ printer[\"testobj\"].tag } has={ \"testobj\" in printer }\n",
         "gcode_macro BRACKET");
     f.ready();
     auto lines = f.run("BRACKET");
@@ -233,7 +233,7 @@ TEST(GcodeMacro, MissingPrinterObjectIsCommandError) {
     Fixture f;
     f.loadSection(
         "[gcode_macro MISSING]\n"
-        "gcode = ECHO x={{ printer.no_such_obj.tag }}\n",
+        "gcode = ECHO x={ printer.no_such_obj.tag }\n",
         "gcode_macro MISSING");
     f.ready();
     auto lines = f.run("MISSING");
@@ -250,7 +250,7 @@ TEST(GcodeMacro, VariablesAndStatus) {
     Fixture f;
     auto obj = f.loadSection(
         "[gcode_macro VARS]\n"
-        "gcode = ECHO v={{ myvar }} n={{ count + 1 }}\n"
+        "gcode = ECHO v={ myvar } n={ count + 1 }\n"
         "variable_myvar = \"hi\"\n"
         "variable_count = 41\n",
         "gcode_macro VARS");
@@ -269,7 +269,7 @@ TEST(GcodeMacro, SetGcodeVariableMux) {
     Fixture f;
     f.loadSection(
         "[gcode_macro setter]\n"
-        "gcode = ECHO val={{ mode }}\n"
+        "gcode = ECHO val={ mode }\n"
         "variable_mode = \"off\"\n",
         "gcode_macro setter");
     f.ready();
@@ -286,7 +286,7 @@ TEST(GcodeMacro, SetGcodeVariableUnknownAndBadLiteral) {
     Fixture f;
     f.loadSection(
         "[gcode_macro svar]\n"
-        "gcode = ECHO v={{ mode }}\n"
+        "gcode = ECHO v={ mode }\n"
         "variable_mode = 1\n",
         "gcode_macro svar");
     f.ready();
@@ -320,7 +320,7 @@ TEST(GcodeMacro, RenameExistingAtConnect) {
     // 'STATUS'.
     f.loadSection(
         "[gcode_macro STATUS]\n"
-        "gcode = ECHO renamed={{ params.X }}\n"
+        "gcode = ECHO renamed={ params.X }\n"
         "rename_existing = MYSTATUS\n",
         "gcode_macro STATUS");
     f.ready();
@@ -375,7 +375,7 @@ TEST(GcodeMacro, ActionRespondInfo) {
     Fixture f;
     f.loadSection(
         "[gcode_macro AINFO]\n"
-        "gcode = {{ action_respond_info(\"hello from macro\") }}\n",
+        "gcode = { action_respond_info(\"hello from macro\") }\n",
         "gcode_macro AINFO");
     f.ready();
     auto lines = f.run("AINFO");
@@ -386,7 +386,7 @@ TEST(GcodeMacro, ActionRaiseError) {
     Fixture f;
     f.loadSection(
         "[gcode_macro AERR]\n"
-        "gcode = {{ action_raise_error(\"custom failure\") }}\n",
+        "gcode = { action_raise_error(\"custom failure\") }\n",
         "gcode_macro AERR");
     f.ready();
     auto lines = f.run("AERR");
@@ -397,7 +397,7 @@ TEST(GcodeMacro, ActionEmergencyStop) {
     Fixture f;
     f.loadSection(
         "[gcode_macro ASTOP]\n"
-        "gcode = {{ action_emergency_stop(\"macro stop\") }}\n",
+        "gcode = { action_emergency_stop(\"macro stop\") }\n",
         "gcode_macro ASTOP");
     f.ready();
     f.run("ASTOP");
@@ -410,7 +410,7 @@ TEST(GcodeMacro, RenderErrorIsCommandError) {
     // undefined by default; force an error via bad filter instead.
     f.loadSection(
         "[gcode_macro RERR]\n"
-        "gcode = {{ 1 | badfilter }}\n",
+        "gcode = { 1 | badfilter }\n",
         "gcode_macro RERR");
     f.ready();
     auto lines = f.run("RERR");
