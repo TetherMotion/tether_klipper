@@ -168,6 +168,11 @@ public:
     /// Equivalent to upstream _mcu_identify; invoked by the
     /// 'klippy:mcu_identify' event (call directly in tests).
     void connectMcu();
+    /// Kick the get_config exchange (upstream MCUConfigHelper._connect).
+    /// Idempotent: HostInstance calls this directly so the exchange
+    /// finishes before module klippy:connect handlers run; the
+    /// registered klippy:connect handler no-ops on the second call.
+    void startConnectExchange() { onConnectEvent(); }
 
 private:
     // Event handlers (registered in ctor).
@@ -233,6 +238,9 @@ private:
     std::vector<std::string> initCmds_;
     uint32_t configCrc_ = 0;
     double mcuFreq_ = 0.;
+    /// Guards onConnectEvent against duplicate exchanges when
+    /// HostInstance pre-drives the exchange before klippy:connect.
+    bool connectExchangeStarted_ = false;
 
     // MCUConnectHelper state.
     bool isShutdown_ = false;

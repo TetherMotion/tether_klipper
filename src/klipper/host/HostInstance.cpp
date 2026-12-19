@@ -54,7 +54,19 @@ HostInstance::HostInstance(Options options)
     // Upstream reactor.run() exception path: a fatal callback error
     // becomes a printer shutdown, then the run loop observes run_result.
     reactor_.setErrorHandler([this](std::exception_ptr ep) {
-        (void)ep;
+        try
+        {
+            if (ep)
+                std::rethrow_exception(ep);
+        }
+        catch (const std::exception& e)
+        {
+            std::fprintf(stderr, "[reactor] exception: %s\n", e.what());
+        }
+        catch (...)
+        {
+            std::fprintf(stderr, "[reactor] unknown exception\n");
+        }
         try
         {
             printer_.invokeShutdown("Unhandled exception during run");
@@ -146,14 +158,16 @@ double HostInstance::connectPoll(double eventtime)
             allIdentified = allIdentified && m->isSerialConnected();
         if (!allIdentified)
             return nextWake;
+        // Upstream runs each MCU's _connect — the full get_config
+        // exchange — synchronously before any module klippy:connect
+        // handler.  Query sends are asynchronous in host2, so kick
+        // every MCU's exchange here and dispatch klippy:connect only
+        // after all exchanges complete (AwaitConfig below).
         connectStage_ = ConnectStage::AwaitConfig;
         try
         {
-            printer_.sendEventWhile(
-                "klippy:connect",
-                [this] {
-                    return printer_.stateMessage().second == "startup";
-                });
+            for (Mcu* m : mcus)
+                m->startConnectExchange();
         }
         catch (...)
         {
@@ -168,10 +182,30 @@ double HostInstance::connectPoll(double eventtime)
     if (connectStage_ == ConnectStage::AwaitConfig)
     {
         // Upstream _connect returns once every MCU's get_config exchange
-        // completed; klippy:ready then runs under assert_no_pause.
+        // completed; module klippy:connect handlers then run before
+        // klippy:ready under assert_no_pause.
         for (Mcu* m : mcus) {
             if (!m->isConfigDone())
                 return nextWake;
+        }
+        if (!connectHandlersSent_)
+        {
+            connectHandlersSent_ = true;
+            try
+            {
+                printer_.sendEventWhile(
+                    "klippy:connect",
+                    [this] {
+                        return printer_.stateMessage().second == "startup";
+                    });
+            }
+            catch (...)
+            {
+                reportConnectFailure(printer_, std::current_exception());
+                connectStage_ = ConnectStage::Idle;
+                return Reactor::NEVER;
+            }
+            return nextWake;
         }
         connectStage_ = ConnectStage::Idle;
     }

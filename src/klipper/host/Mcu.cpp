@@ -555,7 +555,17 @@ std::string Mcu::logInfo() const
 // klippy:connect — MCUConfigHelper._connect state machine
 // ---------------------------------------------------------------------------
 
-void Mcu::onConnectEvent() { connectQueryConfig(); }
+void Mcu::onConnectEvent()
+{
+    // HostInstance drives the config exchange directly so it completes
+    // before module klippy:connect handlers run (upstream ordering:
+    // mcu._connect is synchronous).  The registered klippy:connect
+    // handler re-fires afterwards — guard against a duplicate exchange.
+    if (connectExchangeStarted_)
+        return;
+    connectExchangeStarted_ = true;
+    connectQueryConfig();
+}
 
 void Mcu::connectQueryConfig()
 {

@@ -95,6 +95,7 @@ private:
     CallbackHandle connectHandle_;
     TimerHandle connectPollTimer_;
     ConnectStage connectStage_ = ConnectStage::Idle;
+    bool connectHandlersSent_ = false;
     bool started_ = false;
 };
 
