@@ -271,9 +271,22 @@ Webhooks::Webhooks(Printer& printer) : printer_(printer)
     // QueryStatusHelper alongside the WebHooks object.
     helpers_.push_back(std::make_shared<GCodeHelper>(printer_, *this));
     helpers_.push_back(std::make_shared<QueryStatusHelper>(printer_, *this));
+
+    // Upstream WebHooks.__init__ ends with self.sconn = ServerSocket(...).
+    // The socket self-disables without apiserver/debuginput.
+    serverSocket_ =
+        std::make_unique<WebhookServerSocket>(*this, printer_);
 }
 
 Webhooks::~Webhooks() = default;
+
+std::pair<bool, std::string> Webhooks::stats(double eventtime)
+{
+    // Upstream: return self.sconn.stats(eventtime) -> (False, "").
+    if (serverSocket_)
+        serverSocket_->stats(eventtime);
+    return {false, ""};
+}
 
 StatusMap Webhooks::getStatus(double eventtime)
 {

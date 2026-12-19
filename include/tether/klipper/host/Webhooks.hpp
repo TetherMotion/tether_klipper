@@ -25,6 +25,7 @@
 namespace tether::klipper::host {
 
 class Webhooks;
+class WebhookServerSocket;
 class GcodeDispatch;
 template<typename T>
 struct Task;
@@ -141,6 +142,16 @@ public:
     // -- PrinterObject ------------------------------------------------------
     bool hasGetStatus() const override { return true; }
     StatusMap getStatus(double eventtime) override;
+    /**
+     * Upstream WebHooks.stats -> ServerSocket.stats: the once-per-second
+     * unresponsive-client check. Returns {false, ""} like upstream.
+     */
+    std::pair<bool, std::string> stats(double eventtime) override;
+
+    /// The AF_UNIX apiserver transport (upstream self.sconn); nullptr
+    /// only if construction was skipped — upstream always creates it and
+    /// lets ServerSocket self-disable, so this is never null in practice.
+    WebhookServerSocket* serverSocket() const { return serverSocket_.get(); }
 
     // -- Endpoint registry -----------------------------------------------------
     /// Upstream register_endpoint: duplicate path -> WebRequestError.
@@ -220,6 +231,10 @@ private:
     std::vector<std::string> endpointOrder_;
     std::map<std::string, MuxEndpoint> muxEndpoints_;
     std::map<std::string, std::vector<RemoteMethodReg>> remoteMethods_;
+    /// Upstream self.sconn = ServerSocket(self, printer) — created last in
+    /// __init__, destroyed first (declared last) so client teardown never
+    /// references dead endpoint state.
+    std::unique_ptr<WebhookServerSocket> serverSocket_;
 };
 
 ///
