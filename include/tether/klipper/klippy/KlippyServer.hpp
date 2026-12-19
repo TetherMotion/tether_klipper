@@ -184,7 +184,8 @@ public:
     const config::ConfigParser& configParser() const { return configParser_; }
 
     // ------------------------------------------------------------------
-    // External handler callbacks (set by KlippyInstance)
+    // External handler callbacks (set by the host integration layer:
+    // KlippyInstance callbacks or KlippyServerHost2)
     // ------------------------------------------------------------------
 
     void setGcodeScriptHandler(std::function<void(const std::string&)> handler);
@@ -200,7 +201,6 @@ public:
     // File / sdcard configuration
     // ------------------------------------------------------------------
 
-    void setVirtualSdcard(std::shared_ptr<class VirtualSdcard> sd) { sdcard_ = std::move(sd); }
     void setFileRoot(const std::string& root) { fileRoot_ = root; }
 
     // ------------------------------------------------------------------
@@ -211,7 +211,7 @@ public:
     void recordGcodeResponse(const std::string& msg);
 
     // ------------------------------------------------------------------
-    // Registration helpers (for KlippyInstance / external setup)
+    // Registration helpers (for the host integration layer / external setup)
     // ------------------------------------------------------------------
 
     void registerPowerDevice(const std::string& name, const std::string& initialState = "off");
@@ -563,7 +563,7 @@ private:
     /// matching upstream dict assignment semantics.
     std::vector<std::string> objectOrder_;
 
-    // Callbacks (set by KlippyInstance)
+    // Callbacks (set by the host integration layer)
     std::function<void(const std::string&)> gcodeScriptHandler_;
     std::function<void()> restartHandler_;
     std::function<void()> firmwareRestartHandler_;
@@ -576,8 +576,6 @@ private:
     // Configuration
     config::ConfigParser configParser_;
 
-    // VirtualSdcard reference for file operations
-    std::shared_ptr<class VirtualSdcard> sdcard_;
     std::string fileRoot_ = "/tmp/tether_sdcard";
 
     // Temperature store (ring buffer of recent temperature readings)

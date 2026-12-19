@@ -1055,8 +1055,7 @@
             std::lock_guard<std::recursive_mutex> lock(instanceMutex_);
             server_.setState(PrinterState::Shutdown, "Emergency stop");
         });
-        // Wire VirtualSdcard and file root for file operations
-        server_.setVirtualSdcard(sdcard_);
+        // Wire file root for file operations
         server_.setFileRoot(config_.sdcardDir);
         // Wire print control endpoints to G-code callbacks
         server_.setPrintStartHandler([this]() {
