@@ -108,6 +108,23 @@ public:
     /**@brief Reset the queue (e.g. on connection re-establishment). */
     void reset();
 
+    /**
+     * @brief Set the wire-frequency model used for transmit-time
+     *        estimation (upstream serialqueue_set_wire_frequency).
+     *
+     * @param frequencyHz  CANBUS_FREQUENCY (CAN) or SERIAL_BAUD (UART).
+     * @param canMode      true for the CAN tunnel: each <=8-byte frame
+     *                     adds CANBUS_PACKET_BITS of overhead.
+     */
+    void setWireFrequency(double frequencyHz, bool canMode);
+
+    /**
+     * @brief Estimated time needed to put @p bytes on the wire
+     *        (upstream calculate_bittime). Returns 0 when no wire
+     *        frequency is configured.
+     */
+    double txSeconds(size_t bytes) const;
+
     /**@return The RTO estimator (for inspection/tuning). Not thread-safe; call from same thread as checkTimeouts. */
     const RtoEstimator& rtoEstimator() const { return rto_; }
 
@@ -120,6 +137,8 @@ private:
     std::deque<PendingBlock> pending_;
     RtoEstimator rto_;
     AckCallback ackCb_;
+    double wireFreqHz_ = 0.0;
+    bool canMode_ = false;
     mutable std::mutex mutex_;
 };
 

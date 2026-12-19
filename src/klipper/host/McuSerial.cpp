@@ -161,6 +161,7 @@ void McuSerial::connectCanbus(const std::string& canbusUuid, int nodeid,
     (void)uuid;
     (void)nodeid;
     (void)iface;
+    canSession_ = true;
     // The CAN transport (CanTransport) was already configured by Mcu at
     // construction time — nodeid-derived txid/rxid plus the SET_NODEID
     // admin frame sent on bus open. The remaining upstream steps map
@@ -192,6 +193,7 @@ void McuSerial::disconnect()
     transport_->close();
     serialQueue_.reset();
     blockReader_.reset();
+    canSession_ = false;
     upcomingQueues_.clear();
     readyQueues_.clear();
     connected_ = false;
@@ -313,6 +315,21 @@ void McuSerial::handleBlock(const protocol::MessageBlock& block)
         commandTable_ = std::make_unique<protocol::CommandTable>(dict_);
         identifying_ = false;
         connected_ = true;
+        // Upstream _start_session(fd_type='c'): wire_freq comes from
+        // CANBUS_FREQUENCY (not SERIAL_BAUD) and switches serialqueue
+        // to CAN bit-time accounting (8-byte frame overhead).
+        if (canSession_) {
+            auto it = dict_.constants().find("CANBUS_FREQUENCY");
+            if (it != dict_.constants().end()) {
+                if (auto v = std::get_if<int64_t>(&it->second))
+                    serialQueue_.setWireFrequency(
+                        static_cast<double>(*v), true);
+                else if (const auto* s =
+                             std::get_if<std::string>(&it->second))
+                    serialQueue_.setWireFrequency(
+                        std::stod(*s), true);
+            }
+        }
         if (onConnect_)
             onConnect_();
         return;

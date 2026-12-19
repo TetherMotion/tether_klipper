@@ -78,3 +78,21 @@ TEST(KlipperSerialQueue, WindowFull) {
     EXPECT_TRUE(sq.send(content).has_value());
     EXPECT_FALSE(sq.send(content).has_value()); // window full
 }
+
+TEST(KlipperSerialQueue, CanWireTimeModel) {
+    // Upstream calculate_bittime, SQT_CAN: bits = bytes*8 +
+    // ceil(bytes/8)*47 - 4, seconds = bits / CANBUS_FREQUENCY.
+    LoopbackTransportPair pair;
+    auto& host = pair.hostEnd();
+    SerialQueue sq(host);
+    // No wire frequency -> zero estimate (UART default unchanged).
+    EXPECT_DOUBLE_EQ(sq.txSeconds(64), 0.0);
+    sq.setWireFrequency(1000000.0, true);
+    // 8 bytes -> 1 pkt: (64 + 47 - 4) / 1e6 = 107e-6 s
+    EXPECT_DOUBLE_EQ(sq.txSeconds(8), 107e-6);
+    // 9 bytes -> 2 pkts: (72 + 94 - 4) / 1e6 = 162e-6 s
+    EXPECT_DOUBLE_EQ(sq.txSeconds(9), 162e-6);
+    // UART model: 10 bits/byte at baud.
+    sq.setWireFrequency(250000.0, false);
+    EXPECT_DOUBLE_EQ(sq.txSeconds(100), 100.0 * 10.0 / 250000.0);
+}

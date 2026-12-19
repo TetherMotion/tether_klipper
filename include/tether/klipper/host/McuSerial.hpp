@@ -364,6 +364,8 @@ private:
 
     bool connected_ = false;
     bool disconnecting_ = false;
+    /// True after connectCanbus — selects CANBUS_FREQUENCY wire model.
+    bool canSession_ = false;
     std::shared_ptr<bool> liveness_ = std::make_shared<bool>(true);
     std::function<void()> onConnect_;
     std::function<void()> onDisconnect_;
