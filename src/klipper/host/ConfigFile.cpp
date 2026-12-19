@@ -1507,15 +1507,8 @@ StatusMap PrinterConfig::getStatus() const
     StatusMap validateStatus = validator_.getStatus();
     for (auto& [k, v] : validateStatus.items)
         out.items[k] = std::move(v);
-    StatusList dep;
-    for (const auto& d : deprecated_)
-    {
-        StatusMap copy;
-        for (const auto& [k, v] : d.items)
-            copy.items[k] = cloneStatusValue(v);
-        dep.items.push_back(statusObject(std::move(copy)));
-    }
-    out.items["deprecation_warnings"] = statusArray(std::move(dep));
+    // Upstream does not expose deprecation entries via get_status —
+    // they are deduplicated in deprecated_ for logging only.
     return out;
 }
 

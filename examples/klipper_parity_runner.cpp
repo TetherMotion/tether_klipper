@@ -165,7 +165,27 @@ void runFixture(const std::string& cfgPath)
         for (const auto& line : resp)
             std::printf("  %s\n", line.c_str());
     }
-    std::printf("motion: N/A (no scripted motion in fixture)\n");
+
+    // -- motion probe ----------------------------------------------------
+    // G28 exercises kinematics + endstop/trsync emulation end to end;
+    // GET_POSITION afterwards reports the homed position.  Failures are
+    // recorded, not fatal — they are parity evidence.
+    sim->clearResponses();
+    std::string motionResult = "n/a";
+    try {
+        sim->exec("G28");
+        sim->exec("GET_POSITION");
+        motionResult = "ok";
+    } catch (const std::exception& e) {
+        motionResult = std::string("ERROR ") + e.what();
+    }
+    std::printf("motion_probe: %s\n", motionResult.c_str());
+    const auto& mresp = sim->responses();
+    if (!mresp.empty()) {
+        std::printf("motion_output:\n");
+        for (const auto& line : mresp)
+            std::printf("  %s\n", line.c_str());
+    }
 }
 
 } // namespace
