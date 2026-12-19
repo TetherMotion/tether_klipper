@@ -322,6 +322,10 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
     config.addEnumRange("pin", "PA0", 0, 16);
     config.addEnumRange("pin", "PB0", 16, 16);
     config.addEnumRange("pin", "PC0", 32, 16);
+    config.addEnumRange("pin", "PD0", 48, 16);
+    config.addEnumRange("pin", "PE0", 64, 16);
+    config.addEnumRange("pin", "PF0", 80, 16);
+    config.addEnumRange("pin", "PG0", 96, 16);
     config.addEnumValue("spi_bus", "spi1", 0);
     config.addEnumValue("spi_bus", "spi2", 1);
     config.addEnumValue("spi_bus", "spi3", 2);

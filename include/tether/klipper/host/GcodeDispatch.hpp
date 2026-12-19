@@ -124,6 +124,13 @@ public:
         return gcodeHelp_;
     }
 
+    /**
+     * All registered command names (sync + async, ready + not-ready
+     * maps) plus mux command names, sorted.  Upstream equivalent of
+     * `gcode._command_handlers` keys; used by the parity runner.
+     */
+    std::vector<std::string> registeredCommands() const;
+
     void registerOutputHandler(GcodeOutputCallback cb);
 
     // -- Dispatch ---------------------------------------------------------------

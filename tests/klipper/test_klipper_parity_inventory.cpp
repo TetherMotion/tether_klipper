@@ -149,8 +149,8 @@ TEST(ParityInventoryScan, MinimalCartesianHasExpectedShape) {
     EXPECT_NE(std::find(info.sections.begin(), info.sections.end(),
                         "stepper_x"),
               info.sections.end());
-    // [stepper_x] has 11 options in the fixture.
-    EXPECT_EQ(info.options["stepper_x"].size(), 11u);
+    // [stepper_x] has 12 options in the fixture.
+    EXPECT_EQ(info.options["stepper_x"].size(), 12u);
     EXPECT_EQ(info.options["stepper_x"][0], "step_pin");
 }
 

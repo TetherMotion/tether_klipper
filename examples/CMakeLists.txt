@@ -21,7 +21,8 @@ foreach(exe IN ITEMS
         klipper_bed_leveling
         klipper_moonraker_api
         klipper_printer_objects
-        klipper_config_macros)
+        klipper_config_macros
+        klipper_parity_runner)
     add_executable(${exe} ${exe}.cpp)
     target_link_libraries(${exe} PRIVATE tether_klipper)
 endforeach()

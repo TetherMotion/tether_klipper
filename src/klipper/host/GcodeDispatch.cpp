@@ -464,6 +464,22 @@ void GcodeDispatch::buildStatusCommands()
     statusCommands_ = std::move(commands);
 }
 
+std::vector<std::string> GcodeDispatch::registeredCommands() const
+{
+    std::set<std::string> names;
+    for (const auto& [cmd, _] : baseHandlers_)
+        names.insert(cmd);
+    for (const auto& [cmd, _] : readyHandlers_)
+        names.insert(cmd);
+    for (const auto& [cmd, _] : baseAsyncHandlers_)
+        names.insert(cmd);
+    for (const auto& [cmd, _] : readyAsyncHandlers_)
+        names.insert(cmd);
+    for (const auto& [cmd, _] : muxCommands_)
+        names.insert(cmd);
+    return {names.begin(), names.end()};
+}
+
 void GcodeDispatch::handleReady()
 {
     isPrinterReady_ = true;

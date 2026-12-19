@@ -1492,36 +1492,45 @@ Task<StatusMap> Mpu9250::processBatch(double /*eventtime*/)
 
 void registerAccelSensorModules(ModuleRegistry& registry)
 {
-    registry.registerModule(
-        "adxl345", ModuleKind::PrefixRequired, {},
-        [](ConfigWrapper& config) -> std::shared_ptr<PrinterObject> {
-            return std::make_shared<Adxl345>(config);
-        });
-    registry.registerModule(
-        "bmi160", ModuleKind::PrefixRequired, {},
-        [](ConfigWrapper& config) -> std::shared_ptr<PrinterObject> {
-            return std::make_shared<Bmi160>(config);
-        });
-    registry.registerModule(
-        "icm20948", ModuleKind::PrefixRequired, {},
-        [](ConfigWrapper& config) -> std::shared_ptr<PrinterObject> {
-            return std::make_shared<Icm20948>(config);
-        });
-    registry.registerModule(
-        "lis2dw", ModuleKind::PrefixRequired, {},
-        [](ConfigWrapper& config) -> std::shared_ptr<PrinterObject> {
-            return std::make_shared<Lis2dw>(config, Lis2dw::kLis2dwType);
-        });
-    registry.registerModule(
-        "lis3dh", ModuleKind::PrefixRequired, {},
-        [](ConfigWrapper& config) -> std::shared_ptr<PrinterObject> {
-            return std::make_shared<Lis2dw>(config, Lis2dw::kLis3dhType);
-        });
-    registry.registerModule(
-        "mpu9250", ModuleKind::PrefixRequired, {},
-        [](ConfigWrapper& config) -> std::shared_ptr<PrinterObject> {
-            return std::make_shared<Mpu9250>(config);
-        });
+    // Upstream registers load_config AND load_config_prefix for every
+    // accel chip (bare [adxl345] and [adxl345 name] both construct the
+    // same object), so both factories get the same lambda.
+    auto adxl345 = [](ConfigWrapper& config)
+        -> std::shared_ptr<PrinterObject> {
+        return std::make_shared<Adxl345>(config);
+    };
+    registry.registerModule("adxl345", ModuleKind::PrefixRequired,
+                            adxl345, adxl345);
+    auto bmi160 = [](ConfigWrapper& config)
+        -> std::shared_ptr<PrinterObject> {
+        return std::make_shared<Bmi160>(config);
+    };
+    registry.registerModule("bmi160", ModuleKind::PrefixRequired,
+                            bmi160, bmi160);
+    auto icm20948 = [](ConfigWrapper& config)
+        -> std::shared_ptr<PrinterObject> {
+        return std::make_shared<Icm20948>(config);
+    };
+    registry.registerModule("icm20948", ModuleKind::PrefixRequired,
+                            icm20948, icm20948);
+    auto lis2dw = [](ConfigWrapper& config)
+        -> std::shared_ptr<PrinterObject> {
+        return std::make_shared<Lis2dw>(config, Lis2dw::kLis2dwType);
+    };
+    registry.registerModule("lis2dw", ModuleKind::PrefixRequired,
+                            lis2dw, lis2dw);
+    auto lis3dh = [](ConfigWrapper& config)
+        -> std::shared_ptr<PrinterObject> {
+        return std::make_shared<Lis2dw>(config, Lis2dw::kLis3dhType);
+    };
+    registry.registerModule("lis3dh", ModuleKind::PrefixRequired,
+                            lis3dh, lis3dh);
+    auto mpu9250 = [](ConfigWrapper& config)
+        -> std::shared_ptr<PrinterObject> {
+        return std::make_shared<Mpu9250>(config);
+    };
+    registry.registerModule("mpu9250", ModuleKind::PrefixRequired,
+                            mpu9250, mpu9250);
 }
 
 } // namespace tether::klipper::host
