@@ -31,6 +31,7 @@
 #include "tether/klipper/host/PrinterStepper.hpp"
 #include "tether/klipper/host/Rail.hpp"
 #include "tether/klipper/host/StatusTypes.hpp"
+#include "tether/klipper/host/TmcDriver.hpp"
 
 namespace tether::klipper::host {
 namespace {
@@ -108,17 +109,18 @@ PhaseCalc::PhaseCalc(Printer* printer, std::string name,
 void PhaseCalc::lookupTmc()
 {
     // Upstream iterates TRINAMIC_DRIVERS and uses the first matching
-    // '<driver> <name>' object.  The host2 port has no TMC driver
-    // modules yet, so this normally finds nothing; when phases_ is
-    // disengaged (stats_only trackers) upstream would adopt the
-    // driver's phase count via get_phase_offset() — that API does not
-    // exist in the port, so phases stay disengaged and no history is
-    // allocated (same observable result as upstream without TMC).
+    // '<driver> <name>' object; when phases are not configured it
+    // adopts the driver's phase count via get_phase_offset().
     for (const char* driver : kTrinamicDrivers) {
         const std::string driverName = std::string(driver) + " " + name_;
         auto module = printer_->lookupObject(driverName, nullptr);
         if (module) {
             tmcModule_ = module;
+            if (!phases_) {
+                if (const auto* tmc =
+                        dynamic_cast<const TmcDriver*>(module.get()))
+                    phases_ = tmc->getPhaseOffset().second;
+            }
             break;
         }
     }
@@ -140,13 +142,20 @@ int PhaseCalc::calcPhase(TriggerStepper* /*stepper*/, int64_t trigMcuPos)
 {
     int64_t mcuPhaseOffset = 0;
     if (tmcModule_) {
-        // Upstream queries tmc_module.get_phase_offset(); no host2 TMC
-        // driver modules exist yet, so this path is unreachable in
-        // practice.  Mirror upstream: unknown offset is a command error
-        // unless debugoutput is set.
-        if (!printer_->startArgs().debugoutput.has_value())
-            throw CommandError("Stepper " + name_ + " phase unknown");
-        mcuPhaseOffset = 0;
+        // Upstream queries tmc_module.get_phase_offset() on every
+        // calc_phase; the MCU phase offset is only known after the
+        // driver's phase sync has run.  An unknown offset is a
+        // command error unless debugoutput is set.
+        const auto* tmc =
+            dynamic_cast<const TmcDriver*>(tmcModule_.get());
+        const std::optional<int64_t> off =
+            tmc ? tmc->getPhaseOffset().first : std::nullopt;
+        if (!off.has_value()) {
+            if (!printer_->startArgs().debugoutput.has_value())
+                throw CommandError("Stepper " + name_ + " phase unknown");
+        } else {
+            mcuPhaseOffset = *off;
+        }
     }
     if (!phases_.has_value())
         throw CommandError("Stepper " + name_ + " phase count unknown");

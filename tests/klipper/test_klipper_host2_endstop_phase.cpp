@@ -9,12 +9,23 @@
 
 #include <gtest/gtest.h>
 
+#include <map>
+#include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "host2_mcu_fixture.hpp"
 
 #include "tether/klipper/host/ConfigFile.hpp"
+#include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/EndstopPhase.hpp"
+#include "tether/klipper/host/Errors.hpp"
+#include "tether/klipper/host/Printer.hpp"
+#include "tether/klipper/host/Reactor.hpp"
+#include "tether/klipper/host/TmcComm.hpp"
+#include "tether/klipper/host/TmcDriver.hpp"
+#include "tether/klipper/host/TmcField.hpp"
 
 using namespace tether::klipper;
 using namespace tether::klipper::host;
@@ -275,4 +286,172 @@ TEST(EndstopPhase, OppositeConfiguredPhaseFails)
         &st.items.at("homed_axes").data);
     if (s)
         EXPECT_EQ(s->find('x'), std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// TMC phase-offset parity (upstream endstop_phase.py lookup_tmc /
+// calc_phase).  A stats_only PhaseCalc has no configured phase count;
+// upstream adopts the TMC driver's get_phase_offset()[1] and allocates
+// history, and calc_phase queries get_phase_offset() live — an unknown
+// MCU offset is a command error unless debugoutput is set.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Minimal TmcDevice fake — mirrors FakeTmcDevice in
+/// test_klipper_tmc_host2.cpp (driver constructors only touch the
+/// fields cache; register reads return 0).
+class FakeTmcDevice : public TmcDevice {
+public:
+    explicit FakeTmcDevice(std::shared_ptr<TmcFieldHelper> fields)
+        : fields_(std::move(fields))
+    {
+    }
+
+    TmcFieldHelper& fields() override { return *fields_; }
+    const std::map<std::string, uint32_t>& nameToReg() const override
+    {
+        return regs_;
+    }
+    const std::string& name() const override { return name_; }
+
+    Task<TmcRegRaw> getRegisterRaw(std::string) override
+    {
+        TmcRegRaw raw;
+        raw.data = 0;
+        co_return raw;
+    }
+    Task<void> setRegister(std::string, uint32_t,
+                           std::optional<double>) override
+    {
+        co_return;
+    }
+    std::optional<double> tmcFrequency() const override
+    {
+        return 12000000.;
+    }
+    Mcu* getMcu() override { return nullptr; }
+
+private:
+    std::shared_ptr<TmcFieldHelper> fields_;
+    std::map<std::string, uint32_t> regs_ = {
+        {"IHOLD_IRUN", 0x10}, {"GLOBALSCALER", 0x0B},
+        {"CHOPCONF", 0x6C},   {"DRV_CONF", 0x0A},
+        {"SGCSCONF", 0xC},    {"DRVCONF", 0xE},
+    };
+    std::string name_ = "stepper_x";
+};
+
+/// Field tables covering every register the driver constructors write
+/// (mirrors fakeFields() in test_klipper_tmc_host2.cpp; no DRV_STATUS so
+/// TmcStallguardDump stays inactive).
+TmcFieldHelper::AllFields epTmcFields()
+{
+    return {
+        {"IHOLD_IRUN",
+         {{"ihold", 0x1f}, {"irun", 0x1f << 8},
+          {"iholddelay", 0x0f << 16}}},
+        {"GLOBALSCALER", {{"globalscaler", 0xff}}},
+        {"CHOPCONF",
+         {{"vsense", 0x01 << 17}, {"mres", 0x0f << 24},
+          {"intpol", 0x01 << 28}}},
+        {"DRV_CONF", {{"current_range", 0x03}}},
+        {"SGCSCONF", {{"cs", 0x1f}, {"sgt", 0x7f << 8}}},
+        {"DRVCONF", {{"vsense", 0x01 << 6}, {"rdsel", 0x03 << 4}}},
+    };
+}
+
+/// Printer with a [tmc2209 stepper_x] driver registered as
+/// "tmc2209 stepper_x" over a fake device.  microsteps=16 -> mres=4 ->
+/// (256 >> 4) * 4 = 64 driver phases.
+struct TmcPhaseFixture {
+    explicit TmcPhaseFixture(bool debugoutput = false)
+    {
+        if (debugoutput)
+            args.debugoutput = std::string("/tmp/ep_phase_dbg");
+        printer = std::make_unique<Printer>(reactor, args);
+        fc = std::make_unique<ConfigFile>(
+            ConfigFileReader::buildFileconfig(
+                "[stepper_x]\nmicrosteps = 16\n\n"
+                "[tmc2209 stepper_x]\nrun_current = 0.7\n",
+                "test"));
+        tracking = std::make_shared<ConfigAccessTracking>();
+        cfg = std::make_unique<ConfigWrapper>(
+            printer.get(), fc.get(), tracking, "tmc2209 stepper_x");
+        fields = std::make_shared<TmcFieldHelper>(epTmcFields());
+        device = std::make_shared<FakeTmcDevice>(fields);
+        driver = std::make_shared<TmcDriver>(
+            *cfg, fields, device,
+            std::make_unique<Tmc2130CurrentHelper>(*cfg, *device, *fields),
+            std::shared_ptr<TmcVirtualPinHelper>{},
+            std::vector<std::string>{"DRV_STATUS"}, TmcReadTranslate{});
+        printer->addObject("tmc2209 stepper_x", driver);
+    }
+
+    Reactor reactor;
+    StartArgs args;
+    std::unique_ptr<Printer> printer;
+    std::unique_ptr<ConfigFile> fc;
+    ConfigAccessTrackingPtr tracking;
+    std::unique_ptr<ConfigWrapper> cfg;
+    std::shared_ptr<TmcFieldHelper> fields;
+    std::shared_ptr<FakeTmcDevice> device;
+    std::shared_ptr<TmcDriver> driver;
+};
+
+} // namespace
+
+TEST(EndstopPhase, StatsOnlyTrackerAdoptsTmcPhases)
+{
+    TmcPhaseFixture fx;
+    PhaseCalc calc(fx.printer.get(), "stepper_x");
+    EXPECT_FALSE(calc.phases_.has_value());
+    EXPECT_FALSE(calc.tmcModule_);
+
+    calc.lookupTmc();
+
+    ASSERT_TRUE(calc.tmcModule_);
+    ASSERT_TRUE(calc.phases_.has_value());
+    // Upstream adopts get_phase_offset()[1] as the phase count.
+    EXPECT_EQ(*calc.phases_, fx.driver->getPhaseOffset().second);
+    EXPECT_EQ(*calc.phases_, 64);
+    ASSERT_TRUE(calc.phaseHistory_.has_value());
+    EXPECT_EQ(calc.phaseHistory_->size(),
+              static_cast<size_t>(*calc.phases_));
+}
+
+TEST(EndstopPhase, ConfiguredPhasesNotOverriddenByTmc)
+{
+    TmcPhaseFixture fx;
+    // A configured [endstop_phase stepper_x] always passes its phase
+    // count; upstream does not overwrite it from the TMC driver.
+    PhaseCalc calc(fx.printer.get(), "stepper_x", 32);
+    calc.lookupTmc();
+    ASSERT_TRUE(calc.tmcModule_);
+    ASSERT_TRUE(calc.phases_.has_value());
+    EXPECT_EQ(*calc.phases_, 32);
+    ASSERT_TRUE(calc.phaseHistory_.has_value());
+    EXPECT_EQ(calc.phaseHistory_->size(), 32u);
+}
+
+TEST(EndstopPhase, CalcPhaseUnknownMcuOffsetThrows)
+{
+    TmcPhaseFixture fx;
+    PhaseCalc calc(fx.printer.get(), "stepper_x");
+    calc.lookupTmc();
+    ASSERT_TRUE(calc.tmcModule_);
+    // mcu_phase_offset is only populated by the driver's phase sync;
+    // without it (and without debugoutput) upstream raises
+    // "Stepper <name> phase unknown".
+    EXPECT_THROW(calc.calcPhase(nullptr, 100), CommandError);
+}
+
+TEST(EndstopPhase, CalcPhaseUnknownOffsetAllowedWithDebugoutput)
+{
+    TmcPhaseFixture fx(/*debugoutput=*/true);
+    PhaseCalc calc(fx.printer.get(), "stepper_x");
+    calc.lookupTmc();
+    ASSERT_TRUE(calc.tmcModule_);
+    // debugoutput set -> offset falls back to 0 (upstream behavior).
+    EXPECT_EQ(calc.calcPhase(nullptr, 100), 100 % 64);
 }
