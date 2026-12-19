@@ -1,0 +1,21 @@
+# Pinned Klipper upstream reference for host2 parity work.
+#
+# This file records the read-only behavioral baseline described in
+# KLIPPER-PLAN.md.  It is intentionally not a git submodule and is not linked
+# into Tether.  Upstream Klipper is GPL-licensed; Tether host2 code must be
+# implemented from observed behavior, not copied from upstream sources.
+#
+# Source repository: https://github.com/Klipper3d/klipper.git
+# Upstream branch inspected: master
+# Commit: ce7002bedf37e938bb483572949f3703ac6476cb
+# Tree:   6ef799751967f416eb0cac30a8d66af100eaf378
+#
+# Verify the commit with:
+#   git -C <klipper-checkout> rev-parse HEAD^{tree}
+#
+# Archive checksum used by the parity plan.  Regenerate with:
+#   git -C <klipper-checkout> archive --format=tar ce7002bedf37e938bb483572949f3703ac6476cb | sha256sum
+# SHA256 (tar): aeab8ec1744bde76f6949ba64e9d2d41e6af093937956d1f7ad1ecae84a8865b
+#
+# Licensing note: see KLIPPER-PLAN.md section 2.2 before copying any upstream
+# text, tests, fixtures, or documentation into this repository.

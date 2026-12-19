@@ -1,0 +1,36 @@
+[submodule "dependencies/jinja2cpp"]
+	path = dependencies/jinja2cpp
+	url = https://github.com/TetherMotion/Jinja2Cpp.git
+[submodule "dependencies/expected-lite"]
+	path = dependencies/expected-lite
+	url = https://github.com/martinmoene/expected-lite.git
+[submodule "dependencies/variant-lite"]
+	path = dependencies/variant-lite
+	url = https://github.com/martinmoene/variant-lite.git
+[submodule "dependencies/optional-lite"]
+	path = dependencies/optional-lite
+	url = https://github.com/martinmoene/optional-lite.git
+[submodule "dependencies/string-view-lite"]
+	path = dependencies/string-view-lite
+	url = https://github.com/martinmoene/string-view-lite.git
+[submodule "dependencies/glaze"]
+	path = dependencies/glaze
+	url = https://github.com/stephenberry/glaze.git
+[submodule "dependencies/rapidjson"]
+	path = dependencies/rapidjson
+	url = https://github.com/Tencent/rapidjson.git
+[submodule "dependencies/fmt"]
+	path = dependencies/fmt
+	url = https://github.com/fmtlib/fmt.git
+[submodule "dependencies/eigen"]
+	path = dependencies/eigen
+	url = https://github.com/eigen-mirror/eigen.git
+[submodule "dependencies/magic_enum"]
+	path = dependencies/magic_enum
+	url = https://github.com/Neargye/magic_enum.git
+[submodule "dependencies/argparse"]
+	path = dependencies/argparse
+	url = https://github.com/p-ranav/argparse.git
+[submodule "dependencies/atomic_queue"]
+	path = dependencies/atomic_queue
+	url = https://github.com/max0x7ba/atomic_queue.git
