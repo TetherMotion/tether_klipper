@@ -87,6 +87,23 @@ public:
     explicit CanTransport(CanTransportConfig config) : config_(std::move(config)) {}
     ~CanTransport() override;
 
+    /**
+     * @brief Test hook: factory consulted by openCan() when neither
+     *        config.can nor config.canFactory is set, before the
+     *        platform default (SocketCAN). Tests install a fake ICan
+     *        here to exercise Mcu's own CAN transport construction
+     *        (nodeid txid/rxid, SET_NODEID admin frame). Production
+     *        code leaves it empty. Not thread-safe; set before open().
+     */
+    static std::function<std::shared_ptr<tether::hal::ICan>(
+        const tether::hal::CanConfig&)>&
+    canFactoryOverrideForTest()
+    {
+        static std::function<std::shared_ptr<tether::hal::ICan>(
+            const tether::hal::CanConfig&)> factory;
+        return factory;
+    }
+
     bool open() override;
     bool isOpen() const override;
     void close() override;

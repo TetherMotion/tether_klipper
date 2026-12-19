@@ -39,8 +39,12 @@ bool CanTransport::openCan()
         return can_->open(config_.canConfig);
     if (config_.canFactory)
         can_ = config_.canFactory(config_.canConfig);
+    if (!can_) {
+        if (auto& overrideFactory = canFactoryOverrideForTest(); overrideFactory)
+            can_ = overrideFactory(config_.canConfig);
+    }
 #if defined(__linux__)
-    else
+    if (!can_)
         can_ = detail::createSocketCan();
 #endif
     if (!can_)

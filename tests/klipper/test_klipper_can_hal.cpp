@@ -12,8 +12,14 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstring>
 #include <filesystem>
+#include <span>
 #include <thread>
+
+#ifdef TETHER_KLIPPER_CAN
+#include "tether/klipper/transport/CanTransport.hpp"
+#endif
 
 using namespace tether::hal;
 
@@ -100,21 +106,60 @@ TEST(LinuxCanHal, CanFrameMaxDlc) {
 // ============================================================================
 
 TEST(LinuxCanHal, VcanLoopbackTest) {
-    // This test requires a vcan interface to be set up:
+    // Real SocketCAN round trip through CanTransport: two endpoints on
+    // vcan0 exchange a byte stream tunneled in 8-byte frames. Requires:
     //   sudo modprobe vcan
     //   sudo ip link add dev vcan0 type vcan
     //   sudo ip link set up vcan0
-    //
-    // We skip if vcan0 doesn't exist.
+    // Skipped when the interface is unavailable (CI without CAP_NET_ADMIN).
 
     namespace fs = std::filesystem;
     if (!fs::exists("/sys/class/net/vcan0")) {
         GTEST_SKIP() << "vcan0 interface not available (requires: sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0)";
     }
+#ifndef TETHER_KLIPPER_CAN
+    GTEST_SKIP() << "built without TETHER_KLIPPER_CAN";
+#else
+    using tether::klipper::transport::CanTransport;
+    using tether::klipper::transport::CanTransportConfig;
 
-    // If we have vcan0, try to open it
-    // Note: We can't directly instantiate LinuxCan from this test because
-    // it's in a separate compilation unit. This test serves as a placeholder
-    // for integration testing with real CAN hardware.
-    SUCCEED() << "vcan0 is available for integration testing";
+    CanTransportConfig ca;
+    ca.canConfig.interfaceName = "vcan0";
+    // vcan has no physical peer: the sender's CAN_RAW_LOOPBACK option is
+    // what feeds transmitted frames back into the local receive path, so
+    // it must be enabled for either direction to deliver.
+    ca.canConfig.loopback = true;
+    ca.txCanId = 0x100;
+    ca.rxCanId = 0x101;
+    CanTransportConfig cb;
+    cb.canConfig.interfaceName = "vcan0";
+    cb.canConfig.loopback = true;
+    cb.txCanId = 0x101;
+    cb.rxCanId = 0x100;
+    CanTransport a(ca), b(cb);
+    ASSERT_TRUE(a.open());
+    ASSERT_TRUE(b.open());
+
+    auto roundTrip = [&](CanTransport& tx, CanTransport& rx,
+                         const uint8_t* msg, size_t len) {
+        ASSERT_EQ(tx.write(std::span<const uint8_t>(msg, len)), len);
+        uint8_t buf[64] = {};
+        size_t got = 0;
+        for (int i = 0; i < 500 && got < len; ++i) {
+            got += rx.read(buf + got, sizeof(buf) - got);
+            if (got < len)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(got, len);
+        EXPECT_EQ(std::memcmp(buf, msg, len), 0);
+    };
+
+    const uint8_t hello[] = {'k', 'l', 'i', 'p', 'p', 'y', '!', '?'};
+    roundTrip(a, b, hello, sizeof(hello));
+    const uint8_t world[] = {0xde, 0xad, 0xbe, 0xef, 0x01, 0x02};
+    roundTrip(b, a, world, sizeof(world));
+
+    a.close();
+    b.close();
+#endif
 }

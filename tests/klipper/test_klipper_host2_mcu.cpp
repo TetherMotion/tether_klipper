@@ -31,8 +31,10 @@
 #include "tether/hal/ICan.hpp"
 #endif
 
+#include <algorithm>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -69,6 +71,10 @@ public:
     void close() override { open_ = false; }
     bool isOpen() const override { return open_; }
     bool send(const tether::hal::CanFrame& f) override {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            sentLog_.push_back(f);
+        }
         if (!open_ || !peer_) return false;
         std::lock_guard<std::mutex> lk(peer_->m_);
         peer_->rx_.push_back(f);
@@ -81,11 +87,17 @@ public:
         rx_.pop_front();
         return true;
     }
+    /// Frames this endpoint transmitted (including admin frames).
+    std::vector<tether::hal::CanFrame> sentLog() const {
+        std::lock_guard<std::mutex> lk(m_);
+        return sentLog_;
+    }
     tether::hal::CanStats stats() const override { return {}; }
 private:
     std::shared_ptr<FakeCanEndpoint> peer_;
     std::deque<tether::hal::CanFrame> rx_;
-    std::mutex m_;
+    std::vector<tether::hal::CanFrame> sentLog_;
+    mutable std::mutex m_;
     bool open_ = false;
 };
 #endif
@@ -94,7 +106,8 @@ struct Fixture {
     Fixture(const std::string& mcuSection =
                 "[mcu]\nserial = /tmp/klipper_host_test\n",
             const std::string& extraSections = "",
-            bool canbus = false)
+            bool canbus = false,
+            std::function<void(config::KlipperConfig&)> dictExtra = {})
     {
         // Upstream pins.add_printer_objects runs before mcu objects.
         printer.addObject("pins", std::make_shared<PrinterPins>());
@@ -105,6 +118,8 @@ struct Fixture {
         cfg.addResponse("shutdown static_string_id=%s clock=%u")
            .addResponse("is_shutdown static_string_id=%s clock=%u")
            .addResponse("starting");
+        if (dictExtra)
+            dictExtra(cfg);
         dict_ = cfg.build();
 
         std::string text = mcuSection + extraSections;
@@ -197,16 +212,23 @@ struct Fixture {
     std::shared_ptr<McuClockSync> sync_;
     std::shared_ptr<Mcu> mcu_;
 
-    void makeMcu()
+    void makeMcu(bool selfTransport = false)
     {
         sync_ = std::make_shared<McuClockSync>(reactor);
-        mcu_ = std::make_shared<Mcu>(*mcuConfig_, sync_, hostT_);
+        // selfTransport: no override — with canbus_uuid set the Mcu
+        // builds its own CanTransport (nodeid ids + SET_NODEID admin
+        // frame) and obtains the ICan via
+        // CanTransport::canFactoryOverrideForTest().
+        mcu_ = std::make_shared<Mcu>(*mcuConfig_, sync_,
+                                     selfTransport
+                                         ? nullptr
+                                         : hostT_);
     }
 
     /// Full connect: mcu_identify + clocksync connect chain.
-    void connectMcu()
+    void connectMcu(bool selfTransport = false)
     {
-        makeMcu();
+        makeMcu(selfTransport);
         mcu_->connectMcu();
         // The clocksync connect chain is reactor-timer paced (upstream
         // reactor.pause(+0.050) before each of 8 get_clock exchanges), so
@@ -752,5 +774,221 @@ TEST(McuCanbusE2E, FullSessionOverCanTransport) {
     EXPECT_NE(f.printer.lookupObject("canbus_stats mcu", nullptr), nullptr);
     // The SET_NODEID admin frame must have been emitted on bus open.
     // (It lands in the device endpoint's queue filtered out by rxid.)
+}
+
+/// Extra dictionary entries for the CAN uuid/status protocol checks
+/// (upstream canserial.c DECL_COMMAND get_canbus_id /
+/// DECL_COMMAND_FLAGS get_canbus_status).
+void addCanbusProtocolDict(config::KlipperConfig& cfg)
+{
+    cfg.addCommand("get_canbus_id");
+    cfg.addResponse("canbus_id canbus_uuid=%*s canbus_nodeid=%u");
+    cfg.addCommand("get_canbus_status");
+    cfg.addResponse(
+        "canbus_status rx_error=%u tx_error=%u tx_retries=%u"
+        " canbus_bus_state=%u");
+}
+
+/// RAII guard installing a fake ICan factory for
+/// CanTransport::canFactoryOverrideForTest (Mcu self-transport path).
+struct CanFactoryGuard {
+    explicit CanFactoryGuard(std::shared_ptr<FakeCanEndpoint> ep)
+    {
+        auto& slot = transport::CanTransport::canFactoryOverrideForTest();
+        prev_ = slot;
+        slot = [ep](const tether::hal::CanConfig&) { return ep; };
+    }
+    ~CanFactoryGuard()
+    {
+        transport::CanTransport::canFactoryOverrideForTest() = prev_;
+    }
+    std::function<std::shared_ptr<tether::hal::ICan>(
+        const tether::hal::CanConfig&)> prev_;
+};
+
+/// Register a device-side get_canbus_id responder. @p wrongFirst makes
+/// the first N replies carry a different UUID (upstream mismatch ->
+/// disconnect + retry path).
+void attachCanbusIdResponder(
+    device::KlipperDevice& dev, int wrongFirst = 0,
+    const std::vector<uint8_t>& uuidBytes =
+        {0x01, 0x23, 0x45, 0x67, 0x89, 0xab})
+{
+    auto calls = std::make_shared<int>(0);
+    dev.onCommand("get_canbus_id",
+                  [calls, wrongFirst, uuidBytes,
+                   &dev](const std::vector<protocol::ParamValue>&) {
+                      const int n = (*calls)++;
+                      std::vector<uint8_t> uuid = uuidBytes;
+                      if (n < wrongFirst && !uuid.empty())
+                          uuid[5] ^= 0xff; // wrong node uuid
+                      dev.sendResponse(
+                          "canbus_id canbus_uuid=%*s canbus_nodeid=%u",
+                          {protocol::ParamValue{.bytes = uuid,
+                                                .isInteger = false},
+                           protocol::ParamValue{.integer = 4}});
+                  });
+}
+
+TEST(McuCanbusProtocol, AdminFrameAndSessionIds) {
+    // Mcu builds its own CanTransport: SET_NODEID admin frame on bus
+    // open (id 0x3f0, <0x01><uuid 6B BE><nodeid>), session tunneled on
+    // txid=nodeid*2+256 / rxid=txid+1 (nodeid 4 -> 264/265).
+    Fixture f("[mcu]\ncanbus_uuid = 0123456789ab\n",
+              "", /*canbus=*/true, &addCanbusProtocolDict);
+    registerMiscModules(f.printer.moduleRegistry());
+    CanFactoryGuard guard(f.canHost_);
+    attachCanbusIdResponder(*f.dev_);
+    auto& devRef = *f.dev_;
+    devRef.onCommand(
+        "get_canbus_status",
+        [&devRef](const std::vector<protocol::ParamValue>&) {
+            devRef.sendResponse(
+                "canbus_status rx_error=%u tx_error=%u tx_retries=%u"
+                " canbus_bus_state=%u",
+                {protocol::ParamValue{.integer = 1},
+                 protocol::ParamValue{.integer = 2},
+                 protocol::ParamValue{.integer = 3},
+                 protocol::ParamValue{.integer = 0}});
+        });
+    f.connectMcu(/*selfTransport=*/true);
+    EXPECT_TRUE(f.mcu_->serial().isConnected());
+
+    // Admin frame: id 0x3f0, dlc 8, payload pinned byte-for-byte
+    // (upstream serialhdl.connect_canbus SET_NODEID).
+    const auto sent = f.canHost_->sentLog();
+    const auto adminIt = std::find_if(
+        sent.begin(), sent.end(),
+        [](const tether::hal::CanFrame& fr) { return fr.id == 0x3f0; });
+    ASSERT_NE(adminIt, sent.end()) << "no SET_NODEID admin frame";
+    EXPECT_EQ(adminIt->dlc, 8u);
+    const uint8_t want[8] = {0x01, 0x01, 0x23, 0x45,
+                             0x67, 0x89, 0xab, 0x04};
+    EXPECT_EQ(std::memcmp(adminIt->data, want, 8), 0);
+
+    // Every device->host frame must carry rxid 265 — the session only
+    // completes if the host's rx filter (txid+1) matches, which pins
+    // the nodeid->CAN-id calculation end to end.
+    const auto devSent = f.canDev_->sentLog();
+    ASSERT_FALSE(devSent.empty());
+    EXPECT_TRUE(std::all_of(devSent.begin(), devSent.end(),
+                            [](const tether::hal::CanFrame& fr) {
+                                return fr.id == 265;
+                            }));
+    // Host->device data frames all carry txid 264 (admin 0x3f0 exempt).
+    EXPECT_TRUE(std::all_of(
+        sent.begin(), sent.end(),
+        [](const tether::hal::CanFrame& fr) {
+            return fr.id == 264 || fr.id == 0x3f0;
+        }));
+}
+
+TEST(McuCanbusProtocol, UuidMismatchRetriesThenConnects) {
+    // Upstream: "Failed to match canbus_uuid - retrying.." then
+    // disconnect + connect_canbus again (fresh SET_NODEID admin frame).
+    Fixture f("[mcu]\ncanbus_uuid = 0123456789ab\n",
+              "", /*canbus=*/true, &addCanbusProtocolDict);
+    registerMiscModules(f.printer.moduleRegistry());
+    CanFactoryGuard guard(f.canHost_);
+    attachCanbusIdResponder(*f.dev_, /*wrongFirst=*/2);
+    f.connectMcu(/*selfTransport=*/true);
+    EXPECT_TRUE(f.mcu_->serial().isConnected());
+    // Initial attempt + two mismatched retries = 3 admin frames.
+    const auto sent = f.canHost_->sentLog();
+    const size_t admins = std::count_if(
+        sent.begin(), sent.end(),
+        [](const tether::hal::CanFrame& fr) { return fr.id == 0x3f0; });
+    EXPECT_EQ(admins, 3u);
+}
+
+TEST(McuCanbusProtocol, CanbusStatsStatusFields) {
+    Fixture f("[mcu]\ncanbus_uuid = 0123456789ab\n",
+              "", /*canbus=*/true, &addCanbusProtocolDict);
+    registerMiscModules(f.printer.moduleRegistry());
+    CanFactoryGuard guard(f.canHost_);
+    attachCanbusIdResponder(*f.dev_);
+    auto& devRef = *f.dev_;
+    devRef.onCommand(
+        "get_canbus_status",
+        [&devRef](const std::vector<protocol::ParamValue>&) {
+            devRef.sendResponse(
+                "canbus_status rx_error=%u tx_error=%u tx_retries=%u"
+                " canbus_bus_state=%u",
+                {protocol::ParamValue{.integer = 7},
+                 protocol::ParamValue{.integer = 5},
+                 protocol::ParamValue{.integer = 9},
+                 protocol::ParamValue{.integer = 2}});
+        });
+    f.connectMcu(/*selfTransport=*/true);
+    ASSERT_TRUE(f.mcu_->serial().isConnected());
+
+    // Upstream ordering: the 'mcu' object is registered before
+    // klippy:connect fires; canbus_stats binds its query on that event.
+    f.printer.addObject("mcu", f.mcu_);
+    f.printer.sendEvent("klippy:connect");
+    auto statsObj = f.printer.lookupObject("canbus_stats mcu", nullptr);
+    ASSERT_NE(statsObj, nullptr);
+    bool got = false;
+    for (int i = 0; i < 200 && !got; ++i) {
+        const double now = f.reactor.monotonic();
+        f.dev_->advanceClock(static_cast<uint32_t>(
+            f.dev_->clock().frequency() * 0.005));
+        f.dev_->pump();
+        f.mcu_->serial().pump();
+        f.reactor.pause(f.reactor.monotonic() + 0.005);
+        auto st = statsObj->getStatus(f.reactor.monotonic());
+        if (auto it = st.items.find("rx_error");
+            it != st.items.end() &&
+            std::holds_alternative<int64_t>(it->second.data)) {
+            got = true;
+            EXPECT_EQ(std::get<int64_t>(it->second.data), 7);
+            auto tx = st.items.find("tx_error");
+            ASSERT_NE(tx, st.items.end());
+            EXPECT_EQ(std::get<int64_t>(tx->second.data), 5);
+            auto rt = st.items.find("tx_retries");
+            ASSERT_NE(rt, st.items.end());
+            EXPECT_EQ(std::get<int64_t>(rt->second.data), 9);
+            auto bs = st.items.find("bus_state");
+            ASSERT_NE(bs, st.items.end());
+            EXPECT_EQ(std::get<int64_t>(bs->second.data), 2);
+        }
+    }
+    EXPECT_TRUE(got) << "canbus_stats never received get_canbus_status";
+}
+
+TEST(CanTransportRxFilter, DropsNonMatchingIds) {
+    // rxCanId filtering: frames with other CAN ids never reach the
+    // byte stream (upstream can.Filters equivalent).
+    auto hostEp = std::make_shared<FakeCanEndpoint>();
+    auto devEp = std::make_shared<FakeCanEndpoint>();
+    hostEp->link(devEp);
+    devEp->link(hostEp);
+
+    transport::CanTransportConfig hcfg;
+    hcfg.can = hostEp;
+    hcfg.txCanId = 264;
+    hcfg.rxCanId = 265;
+    transport::CanTransportConfig dcfg;
+    dcfg.can = devEp;
+    dcfg.txCanId = 300; // wrong id for the host's filter
+    dcfg.rxCanId = 264;
+    transport::CanTransport hostT(hcfg), devT(dcfg);
+    ASSERT_TRUE(hostT.open());
+    ASSERT_TRUE(devT.open());
+
+    const uint8_t payload[4] = {'a', 'b', 'c', 'd'};
+    ASSERT_EQ(devT.write(payload), 4u);
+    uint8_t buf[8] = {};
+    // Nothing should arrive: devT emits id 300, host only accepts 265.
+    EXPECT_EQ(hostT.read(buf, sizeof(buf)), 0u);
+
+    // Correct id is delivered.
+    transport::CanTransportConfig dcfg2 = dcfg;
+    dcfg2.txCanId = 265;
+    transport::CanTransport devT2(dcfg2);
+    ASSERT_TRUE(devT2.open());
+    ASSERT_EQ(devT2.write(payload), 4u);
+    EXPECT_EQ(hostT.read(buf, sizeof(buf)), 4u);
+    EXPECT_EQ(std::memcmp(buf, payload, 4), 0);
 }
 #endif
