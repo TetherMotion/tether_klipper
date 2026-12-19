@@ -20,6 +20,8 @@
 #   motion-soak       motion soak
 #   io-validation     I/O validation
 #   fault-injection   fault injection
+#   host-path         tether_klippy host path (upstream firmware or
+#                     klipper_posdrive_sim device backend)
 #
 # Results land in tests/klipper/hardware/results/*.json and are
 # summarized into tests/klipper/hardware/LAST_RUN.md (pass --no-log to
@@ -41,6 +43,7 @@ DEVICE="${KLIPPY_HW_DEVICE:-tcp:127.0.0.1:3777}"
 MCU2="${KLIPPY_HW_MCU2:-serial:/dev/ttyACM1:250000}"
 LOG=1
 DURATION=60
+BACKEND=""
 EXTRA_SETS=()
 
 usage() {
@@ -58,6 +61,7 @@ while [ $# -gt 0 ]; do
         --mcu2) MCU2="$2"; shift 2 ;;
         --duration) DURATION="$2"; shift 2 ;;
         --set) EXTRA_SETS+=("--set" "$2"); shift 2 ;;
+        --backend) BACKEND="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         -*) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
         *) POSITIONAL+=("$1"); shift ;;
@@ -68,7 +72,7 @@ if [ "${#POSITIONAL[@]}" -gt 0 ]; then
     GROUP="${POSITIONAL[0]}"
 fi
 
-ALL_GROUPS="mcu-firmware device-backend homing-probe multi-mcu motion-soak io-validation fault-injection"
+ALL_GROUPS="mcu-firmware device-backend homing-probe multi-mcu motion-soak io-validation fault-injection host-path"
 
 run_group() {
     local g="$1"; shift
@@ -89,6 +93,13 @@ run_group() {
             ;;
         fault-injection)
             "$PY" "$script" --transport "$MCU" "$@" 2>&1 | tee -a "$LOGFILE"
+            ;;
+        host-path)
+            # Drives tether_klippy itself; backend selectable via
+            # --backend upstream|device (default device = posdrive sim).
+            local backend_args=()
+            [ -n "$BACKEND" ] && backend_args=("--backend" "$BACKEND")
+            "$PY" "$script" "${backend_args[@]}" "$@" 2>&1 | tee -a "$LOGFILE"
             ;;
         device-backend|io-validation)
             # These target the Tether device backend (default: klipper_posdrive_sim).
@@ -121,7 +132,12 @@ EOF
 fi
 
 mkdir -p "$HW_DIR/results"
-LOGFILE="$HW_DIR/LAST_RUN.md"
+# --no-log: still run groups but discard the LAST_RUN.md transcript.
+if [ "$LOG" -eq 1 ]; then
+    LOGFILE="$HW_DIR/LAST_RUN.md"
+else
+    LOGFILE=/dev/null
+fi
 {
     echo "# LAST_RUN — KLIPPY-074 hardware validation"
     echo
@@ -133,13 +149,15 @@ LOGFILE="$HW_DIR/LAST_RUN.md"
 } > "$LOGFILE"
 
 FAILED=0
+# NB: named RUN_GROUPS, not GROUPS — some environments export a
+# readonly GROUPS array that would silently swallow the assignment.
 if [ "$GROUP" = "all" ]; then
-    GROUPS="$ALL_GROUPS"
+    RUN_GROUPS="$ALL_GROUPS"
 else
-    GROUPS="$GROUP"
+    RUN_GROUPS="$GROUP"
 fi
 
-for g in $GROUPS; do
+for g in $RUN_GROUPS; do
     run_group "$g"
     rc=$?
     if [ $rc -ne 0 ]; then

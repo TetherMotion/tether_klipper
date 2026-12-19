@@ -26,6 +26,7 @@
 #include "tether/klipper/config/StandardCommands.hpp"
 #include "tether/klipper/device/KlipperDevice.hpp"
 #include "tether/klipper/device/PeripheralEmu.hpp"
+#include "tether/klipper/device/TrsyncEmu.hpp"
 #include "tether/klipper/transport/TcpStreamTransport.hpp"
 
 #include <argparse/argparse.hpp>
@@ -76,6 +77,11 @@ int main(int argc, char* argv[]) {
     // peripheral command set over the wire.  Simulated pin levels/ADC
     // values are static unless changed through the emu API.
     kl::device::PeripheralEmu periph(device);
+    // Motion-aware trsync/endstop/stepper emulation (same model the
+    // host2 test fixture uses) so a klippy host can run real homing and
+    // stepping flows, not just posdrive.  Registered after PeripheralEmu
+    // so its endstop_query_state/queue_step handlers take precedence.
+    kl::device::TrsyncEmu motionEmu(device);
 
     std::printf("klipper_posdrive_sim: listening on tcp port %u, clock %u Hz\n",
                 port, clockFreq);
@@ -109,6 +115,7 @@ int main(int argc, char* argv[]) {
 
         device.tickPosdrives();
         periph.tick(device);
+        motionEmu.tick(device);
 
         if (verbose) {
             uint64_t ms = static_cast<uint64_t>(

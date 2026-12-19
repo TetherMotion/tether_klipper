@@ -69,10 +69,13 @@ void McuClockSync::connectStepUptime()
         [this](const ResponseParams& params) {
             if (params.items.empty())
                 throw McuError("Unable to obtain 'uptime' response");
+            // 'high'/'clock' are %u (uint32) params: mask to 32 bits so a
+            // sign-extended decode of values >= 2^31 cannot poison
+            // lastClock_ (same masking the get_clock path applies below).
             const uint64_t high = static_cast<uint64_t>(
-                asDouble(params.items.at("high")));
+                static_cast<uint32_t>(asDouble(params.items.at("high"))));
             const uint64_t low = static_cast<uint64_t>(
-                asDouble(params.items.at("clock")));
+                static_cast<uint32_t>(asDouble(params.items.at("clock"))));
             lastClock_ = (high << 32) | low;
             clockAvg_ = static_cast<double>(lastClock_);
             timeAvg_ = asDouble(params.items.at("#sent_time"));
