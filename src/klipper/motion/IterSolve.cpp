@@ -27,15 +27,17 @@ inline bool checkActive(const StepperKinematics& sk, const TrapqMove& m)
 }
 
 // Generate step times for a portion of a move
-int32_t genStepsRange(StepperKinematics& sk, StepCompress& sc, const TrapqMove& m,
-                      double absStart, double absEnd)
+int32_t genStepsRangePos(StepperKinematics& sk, StepCompress& sc,
+                         double movePrintTime, double moveDuration,
+                         double absStart, double absEnd,
+                         MovePosFn posFn, const void* posCtx)
 {
     const double halfStep = .5 * sk.stepDist;
-    double start = absStart - m.printTime, end = absEnd - m.printTime;
+    double start = absStart - movePrintTime, end = absEnd - movePrintTime;
     if (start < 0.)
         start = 0.;
-    if (end > m.moveT)
-        end = m.moveT;
+    if (end > moveDuration)
+        end = moveDuration;
     TimePos oldGuess{start, sk.commandedPos};
     TimePos guess = oldGuess;
     int sdir = sc.getStepDir();
@@ -72,7 +74,7 @@ int32_t genStepsRange(StepperKinematics& sk, StepCompress& sc, const TrapqMove& 
         // Calculate position at next_time guess
         oldGuess = guess;
         guess.time = nextTime;
-        guess.position = sk.calcPositionCb(&sk, m, nextTime);
+        guess.position = posFn(posCtx, nextTime);
         const double newGuessDist = guess.position - target;
         if (std::fabs(newGuessDist) > .000000001) {
             // Guess does not look close enough - update bounds
@@ -109,7 +111,7 @@ int32_t genStepsRange(StepperKinematics& sk, StepCompress& sc, const TrapqMove& 
         }
         // Found next step - submit it
         const int32_t ret =
-            sc.append(sdir, m.printTime, guess.time);
+            sc.append(sdir, movePrintTime, guess.time);
         if (ret)
             return ret;
         target = sdir ? target + halfStep + halfStep
@@ -146,7 +148,36 @@ double cartZPos(StepperKinematics*, const TrapqMove& m, double moveTime)
     return TrapQ::moveGetCoord(m, moveTime).z;
 }
 
+struct TrapqMovePosCtx {
+    StepperKinematics* sk;
+    const TrapqMove* m;
+};
+
+double trapqMovePos(const void* ctx, double moveTime)
+{
+    const auto* c = static_cast<const TrapqMovePosCtx*>(ctx);
+    return c->sk->calcPositionCb(c->sk, *c->m, moveTime);
+}
+
+// Generate step times for a portion of a trapq move
+int32_t genStepsRange(StepperKinematics& sk, StepCompress& sc,
+                      const TrapqMove& m, double absStart, double absEnd)
+{
+    const TrapqMovePosCtx ctx{&sk, &m};
+    return genStepsRangePos(sk, sc, m.printTime, m.moveT, absStart,
+                            absEnd, trapqMovePos, &ctx);
+}
+
 } // namespace
+
+int32_t itersolveGenStepsRange(StepperKinematics& sk, StepCompress& sc,
+                               double movePrintTime, double moveDuration,
+                               double absStart, double absEnd,
+                               MovePosFn posFn, const void* posCtx)
+{
+    return genStepsRangePos(sk, sc, movePrintTime, moveDuration,
+                            absStart, absEnd, posFn, posCtx);
+}
 
 // Generate step times for a range of moves on the trapq
 int32_t itersolveGenerateSteps(StepperKinematics& sk, StepCompress& sc,

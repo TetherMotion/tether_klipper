@@ -31,6 +31,37 @@ class TrapQ;
 using StepBatchSink =
     std::function<void(std::deque<QueuedStepMessage>&&)>;
 
+/// Alternative step-time source for SyncEmitter::generateSteps.
+///
+/// When installed via SyncEmitter::setStepSource, it replaces
+/// itersolveGenerateSteps (the TrapQ path). Used by the Tether
+/// motion-kernel backend, which feeds planned MotionPlan windows
+/// through itersolveGenStepsRange instead of trapezoid moves.
+class IStepSource {
+public:
+    virtual ~IStepSource() = default;
+
+    /// Generate steps up to genStepsTime (absolute print time).
+    /// Mirrors itersolveGenerateSteps semantics, including updating
+    /// StepperKinematics::lastFlushTime/lastMoveTime/commandedPos.
+    /// Returns 0 or kStepcompressErrorRet propagated from stepcompress.
+    virtual int32_t generateSteps(StepperKinematics& sk,
+                                  StepCompress& sc,
+                                  double genStepsTime) = 0;
+
+    /**
+     * @brief Return the print-time of the next likely stepper activity
+     * within the flush window, or 0 (upstream itersolve_check_active
+     * semantics; drives stepper-enable callbacks).
+     */
+    virtual double checkActive(StepperKinematics& sk, double flushTime)
+    {
+        (void)sk;
+        (void)flushTime;
+        return 0.;
+    }
+};
+
 /// Per-stepper message generator with a background thread
 /// (upstream `struct syncemitter`).
 class SyncEmitter {
@@ -43,6 +74,11 @@ public:
     StepCompress* getStepcompress() { return sc_.get(); }
     void setStepperKinematics(StepperKinematics* sk) { sk_ = sk; }
     StepperKinematics* getStepperKinematics() { return sk_; }
+
+    /// Install an alternative step source (nullptr restores the
+    /// TrapQ/itersolve path). The source must outlive the emitter.
+    void setStepSource(IStepSource* src) { stepSource_ = src; }
+    IStepSource* stepSource() const { return stepSource_; }
 
     /// Queue an mcu command that will consume space in the mcu move
     /// queue (upstream syncemitter_queue_msg).
@@ -64,6 +100,7 @@ private:
     std::deque<QueuedStepMessage> msgQueue_;
     std::unique_ptr<StepCompress> sc_;
     StepperKinematics* sk_ = nullptr;
+    IStepSource* stepSource_ = nullptr;
     std::string name_;
     // Step generation parameters staged by startGenSteps() and consumed
     // by generateSteps() inside finalizeGenSteps().  Generation runs

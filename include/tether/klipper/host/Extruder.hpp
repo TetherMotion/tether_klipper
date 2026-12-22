@@ -132,6 +132,15 @@ public:
 
     // -- Upstream PrinterExtruder surface -------------------------------------
     double getLastPosition() const { return lastPosition_; }
+    /// Update the tracked E position. Normally written by processMove;
+    /// the TetherKernel motion backend bypasses processMove and calls
+    /// this from ToolHead::move instead.
+    void setLastPosition(double pos) { lastPosition_ = pos; }
+    /// Configured extrusion-only velocity/accel limits (upstream
+    /// max_extrude_only_velocity/accel) — used as hardware E limits by
+    /// the TetherKernel backend.
+    double maxExtrudeOnlyVelocity() const { return maxEVelocity_; }
+    double maxExtrudeOnlyAccel() const { return maxEAccel_; }
     Heater* getHeater() const { return heater_; }
     motion::TrapQ* getTrapq() const { return trapq_; }
     std::string getAxisGcodeId() const override { return "E"; }

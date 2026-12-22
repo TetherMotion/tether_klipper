@@ -28,6 +28,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,12 @@ public:
         McuTransportFactory mcuTransportFactory;
         /// Additional module registration hook run after the standard set.
         std::function<void(ModuleRegistry&)> moduleRegistrar;
+        /**
+         * Programmatic motion-backend selection ("trapq" | "tether"),
+         * forwarded to the ToolHead. Overrides the [printer]
+         * motion_executor config key; empty = config/default (trapq).
+         */
+        std::optional<std::string> motionExecutor;
     };
 
     HostInstance();

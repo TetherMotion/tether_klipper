@@ -66,6 +66,32 @@ struct StepperKinematics {
 int32_t itersolveGenerateSteps(StepperKinematics& sk, StepCompress& sc,
                                double flushTime);
 
+/// Position-function callback evaluated at move-local time (seconds
+/// into the move). `ctx` is caller-owned and must outlive the call.
+using MovePosFn = double (*)(const void* ctx, double moveTime);
+
+/**
+ * @brief Core step solver over an arbitrary position function.
+ *
+ * Identical numerics to the TrapqMove path inside
+ * itersolveGenerateSteps: solves (secant + bisection fallback) for the
+ * times at which posFn crosses each half-step boundary and feeds
+ * stepcompress. Used by alternative motion backends (e.g. the Tether
+ * motion kernel) that supply planned position functions instead of
+ * trapezoid moves.
+ *
+ * @param movePrintTime  Absolute print time at move start (sc.append).
+ * @param moveDuration   Move duration in seconds (posFn time domain).
+ * @param absStart       Absolute print-time range start.
+ * @param absEnd         Absolute print-time range end.
+ * @param posFn          Position callback (stepper coordinate, mm).
+ * @param posCtx         Opaque context forwarded to posFn.
+ */
+int32_t itersolveGenStepsRange(StepperKinematics& sk, StepCompress& sc,
+                               double movePrintTime, double moveDuration,
+                               double absStart, double absEnd,
+                               MovePosFn posFn, const void* posCtx);
+
 /// Return the print_time of the first move likely to move this stepper
 /// within the flush window, or 0 if none (upstream itersolve_check_active).
 double itersolveCheckActive(StepperKinematics& sk, double flushTime);

@@ -349,8 +349,14 @@ void MCUStepper::addActiveCallback(std::function<void(double)> cb)
 
 void MCUStepper::checkActive(double mustFlushTime, double maxStepGenTime)
 {
-    const double ret = motion::itersolveCheckActive(
-        *stepperKinematics_, maxStepGenTime);
+    // TetherKernel backend: the step source knows upcoming plan
+    // windows; otherwise consult the trapq as upstream.
+    const double ret =
+        (syncemitter_ && syncemitter_->stepSource())
+            ? syncemitter_->stepSource()->checkActive(
+                  *stepperKinematics_, maxStepGenTime)
+            : motion::itersolveCheckActive(*stepperKinematics_,
+                                           maxStepGenTime);
     if (ret == 0.)
         return; // stepper still not active
     motionQueuing_->unregisterFlushCallback(*flushCallbackId_);

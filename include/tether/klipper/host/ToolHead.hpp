@@ -23,6 +23,7 @@
 namespace tether::klipper::motion {
 class MotionQueuing;
 class DripCompletion;
+class IMotionBackend;
 }
 
 namespace tether::klipper::host {
@@ -89,7 +90,14 @@ inline constexpr double kPrimingCmdTime = 0.100;
 
 class ToolHead : public PrinterObject, public MoveTransform {
 public:
-    explicit ToolHead(ConfigWrapper& config);
+    /**
+     * @param executorOverride  Programmatic motion-backend selection
+     *        ("trapq" | "tether"); overrides the [printer]
+     *        motion_executor config key. Empty = config/default.
+     */
+    explicit ToolHead(ConfigWrapper& config,
+                      std::optional<std::string> executorOverride =
+                          std::nullopt);
     ~ToolHead() override;
 
     // -- Identity / status ----------------------------------------------------
@@ -237,6 +245,17 @@ private:
     std::pair<double, double>
     dripLoadTrapq(std::unique_ptr<motion::Move> submitMove);
 
+    /// Select + construct the motion backend (TrapQ default, or the
+    /// Tether motion kernel when configured/requested).
+    void initMotionBackend(ConfigWrapper& config,
+                           const std::optional<std::string>&
+                               executorOverride);
+    /// Advance print_time / MCU-activity bookkeeping after backend
+    /// motion was emitted (TetherKernel path).
+    void syncBackendMotion();
+    /// LookAheadQueue::isEmpty equivalent for the active backend.
+    bool lookaheadEmpty() const;
+
     Printer* printer_ = nullptr;
     std::string name_ = "toolhead";
     Mcu* mcu_ = nullptr;
@@ -244,6 +263,8 @@ private:
     std::unique_ptr<Kinematics> kin_;
     std::unique_ptr<motion::LookAheadQueue> lookahead_;
     motion::TrapQ* trapq_ = nullptr;
+    /// Active motion backend; nullptr = upstream TrapQ path.
+    std::unique_ptr<motion::IMotionBackend> backend_;
 
     Coord commandedPos_ = Coord(4, 0.);
     double printTime_ = 0.;
@@ -274,8 +295,12 @@ private:
 /**
  * @brief Upstream toolhead.add_printer_objects(config): phase-1 provider
  * that loads [printer] and registers the 'toolhead' object.
+ * @param executorOverride  Programmatic motion-backend selection
+ *        forwarded to the ToolHead ctor (HostInstance::Options).
  */
-void addPrinterObjectsToolhead(ConfigWrapper& config);
+void addPrinterObjectsToolhead(
+    ConfigWrapper& config,
+    std::optional<std::string> executorOverride = std::nullopt);
 
 } // namespace tether::klipper::host
 

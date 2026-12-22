@@ -47,8 +47,8 @@ HostInstance::HostInstance(Options options)
             addPrinterObjectsPins(config);
             addPrinterObjectsMcu(config, options_.mcuTransportFactory);
         });
-    printer_.addObjectProvider(1, [](ConfigWrapper& config) {
-        addPrinterObjectsToolhead(config);
+    printer_.addObjectProvider(1, [this](ConfigWrapper& config) {
+        addPrinterObjectsToolhead(config, options_.motionExecutor);
     });
 
     // Upstream reactor.run() exception path: a fatal callback error

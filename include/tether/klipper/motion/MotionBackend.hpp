@@ -1,0 +1,108 @@
+#ifndef TETHER_KLIPPER_MOTION_MOTIONBACKEND_HPP
+#define TETHER_KLIPPER_MOTION_MOTIONBACKEND_HPP
+
+// Motion-execution backend selection for ToolHead.
+//
+// Two backends implement the same "validated move in -> steps out"
+// contract:
+//
+//   TrapQ         — upstream klippy path: LookAheadQueue (junction
+//                   deviation) -> per-axis TrapQ trapezoids ->
+//                   itersolveGenerateSteps -> StepCompress -> queue_step.
+//   TetherKernel  — Tether motion kernel: MotionExecutor buffers moves,
+//                   plans windowed MotionPlans (Pareto/SCurve profiler),
+//                   and feeds sampled per-stepper position functions
+//                   through itersolveGenStepsRange into the same
+//                   StepCompress -> queue_step pipeline.
+//
+// The selection is made once at initialization, either programmatically
+// (HostInstance::Options::motionExecutor) or via the [printer]
+// "motion_executor" config key.
+
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace tether::klipper::motion {
+
+/// Available motion-execution backends.
+enum class MotionBackendKind {
+    /// Upstream klippy trapezoid path (default).
+    TrapQ,
+    /// Tether motion kernel (MotionExecutor + MotionPlan windows).
+    TetherKernel,
+};
+
+/// Parse a backend name ("trapq", "tether", "tether_kernel").
+/// Returns std::nullopt on unknown values.
+std::optional<MotionBackendKind> motionBackendKindFromString(
+    const std::string& name);
+
+/// Canonical config/option name for a backend kind.
+const char* motionBackendKindName(MotionBackendKind kind);
+
+/**
+ * @brief ToolHead-facing motion-execution backend interface.
+ *
+ * Contract mirrors the upstream toolhead responsibilities that the
+ * TrapQ path performs via LookAheadQueue + TrapQ + processMove:
+ * buffering, planning, dwell gaps, position rebasing (homing/G92),
+ * and reporting the print-time through the end of all queued motion.
+ */
+class IMotionBackend {
+public:
+    virtual ~IMotionBackend() = default;
+
+    /// Which backend this is.
+    virtual MotionBackendKind kind() const = 0;
+
+    /**
+     * @brief Queue a validated move.
+     * @param endPos       Absolute target position; indices 0..2 = XYZ mm,
+     *                     index 3 = primary extruder E (mm). Extra axes
+     *                     beyond index 3 are not representable — the
+     *                     TetherKernel backend rejects them at
+     *                     configuration time.
+     * @param feedMmPerMin Path feed rate in mm/min (speed override and
+     *                     kinematics-imposed clamps already applied).
+     */
+    virtual void move(const std::vector<double>& endPos,
+                      double feedMmPerMin) = 0;
+
+    /// Plan and emit all buffered (not yet planned) motion.
+    virtual void flush() = 0;
+
+    /// Schedule a dwell gap on the motion timeline (flushes pending
+    /// motion first, matching upstream toolhead.dwell).
+    virtual void dwell(double seconds) = 0;
+
+    /**
+     * @brief Rebase the logical position after homing/G92.
+     * XYZ axes take newPos[0..2]; extra (E) axes keep their current
+     * executor position — upstream toolhead.set_position only rebases
+     * XYZ.
+     */
+    virtual void setPosition(const std::vector<double>& newPos) = 0;
+
+    /// True when no moves are buffered awaiting planning (analogous to
+    /// LookAheadQueue::isEmpty — emitted-but-unstepped windows do not
+    /// count, matching upstream where trapq content is invisible).
+    virtual bool drained() const = 0;
+
+    /// Print time through the end of all planned/emitted motion.
+    virtual double plannedPrintTime() const = 0;
+
+    /**
+     * @brief Re-anchor the executor timeline so that
+     * plannedPrintTime() == printTime. Called whenever ToolHead
+     * resyncs print_time (idle catch-up, post-homing).
+     */
+    virtual void setPrintTimeAnchor(double printTime) = 0;
+
+    /// Drop buffered (not yet planned) moves — klippy:shutdown.
+    virtual void reset() = 0;
+};
+
+} // namespace tether::klipper::motion
+
+#endif // TETHER_KLIPPER_MOTION_MOTIONBACKEND_HPP

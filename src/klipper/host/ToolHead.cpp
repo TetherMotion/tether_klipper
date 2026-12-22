@@ -17,7 +17,9 @@
 #include "tether/klipper/host/Kinematics.hpp"
 #include "tether/klipper/host/Mcu.hpp"
 #include "tether/klipper/host/Printer.hpp"
+#include "tether/klipper/motion/MotionBackend.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
+#include "tether/klipper/motion/TetherMotionBackend.hpp"
 
 namespace tether::klipper::host {
 
@@ -39,9 +41,48 @@ host::Task<void> sleepUntil(host::Reactor& reactor, double wakeTime)
     co_await done;
 }
 
+/// Build the TetherKernel backend's kinematic limits from toolhead
+/// velocity/accel limits plus the primary extruder's E-axis limits.
+/// Path limits are set generously — the per-axis constraints do the
+/// real work (upstream has no path-level limit; the kernel defaults
+/// would throttle diagonal motion).
+motion::TetherMotionBackend::Limits makeExecutorLimits(
+    double maxVel, double maxAccel, double eVel, double eAccel)
+{
+    using Limits = motion::TetherMotionBackend::Limits;
+    Limits lim;
+    lim.axis.maxVelocity = {maxVel, maxVel, maxVel, eVel};
+    lim.axis.maxAcceleration = {maxAccel, maxAccel, maxAccel, eAccel};
+    // Jerk/snap stay disabled (AxisLimits flags default false) —
+    // upstream trapezoids have no jerk limit either.
+    const double pathScale = 4.;
+    lim.path.maxPathVelocity =
+        pathScale * std::max({maxVel, eVel, 1.});
+    lim.path.maxPathAcceleration =
+        pathScale * std::max({maxAccel, eAccel, 1.});
+    lim.path.maxPathJerk = 1e12;
+    lim.path.maxPathSnap = 1e15;
+    lim.path.maxCentripetalAcceleration = 1e12;
+    return lim;
+}
+
+/// E-axis limits for the backend: upstream applies
+/// max_extrude_only_* only to extrusion-only moves; the kernel treats
+/// them as the hardware E limits they physically are (same convention
+/// as MotionDispatcher).
+std::pair<double, double> extruderLimits(ExtraAxisHandler* ea,
+                                         double maxVel, double maxAccel)
+{
+    auto* pe = dynamic_cast<PrinterExtruder*>(ea);
+    if (pe)
+        return {pe->maxExtrudeOnlyVelocity(), pe->maxExtrudeOnlyAccel()};
+    return {maxVel * 2., maxAccel * 2.};
+}
+
 } // namespace
 
-ToolHead::ToolHead(ConfigWrapper& config)
+ToolHead::ToolHead(ConfigWrapper& config,
+                   std::optional<std::string> executorOverride)
     : PrinterObject(config.getPrinter())
     , printer_(config.getPrinter())
 {
@@ -104,13 +145,70 @@ ToolHead::ToolHead(ConfigWrapper& config)
     } catch (...) {
         throw ConfigError("Error loading kinematics '" + kinName + "'");
     }
+    initMotionBackend(config, executorOverride);
     // Upstream registers klippy:shutdown -> _handle_shutdown.
     printer_->registerEventHandler("klippy:shutdown",
                                    [this](const EventArgs&) {
                                        canPause_ = false;
                                        lookahead_->reset();
+                                       if (backend_)
+                                           backend_->reset();
                                        return StatusValue{};
                                    });
+}
+
+void ToolHead::initMotionBackend(
+    ConfigWrapper& config, const std::optional<std::string>& executorOverride)
+{
+    std::string sel;
+    if (executorOverride && !executorOverride->empty())
+        sel = *executorOverride;
+    else if (auto cfgVal = config.getOr("motion_executor", std::string{}))
+        sel = *cfgVal;
+    if (sel.empty())
+        sel = "trapq";
+    const auto kind = motion::motionBackendKindFromString(sel);
+    if (!kind)
+        throw ConfigError("Invalid motion_executor '" + sel +
+                          "' (expected trapq|tether)");
+    if (*kind == motion::MotionBackendKind::TrapQ)
+        return;
+
+    // TetherKernel: E limits are provisional until setExtruder binds the
+    // real PrinterExtruder (limits are refreshed there).
+    const auto [eVel, eAccel] =
+        extruderLimits(extraAxes_.empty() ? nullptr : extraAxes_[0],
+                       maxVelocity_, maxAccel_);
+    motion::TetherMotionBackend::Config bcfg;
+    bcfg.limits =
+        makeExecutorLimits(maxVelocity_, maxAccel_, eVel, eAccel);
+    bcfg.bufferTimeHighSec = kBufferTimeHigh;
+    auto backend =
+        std::make_unique<motion::TetherMotionBackend>(bcfg);
+    backend->bindKinematicSteppers(kin_->getSteppers());
+    backend->setPaProvider([this]() {
+        motion::TetherMotionBackend::PaParams pa;
+        auto* pe = dynamic_cast<PrinterExtruder*>(getExtruder());
+        if (pe && pe->extruderStepper()) {
+            pa.advance = pe->extruderStepper()->pressureAdvance();
+            pa.smoothTime = pe->extruderStepper()->smoothTime();
+        }
+        return pa;
+    });
+    backend->setPrintTimeAnchor(printTime_);
+    backend_ = std::move(backend);
+}
+
+void ToolHead::syncBackendMotion()
+{
+    const double pt = backend_->plannedPrintTime();
+    advanceMoveTime(pt);
+    motionQueuing_->noteMcuMovequeueActivity(pt);
+}
+
+bool ToolHead::lookaheadEmpty() const
+{
+    return backend_ ? backend_->drained() : lookahead_->isEmpty();
 }
 
 ToolHead::~ToolHead() = default;
@@ -137,6 +235,17 @@ std::tuple<double, double, double, double> ToolHead::setMaxVelocities(
     if (minCruiseRatio)
         minCruiseRatio_ = *minCruiseRatio;
     calcJunctionDeviation();
+    if (backend_) {
+        const auto [eVel, eAccel] = extruderLimits(
+            extraAxes_.empty() ? nullptr : extraAxes_[0], maxVelocity_,
+            maxAccel_);
+        auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
+            backend_.get());
+        if (tb)
+            tb->setBaseLimits(
+                makeExecutorLimits(maxVelocity_, maxAccel_, eVel,
+                                   eAccel));
+    }
     return {maxVelocity_, maxAccel_, squareCornerVelocity_,
             minCruiseRatio_};
 }
@@ -206,7 +315,21 @@ void ToolHead::flushLookahead(bool isRunout)
 {
     // Transit from "NeedPrime"/"Priming"/main state to "NeedPrime"
     const double prevPrintTime = printTime_;
-    processLookahead();
+    if (backend_) {
+        // Mirror processLookahead's special-state transition: resync
+        // print_time, re-anchor the executor timeline, then emit all
+        // buffered windows.
+        if (!specialQueuingState_.empty() && !backend_->drained()) {
+            specialQueuingState_.clear();
+            needCheckPause_ = -1.;
+            calcPrintTime();
+            backend_->setPrintTimeAnchor(printTime_);
+        }
+        backend_->flush();
+        syncBackendMotion();
+    } else {
+        processLookahead();
+    }
     specialQueuingState_ = "NeedPrime";
     needCheckPause_ = -1.;
     lookahead_->setFlushTime(kBufferTimeHigh);
@@ -261,6 +384,11 @@ double ToolHead::getLastMoveTime()
     if (!specialQueuingState_.empty()) {
         flushLookahead();
         calcPrintTime();
+        if (backend_)
+            backend_->setPrintTimeAnchor(printTime_);
+    } else if (backend_) {
+        backend_->flush();
+        syncBackendMotion();
     } else {
         processLookahead();
     }
@@ -284,8 +412,22 @@ void ToolHead::move(const Coord& newPos, double speed)
             extraAxes_[e]->checkMove(*move, e + 3);
     }
     commandedPos_ = move->endPos;
-    if (lookahead_->addMove(std::move(move)))
+    if (backend_) {
+        // Path feed = post-checkMove effective speed (kinematics and
+        // extruder clamps already folded into maxCruiseV2).
+        const double feedMmPerMin =
+            60. * std::sqrt(std::max(0., move->maxCruiseV2));
+        backend_->move(move->endPos, feedMmPerMin);
+        // processMove (which maintains lastPosition_ upstream) is
+        // bypassed on this path — keep the extruder's E tracking live.
+        if (auto* pe = dynamic_cast<PrinterExtruder*>(getExtruder()))
+            pe->setLastPosition(
+                move->endPos.size() > 3 ? move->endPos[3]
+                                       : commandedPos_[3]);
+        syncBackendMotion();
+    } else if (lookahead_->addMove(std::move(move))) {
         processLookahead(true);
+    }
     if (printTime_ > needCheckPause_)
         checkPause();
 }
@@ -303,6 +445,16 @@ void ToolHead::manualMove(
 
 void ToolHead::dwell(double delay)
 {
+    if (backend_) {
+        // flushLookahead emits pending windows (and handles the
+        // NeedPrime transition); dwell then advances the executor
+        // timeline by the gap — same net effect as the trapq path.
+        flushLookahead();
+        backend_->dwell(std::max(0., delay));
+        syncBackendMotion();
+        checkPause();
+        return;
+    }
     flushLookahead();
     const double nextPrintTime =
         getLastMoveTime() + std::max(0., delay);
@@ -340,8 +492,12 @@ void ToolHead::setPosition(const Coord& newPos,
     // flushed moves (e.g. the G28 retract) land in trapq history
     // unstepped and itersolve_generate_steps never sees them again.
     motionQueuing_->flushAllStepsSync();
-    if (newPos.size() >= 3)
+    if (backend_) {
+        backend_->setPosition(newPos);
+        backend_->setPrintTimeAnchor(printTime_);
+    } else if (newPos.size() >= 3) {
         trapq_->setPosition(printTime_, newPos[0], newPos[1], newPos[2]);
+    }
     if (commandedPos_.size() >= 3 && newPos.size() >= 3)
         for (int i = 0; i < 3; ++i)
             commandedPos_[i] = newPos[i];
@@ -359,6 +515,14 @@ void ToolHead::limitNextJunctionSpeed(double speed)
 void ToolHead::registerLookaheadCallback(
     std::function<void(double)> callback)
 {
+    if (backend_) {
+        // No lookahead moves exist; upstream fires the callback with the
+        // end print-time of queued motion once flushed — equivalent.
+        backend_->flush();
+        syncBackendMotion();
+        callback(printTime_);
+        return;
+    }
     auto* lastMove = lookahead_->getLast();
     if (!lastMove) {
         callback(getLastMoveTime());
@@ -429,7 +593,7 @@ host::Task<void> ToolHead::yieldOnce()
 
 void ToolHead::checkPrimingState(double eventtime)
 {
-    if (lookahead_->isEmpty()) {
+    if (lookaheadEmpty()) {
         // In "NeedPrime" state and can remain there
         return;
     }
@@ -487,6 +651,23 @@ void ToolHead::buildExtraAxesStatus()
 
 void ToolHead::setExtruder(ExtraAxisHandler* extruder, double extrudePos)
 {
+    if (backend_) {
+        auto* pe = dynamic_cast<PrinterExtruder*>(extruder);
+        if (!pe || !pe->extruderStepper() || !pe->extruderStepper()->stepper())
+            throw ConfigError(
+                "motion_executor=tether requires an [extruder] with a "
+                "stepper");
+        auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
+            backend_.get());
+        if (tb) {
+            tb->bindExtruderStepper(pe->extruderStepper()->stepper());
+            const auto [eVel, eAccel] = extruderLimits(
+                extruder, maxVelocity_, maxAccel_);
+            tb->setBaseLimits(
+                makeExecutorLimits(maxVelocity_, maxAccel_, eVel,
+                                   eAccel));
+        }
+    }
     // XXX - upstream notes this should use add_extra_axis
     if (!extraAxes_.empty())
         extraAxes_[0] = extruder;
@@ -499,6 +680,10 @@ void ToolHead::setExtruder(ExtraAxisHandler* extruder, double extrudePos)
 
 void ToolHead::addExtraAxis(ExtraAxisHandler* ea, double axisPos)
 {
+    if (backend_)
+        throw ConfigError(
+            "motion_executor=tether supports only the primary extruder "
+            "axis (index 3)");
     flushLookahead();
     extraAxes_.push_back(ea);
     commandedPos_.push_back(axisPos);
@@ -547,7 +732,7 @@ std::pair<bool, std::string> ToolHead::stats(double eventtime)
 std::tuple<double, double, bool> ToolHead::checkBusy(double eventtime)
 {
     const double estPrintTime = mcu_->estimatedPrintTime(eventtime);
-    return {printTime_, estPrintTime, lookahead_->isEmpty()};
+    return {printTime_, estPrintTime, lookaheadEmpty()};
 }
 
 // -- Homing "drip move" handling ----------------------------------------------------
@@ -595,6 +780,24 @@ host::Task<void> ToolHead::dripMove(
     // Make sure stepper movement doesn't start before nominal start time
     const double kinFlushDelay = motionQueuing_->getKinFlushDelay();
     dwell(kinFlushDelay);
+    if (backend_) {
+        // Drip path: queue into the executor, emit the window, and let
+        // drip_update_time step through [start, end].  Unlike upstream
+        // the window lives on the shared executor timeline — it is
+        // re-anchored away by setPosition after homing completes.
+        const double startTime = backend_->plannedPrintTime();
+        if (move->moveD) {
+            commandedPos_ = move->endPos;
+            const double feedMmPerMin =
+                60. * std::sqrt(std::max(0., move->maxCruiseV2));
+            backend_->move(move->endPos, feedMmPerMin);
+            backend_->flush();
+        }
+        const double endTime = backend_->plannedPrintTime();
+        co_await motionQueuing_->dripUpdateTime(startTime, endTime,
+                                                completion);
+        co_return;
+    }
     // Transmit move in "drip" mode
     processLookahead();
     auto [startTime, endTime] = dripLoadTrapq(std::move(move));
@@ -763,7 +966,8 @@ void registerToolHeadCommands(Printer* printer)
 } // namespace
 
 // -- Phase-1 printer object provider (upstream toolhead.add_printer_objects)
-void addPrinterObjectsToolhead(ConfigWrapper& config)
+void addPrinterObjectsToolhead(
+    ConfigWrapper& config, std::optional<std::string> executorOverride)
 {
     Printer* printer = config.getPrinter();
     if (!printer)
@@ -771,7 +975,9 @@ void addPrinterObjectsToolhead(ConfigWrapper& config)
     // Upstream toolhead.add_printer_objects: the root wrapper is bound
     // to the [printer] section, so ToolHead reads kinematics, velocity
     // limits, and related motion settings directly from it.
-    printer->addObject("toolhead", std::make_shared<ToolHead>(config));
+    printer->addObject("toolhead",
+                       std::make_shared<ToolHead>(config,
+                                                  executorOverride));
     registerToolHeadCommands(printer);
     // Upstream toolhead.add_printer_objects: kinematics.extruder
     // loads [extruder]/[extruderN] sections before the default modules.

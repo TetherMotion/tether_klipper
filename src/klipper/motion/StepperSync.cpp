@@ -52,7 +52,10 @@ int32_t SyncEmitter::generateSteps()
     const uint64_t flushClock = bgFlushClock_;
     const uint64_t clearHistoryClock = bgClearHistoryClock_;
     // Generate steps
-    int32_t ret = itersolveGenerateSteps(*sk_, *sc_, genStepsTime);
+    int32_t ret =
+        stepSource_
+            ? stepSource_->generateSteps(*sk_, *sc_, genStepsTime)
+            : itersolveGenerateSteps(*sk_, *sc_, genStepsTime);
     if (ret)
         return ret;
     // Flush steps
