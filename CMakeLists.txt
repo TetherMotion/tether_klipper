@@ -382,6 +382,32 @@ target_compile_definitions(tether_klippy PRIVATE
 set_target_properties(tether_klippy PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# Execution oracle CLI (differential validation harness, #66).
+add_executable(oracle_exec tools/oracle_exec.cpp)
+target_link_libraries(oracle_exec PRIVATE tether_klipper Threads::Threads)
+set_target_properties(oracle_exec PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# Differential validation harness vs upstream klippy batch mode (#66).
+# Opt-in: point KLIPPY_UPSTREAM_DIR at an upstream checkout with a
+# built firmware dictionary (cp test/configs/linuxprocess.config
+# .config && make olddefconfig && make). KLIPPY_PYTHON must be an
+# interpreter with jinja2/greenlet/pyserial.
+set(KLIPPY_UPSTREAM_DIR "" CACHE PATH
+    "Upstream Klipper checkout for oracle differential validation")
+set(KLIPPY_PYTHON "" CACHE FILEPATH
+    "Python interpreter for upstream klippy (needs jinja2/greenlet/pyserial)")
+if(KLIPPY_UPSTREAM_DIR AND KLIPPY_PYTHON
+   AND EXISTS "${KLIPPY_UPSTREAM_DIR}/out/klipper.dict"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+    add_test(NAME oracle_differential
+        COMMAND ${CMAKE_COMMAND} -E env python3
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/oracle_diff/run_differential.py
+            --upstream ${KLIPPY_UPSTREAM_DIR}
+            --oracle-exec $<TARGET_FILE:oracle_exec>
+            --python ${KLIPPY_PYTHON})
+endif()
+
 # Parity inventory dev helper (KLIPPY-001) — dependency-free scanner for
 # tests/klipper/parity/fixtures/*.cfg; regression-tested by
 # test_klipper_parity_inventory.cpp.

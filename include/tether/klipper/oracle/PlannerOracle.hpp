@@ -60,6 +60,14 @@ struct OracleConfig {
     double maxExtrudeOnlyDistance = 50.0;///< mm filament
     double instantCornerVelocity = 1.0;  ///< mm/s filament
 
+    // -- cartesian z-axis limits -----------------------------------------
+    /// Cartesian kinematics limit any move with Z displacement by
+    /// max_z_velocity/accel scaled with z_ratio = move_d/|dZ|. The
+    /// defaults are high enough to be inert on typical XY-heavy input;
+    /// set realistic values (25/100) to model stock cartesian configs.
+    double maxZVelocity = 1e9;           ///< mm/s
+    double maxZAccel = 1e9;              ///< mm/s^2
+
     // -- pressure advance ----------------------------------------------
     double pressureAdvance = 0.0;
     double pressureAdvanceSmoothTime = 0.040;
@@ -195,6 +203,21 @@ private:
     OracleConfig cfg_;
     motion::MoveContext ctx_;
     motion::LookAheadQueue lookahead_;
+
+    // Pressure-advance runtime state and deferred application. Mirrors
+    // upstream: smooth-time changes force a full kinematic flush, while
+    // pure value changes are deferred to the end of the last currently
+    // queued move (lookahead timing callback).
+    double paValue_ = 0.;
+    double paSmoothTime_ = 0.;
+    size_t movesConstructed_ = 0;
+    size_t movesResolved_ = 0;
+    struct PendingPaChange {
+        size_t atMoveSeq;
+        double advance;
+        double smoothTime;
+    };
+    std::vector<PendingPaChange> pendingPa_;
 
     std::array<double, 4> commandedPos_{{0., 0., 0., 0.}};
     double printTime_ = 0.;

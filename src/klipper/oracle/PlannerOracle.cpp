@@ -174,10 +174,26 @@ void PlannerOracle::setVelocityLimits(std::optional<double> velocity,
 
 void PlannerOracle::setPressureAdvance(double advance, double smoothTime)
 {
-    // Upstream zeroes the smoothing time whenever PA is disabled.
-    const double st = advance != 0. ? smoothTime : 0.;
-    motion::extruderSetPressureAdvance(eKin_.get(), printTime_, advance,
-                                       st);
+    // Upstream treats the smoothing time as zero whenever PA is
+    // disabled, for both the old and the new state.
+    const double oldSt = paValue_ != 0. ? paSmoothTime_ : 0.;
+    const double newSt = advance != 0. ? smoothTime : 0.;
+    if (newSt != oldSt) {
+        // Smooth-time change: full kinematic flush (junction separation
+        // — the following move starts from zero velocity).
+        flush();
+        motion::extruderSetPressureAdvance(eKin_.get(), printTime_,
+                                           advance, newSt);
+    } else if (movesConstructed_ > movesResolved_) {
+        // Pure value change with queued moves: deferred application at
+        // the end print_time of the last currently queued move.
+        pendingPa_.push_back({movesConstructed_, advance, newSt});
+    } else {
+        motion::extruderSetPressureAdvance(eKin_.get(), printTime_,
+                                           advance, newSt);
+    }
+    paValue_ = advance;
+    paSmoothTime_ = smoothTime;
 }
 
 void PlannerOracle::applyExtruderCheck(motion::Move& move)
@@ -218,6 +234,13 @@ void PlannerOracle::addMove(const std::array<double, 4>& endPos,
                                                speedMmPerS);
     if (!move->moveD)
         return; // zero-length moves are dropped upstream
+    // Cartesian kinematics: moves with Z displacement are limited by
+    // the z axis limits scaled with the z ratio (upstream check_move).
+    if (move->axesD.size() > 2 && move->axesD[2] != 0.) {
+        const double zRatio = move->moveD / std::abs(move->axesD[2]);
+        move->limitSpeed(cfg_.maxZVelocity * zRatio,
+                         cfg_.maxZAccel * zRatio);
+    }
     if (move->axesD.size() > 3 && move->axesD[3] != 0.)
         applyExtruderCheck(*move);
     // endPos may have been snapped for extrude-only moves (XYZ pinned
@@ -225,6 +248,7 @@ void PlannerOracle::addMove(const std::array<double, 4>& endPos,
     for (size_t i = 0; i < 4 && i < move->endPos.size(); ++i)
         commandedPos_[i] = move->endPos[i];
     const bool wantFlush = lookahead_.addMove(std::move(move));
+    ++movesConstructed_;
     if (wantFlush)
         processLookahead(true);
 }
@@ -277,6 +301,21 @@ void PlannerOracle::processLookahead(bool lazy)
         }
 
         printTime_ += rm.accelT + rm.cruiseT + rm.decelT;
+        ++movesResolved_;
+        // Deferred pressure-advance changes fire at the end time of
+        // the move they were attached to (upstream timing callbacks).
+        for (const auto& p : pendingPa_) {
+            if (p.atMoveSeq == movesResolved_)
+                motion::extruderSetPressureAdvance(eKin_.get(),
+                                                   printTime_, p.advance,
+                                                   p.smoothTime);
+        }
+        pendingPa_.erase(
+            std::remove_if(pendingPa_.begin(), pendingPa_.end(),
+                           [&](const PendingPaChange& p) {
+                               return p.atMoveSeq <= movesResolved_;
+                           }),
+            pendingPa_.end());
         resolved_.push_back(std::move(rm));
     }
 }
