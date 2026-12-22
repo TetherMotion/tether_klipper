@@ -256,6 +256,8 @@ void usage()
 
 int main(int argc, char** argv)
 {
+    double minSegmentLen = 0.05;
+    double auxTolerance = 0.005;
     if (argc < 2) {
         usage();
         return 2;
@@ -303,6 +305,10 @@ int main(int argc, char** argv)
             take(cfg.maxExtrudeOnlyAccel);
         else if (a == "--max-extrude-xs")
             take(cfg.maxExtrudeCrossSection);
+        else if (a == "--min-segment-length")
+            take(minSegmentLen);
+        else if (a == "--aux-tolerance")
+            take(auxTolerance);
         else if (a == "--no-bake")
             doBake = false;
         else if (a == "--no-caps")
@@ -337,12 +343,16 @@ int main(int argc, char** argv)
     std::size_t iterations = 0;
     double peakComp = 0.0;
     bool converged = false;
+    double worstDeviation = 0.0;
+    double deviationTolerance = 0.0;
     if (doBake) {
         OracleExecutionPrediction prediction(cfg);
         LinearPressureAdvanceLaw law(kPa);
         CompensationBakingOptions bakeOpts;
         bakeOpts.machineMaxAccelMmPerSec2 = cfg.maxAccel;
         bakeOpts.extruderAccelLimitMmPerSec2 = extruderAccelLimit;
+        bakeOpts.minSegmentLengthMm = minSegmentLen;
+        bakeOpts.auxToleranceMm = auxTolerance;
         try {
             auto bakeResult =
                 bakeCompensation(program, prediction, law, bakeOpts);
@@ -354,6 +364,8 @@ int main(int argc, char** argv)
             iterations = bakeResult.iterations;
             peakComp = bakeResult.peakCompensationMm;
             converged = bakeResult.converged;
+            worstDeviation = bakeResult.worstFinalDeviationMm;
+            deviationTolerance = bakeResult.deviationToleranceMm;
         } catch (const std::exception& e) {
             std::cerr << "bake failed (oracle input validation): "
                       << e.what() << "\n";
@@ -406,17 +418,11 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    std::ostringstream header;
-    header << "; certified-export: baked-compensation output\n"
-           << "; target: stock Klipper, pressure advance DISABLED\n"
-           << "; baked linear PA coefficient: " << kPa << "\n"
-           << "M83\n"
-           << "SET_PRESSURE_ADVANCE ADVANCE=0\n";
-    std::ofstream ofs(outputPath);
-    ofs << header.str() << emitted.text;
-    ofs.close();
-
     // ---- 5. validation: re-execute the artifact, check compliance ------
+    // Validation must precede emission: the resulting certificate is
+    // embedded in the output G-code header comments (acceptance
+    // criterion: human-readable compliance report travels with the
+    // artifact).
     std::ostringstream report;
     report << "certified-export validation report\n"
            << "input: " << inputPath << "\n"
@@ -437,11 +443,11 @@ int main(int argc, char** argv)
 
     // compliance check on the artifact
     {
-        std::ifstream artifact(outputPath);
-        std::stringstream as;
-        as << artifact.rdbuf();
+        // Validate the in-memory emission (the artifact file is only
+        // written after the certificate embedded in it is complete).
         GCodeStream stream(cfg);
-        stream.feed(as.str());
+        stream.feed(std::string("M83\nSET_PRESSURE_ADVANCE ADVANCE=0\n") +
+                    emitted.text);
         stream.finish();
         const auto& rm = stream.oracle().moves();
         std::size_t violations = 0;
@@ -479,6 +485,14 @@ int main(int argc, char** argv)
         report << "time cost: input=" << totalTimeIn
                << "s output=" << totalTimeOut << "s → +" << cost
                << "%\n";
+        if (doBake)
+            report << "compensation fidelity: worst deviation "
+                   << worstDeviation << "mm vs certified tolerance "
+                   << deviationTolerance << "mm → "
+                   << (worstDeviation <= deviationTolerance * 1.0001
+                           ? "WITHIN"
+                           : "EXCEEDS")
+                   << "\n";
         // upstream checks the extrusion RATIO against
         // max_extrude_cross_section / filament_area — the certificate
         // must report the cross-section area (verified against upstream
@@ -493,6 +507,29 @@ int main(int argc, char** argv)
                   "~0.64 for 0.4mm nozzle)\n";
         report << (violations == 0 ? "COMPLIANCE: PASS\n"
                                    : "COMPLIANCE: FAIL\n");
+
+        // ---- 6. emit artifact with embedded certificate --------------
+        // The compliance report is embedded verbatim as header comments
+        // so the artifact carries its certificate. The operational
+        // header enforces the target-config requirement that the bake
+        // relies on (PA neutralization, Tether#58).
+        std::ostringstream header;
+        header << "; certified-export: baked-compensation output\n"
+               << "; target: stock Klipper, pressure advance DISABLED\n"
+               << "; baked linear PA coefficient: " << kPa << "\n";
+        {
+            std::istringstream rl(report.str());
+            std::string line;
+            while (std::getline(rl, line))
+                if (!line.empty())
+                    header << "; " << line << "\n";
+        }
+        header << "M83\n"
+               << "SET_PRESSURE_ADVANCE ADVANCE=0\n";
+        std::ofstream ofs(outputPath);
+        ofs << header.str() << emitted.text;
+        ofs.close();
+
         if (violations != 0) {
             std::cerr << report.str();
             if (!reportPath.empty()) {

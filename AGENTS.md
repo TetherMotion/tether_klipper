@@ -307,6 +307,53 @@ as Modbus registers/coils (`ModbusSensorObject`, `ModbusOutputObject`,
 `TETHER_MODBUS_KLIPPER=1`. Test: `tests/modbus/test_klp.cpp`
 (`tether_klipper_modbus_tests`, built when Tether exports `tether_modbus`).
 
+## Execution oracle and certified export (issues #63–#67)
+
+`src/klipper/oracle/` implements a deterministic emulation of stock
+upstream Klipper motion planning (lookahead, junction deviation, mcr,
+extruder instant-corner-velocity, extrude-only classification, PA
+smoothing), validated black-box against real upstream klippy batch
+mode — original C++ from observed behavior, no upstream code copied.
+
+- `tools/oracle_exec` — CLI: G-code → resolved trapezoid timeline CSV.
+  `--phys-e DT` emits the PA-applied physical extruder timeline (the
+  only channel where pressure advance is observable — trapq rows are
+  nominal on upstream and oracle alike, since chelper applies PA at
+  step generation).
+- `tools/oracle_diff/run_differential.py` — differential harness;
+  upstream checkout + venv required (see ctest vars below).
+- `tools/certified_export` — integration driver: input G-code →
+  baked-compensation artifact + embedded compliance certificate.
+- `tools/certified_export_validate.py` — end-to-end suite (#67):
+  compliance, fidelity pins, cost regression pins, upstream
+  differential of artifacts, negative tests.
+- ctest wiring: `-DKLIPPY_UPSTREAM_DIR=… -DKLIPPY_PYTHON=…` enables
+  `oracle_differential` and `certified_export_validation`; without
+  them a `certified_export_smoke` test still runs.
+
+**Batch-mode drain artifacts:** upstream batch mode force-drains its
+lookahead queue with end-stop semantics when step generation catches
+up with print time (buffer-management plumbing — NOT part of the
+planning algorithm; on real hardware the drains are host-timing
+dependent and inherently non-deterministic, so no oracle can predict
+them). Measured impact: isolated stop-and-restart rows (one 2-row
+zone in high_ratio_wide, zero elsewhere in the corpus). The harness
+detects zones by their unique signature — upstream start_v == 0
+mid-stream where the oracle carries nonzero junction velocity —
+suppresses velocity/timing divergence inside, still compares move
+geometry strictly, and fails on zone flooding. Key flush-timing fact:
+upstream arms the lookahead accumulator to BUFFER_TIME_HIGH (1.0s) at
+construction and after every full drain, and to LOOKAHEAD_FLUSH_TIME
+(0.150s) inside flush() — batch composition depends on both.
+
+**Negative-test design notes:** caps disabled → violations must appear
+(281 on high_ratio_wide, proving modulation is load-bearing); bypassed
+PA neutralization → p99 physical-E velocity divergence ~4.6mm/s
+(proving double-compensation detectable). The realistic
+misconfiguration model is a nonzero SET_PRESSURE_ADVANCE surviving in
+the stream — the certified artifact defends itself with ADVANCE=0 in
+its header, so the test bypasses that line explicitly.
+
 ## Upstream parity
 
 `tools/klipper_parity/` holds the parity tooling; `docs/KlipperParityMatrix.md`

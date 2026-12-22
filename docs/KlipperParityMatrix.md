@@ -24,6 +24,33 @@ conformance section).
 | `tests/klipper/parity/fixtures/input_shaper_adxl.cfg` | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | Input shaping/ADXL |
 | `tests/klipper/parity/fixtures/full_featured.cfg` | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | Long-tail inventory |
 
+## Certified G-code export (execution-oracle validated)
+
+The certified-export path (issues #63–#67) is a host-side capability
+rather than a config-fixture parity row: it emulates stock upstream
+execution deterministically and validates exported artifacts against
+real upstream klippy in batch mode.
+
+| Capability | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| Deterministic planner emulation (lookahead, junction deviation, mcr, extruder icv, PA smoothing) | PASS | `oracle_differential` ctest — 14/14 synthetic cases exact | original C++ implementation validated black-box against upstream; no upstream code copied |
+| Modal G-code frontend semantics (G90/91, M82/83, G92, feedrate persistence, arcs) | PASS | same harness | upstream semantics verified per feature |
+| Certified-export artifact execution matches upstream | PASS | `certified_export_validation` ctest — corpus perimeter/infill/wipe/arc/high-ratio all PASS | see drain-artifact note below |
+| Extruder accel/velocity compliance enforcement via modulation | PASS | negative test: disabling caps yields 281 violations on high_ratio_wide | compliance is exact algebra `|r_e|·a_move ≤ limit`, enforced by construction |
+| Double-compensation detectability (PA left active on target) | PASS | negative test: upstream PA=0.05 execution diverges on hundreds of ext rows | PA neutralization in the artifact header is load-bearing |
+
+**Batch-mode drain artifacts (documented deviation source):** upstream
+klippy batch mode force-drains its lookahead queue with end-stop
+semantics when step generation catches up with print time (buffer-
+management plumbing, not planning algorithm; on real hardware these
+drains are host-timing dependent and inherently non-deterministic).
+The oracle predicts artifact-free deterministic planning. Measured
+impact on the validation corpus: exactly one 2-row zone in
+high_ratio_wide, zero elsewhere; the differential harness detects
+zones by their unique signature (upstream full stop where the oracle
+carries nonzero junction velocity), still compares move geometry
+strictly inside them, and fails on zone flooding.
+
 ## Evidence (P5.5, issue #29)
 
 Two committed harnesses produce the evidence; both run offline against

@@ -409,9 +409,34 @@ if(KLIPPY_UPSTREAM_DIR AND KLIPPY_PYTHON
     add_test(NAME oracle_differential
         COMMAND ${CMAKE_COMMAND} -E env python3
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/oracle_diff/run_differential.py
-            --upstream ${KLIPPY_UPSTREAM_DIR}
+            --upstream ${KLIPPER_UPSTREAM_DIR}
             --oracle-exec $<TARGET_FILE:oracle_exec>
             --python ${KLIPPY_PYTHON})
+
+    # Certified-export end-to-end validation suite (#67): compliance,
+    # compensation fidelity, cost regression pins, upstream differential
+    # of the artifacts, negative tests.
+    add_test(NAME certified_export_validation
+        COMMAND ${CMAKE_COMMAND} -E env python3
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/certified_export_validate.py
+            --certified-export $<TARGET_FILE:certified_export>
+            --oracle-exec $<TARGET_FILE:oracle_exec>
+            --upstream ${KLIPPY_UPSTREAM_DIR}
+            --python ${KLIPPY_PYTHON})
+endif()
+
+if(NOT (KLIPPY_UPSTREAM_DIR AND KLIPPY_PYTHON))
+    # Cheap always-on smoke coverage of the certified-export driver when
+    # the upstream checkout is not configured: artifacts must certify
+    # COMPLIANCE: PASS with embedded certificates (no upstream
+    # differential, no negative-B).
+    add_test(NAME certified_export_smoke
+        COMMAND ${CMAKE_COMMAND} -E env python3
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/certified_export_validate.py
+            --certified-export $<TARGET_FILE:certified_export>
+            --oracle-exec $<TARGET_FILE:oracle_exec>
+            --upstream /
+            --skip-differential)
 endif()
 
 # Parity inventory dev helper (KLIPPY-001) — dependency-free scanner for

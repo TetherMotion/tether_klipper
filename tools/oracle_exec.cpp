@@ -49,6 +49,7 @@ void usage()
 
 int main(int argc, char** argv)
 {
+    double physESamples = 0.0;
     if (argc < 2) {
         usage();
         return 2;
@@ -77,6 +78,7 @@ int main(int argc, char** argv)
         else if (key == "--extrude-only-velocity") cfg.maxExtrudeOnlyVelocity = val;
         else if (key == "--extrude-only-accel") cfg.maxExtrudeOnlyAccel = val;
         else if (key == "--pa") cfg.pressureAdvance = val;
+        else if (key == "--phys-e") physESamples = val;
         else if (key == "--pa-smooth") cfg.pressureAdvanceSmoothTime = val;
         else if (key == "--icv") cfg.instantCornerVelocity = val;
         else if (key == "--nozzle-diameter") cfg.nozzleDiameter = val;
@@ -106,6 +108,20 @@ int main(int argc, char** argv)
     } catch (const std::exception& e) {
         std::cerr << "oracle error: " << e.what() << "\n";
         return 1;
+    }
+
+    if (physESamples > 0.0) {
+        // Physical extruder timeline (PA applied through the validated
+        // extruder stepper kinematics) — the channel where pressure
+        // advance is actually observable; trapq rows are nominal on
+        // both upstream and oracle.
+        const double totalT = stream.oracle().totalTime();
+        for (double t = 0.0; t <= totalT; t += physESamples) {
+            std::printf("physe,%.9g,%.9g,%.9g\n", t,
+                        stream.oracle().extruderPhysicalPosition(t),
+                        stream.oracle().extruderPhysicalVelocity(t));
+        }
+        return 0;
     }
 
     std::printf("# moves=%zu ignored=%zu total_time=%.6f\n",
