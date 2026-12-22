@@ -409,7 +409,7 @@ if(KLIPPY_UPSTREAM_DIR AND KLIPPY_PYTHON
     add_test(NAME oracle_differential
         COMMAND ${CMAKE_COMMAND} -E env python3
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/oracle_diff/run_differential.py
-            --upstream ${KLIPPER_UPSTREAM_DIR}
+            --upstream ${KLIPPY_UPSTREAM_DIR}
             --oracle-exec $<TARGET_FILE:oracle_exec>
             --python ${KLIPPY_PYTHON})
 
