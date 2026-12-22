@@ -83,6 +83,7 @@ int main(int argc, char** argv)
         else if (key == "--filament-diameter") cfg.filamentDiameter = val;
         else if (key == "--max-z-velocity") cfg.maxZVelocity = val;
         else if (key == "--max-z-accel") cfg.maxZAccel = val;
+        else if (key == "--max-extrude-xs") cfg.maxExtrudeCrossSection = val;
         else {
             std::cerr << "unknown option: " << key << "\n";
             usage();

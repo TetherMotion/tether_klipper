@@ -388,6 +388,12 @@ target_link_libraries(oracle_exec PRIVATE tether_klipper Threads::Threads)
 set_target_properties(oracle_exec PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# Certified-export integration driver (#67).
+add_executable(certified_export tools/certified_export.cpp)
+target_link_libraries(certified_export PRIVATE tether_klipper Threads::Threads)
+set_target_properties(certified_export PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # Differential validation harness vs upstream klippy batch mode (#66).
 # Opt-in: point KLIPPY_UPSTREAM_DIR at an upstream checkout with a
 # built firmware dictionary (cp test/configs/linuxprocess.config

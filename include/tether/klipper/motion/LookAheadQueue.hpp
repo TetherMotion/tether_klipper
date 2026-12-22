@@ -19,6 +19,12 @@ namespace tether::klipper::motion {
 /// Upstream LOOKAHEAD_FLUSH_TIME.
 inline constexpr double kLookaheadFlushTime = 0.150;
 
+/// Upstream BUFFER_TIME_HIGH — the lookahead accumulator is (re)armed to
+/// this value at toolhead construction and after every full lookahead
+/// drain (upstream _flush_lookahead); incremental lazy flushes rearm to
+/// kLookaheadFlushTime inside flush() itself.
+inline constexpr double kBufferTimeHigh = 1.0;
+
 class LookAheadQueue {
 public:
     LookAheadQueue();

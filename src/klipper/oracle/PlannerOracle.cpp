@@ -111,6 +111,10 @@ PlannerOracle::PlannerOracle(const OracleConfig& cfg)
     // (icv/|diff_r|)^2; identical ratios impose no constraint (the
     // rule then answers with the move's own max cruise velocity —
     // upstream's "no opinion" value).
+    // Upstream arms the lookahead accumulator to BUFFER_TIME_HIGH at
+    // toolhead construction (and after every full drain) — batch
+    // composition depends on it.
+    lookahead_.setFlushTime(motion::kBufferTimeHigh);
     instantCornerVelocity_ = cfg.instantCornerVelocity;
     ctx_.extraJunctions.push_back(
         [this](const motion::Move& prev, const motion::Move& move,
@@ -256,6 +260,8 @@ void PlannerOracle::addMove(const std::array<double, 4>& endPos,
 void PlannerOracle::processLookahead(bool lazy)
 {
     auto moves = lookahead_.flush(lazy);
+    if (!lazy)
+        lookahead_.setFlushTime(motion::kBufferTimeHigh);
     for (auto& mv : moves) {
         ResolvedMove rm;
         rm.printTime = printTime_;

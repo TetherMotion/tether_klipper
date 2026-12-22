@@ -45,6 +45,7 @@ DEFAULT_MACHINE = {
     'pressure_advance': 0.0,
     'pressure_advance_smooth_time': 0.040,
     'nozzle_diameter': 0.4,
+    'max_extrude_cross_section': 0.64,  # upstream default 4·nozzle²
     'filament_diameter': 1.75,
 }
 
@@ -98,6 +99,7 @@ microsteps: 16
 rotation_distance: 33.5
 nozzle_diameter: {nozzle_diameter}
 filament_diameter: {filament_diameter}
+max_extrude_cross_section: {max_extrude_cross_section}
 heater_pin: gpio22
 sensor_type: EPCOS 100K B57560G104F
 sensor_pin: analog1
@@ -153,6 +155,7 @@ def oracle_cli_args(machine):
         '--icv', str(m['instantaneous_corner_velocity']),
         '--nozzle-diameter', str(m['nozzle_diameter']),
         '--filament-diameter', str(m['filament_diameter']),
+        '--max-extrude-xs', str(m['max_extrude_cross_section']),
     ]
 
 
@@ -446,6 +449,13 @@ def main():
                     help='firmware dictionary (default: '
                          '<upstream>/out/klipper.dict)')
     ap.add_argument('--case', action='append', default=None)
+    ap.add_argument('--file', action='append', default=None,
+                    help='arbitrary gcode file to validate (default '
+                         'machine); repeatable')
+    ap.add_argument('--file-xsec', type=float, default=None,
+                    help='max_extrude_cross_section override for '
+                         '--file cases (use the value from the '
+                         'certified-export target-config certificate)')
     ap.add_argument('-v', '--verbose', action='store_true')
     ap.add_argument('--keep', action='store_true',
                     help='keep working directory')
@@ -467,26 +477,53 @@ def main():
     shutil.copyfile(tap_src, tap_dst)
 
     case_names = args.case or sorted(CASES)
+    file_cases = {}
+    for path in args.file or []:
+        with open(path) as f:
+            text = f.read()
+        # filenames may repeat across directories — key by full stem
+        key = 'file_' + os.path.splitext(os.path.basename(path))[0]
+        suffix = 0
+        while key in file_cases:
+            suffix += 1
+            key = key + '_%d' % suffix
+        file_cases[key] = text
     workdir = tempfile.mkdtemp(prefix='oracle_diff_')
     if args.verbose or args.keep:
         print('workdir: %s' % workdir)
 
+    all_cases = [(n, CASES.get(n, (None, None))[0],
+                  CASES.get(n, (None, DEFAULT_MACHINE))[1], None)
+                 for n in case_names]
+    file_machine = dict(DEFAULT_MACHINE)
+    if args.file_xsec is not None:
+        file_machine['max_extrude_cross_section'] = args.file_xsec
+    for key, text in file_cases.items():
+        all_cases.append((key, None, file_machine, text))
+
     total_fail = 0
-    for name in case_names:
-        if name not in CASES:
+    for name, gen, machine, file_text in all_cases:
+        if file_text is None and gen is None:
             print('unknown case: %s' % name)
             total_fail += 1
             continue
-        gen, machine = CASES[name]
         casedir = os.path.join(workdir, name)
         os.makedirs(casedir, exist_ok=True)
         tap_csv = os.path.join(casedir, 'tap.csv')
         oracle_csv = os.path.join(casedir, 'oracle.csv')
         log_path = os.path.join(casedir, 'klippy.log')
 
-        gcode_path = write_case_inputs(casedir, name, gen())
+        if file_text is not None:
+            gcode_path = os.path.join(casedir, 'input.gcode')
+            with open(gcode_path, 'w') as f:
+                f.write('SET_KINEMATIC_POSITION X=0 Y=0 Z=0\n')
+                f.write(file_text)
+        else:
+            gcode_path = write_case_inputs(casedir, name, gen())
+        machine_full = dict(DEFAULT_MACHINE)
+        machine_full.update(machine)
         cfg_text = PRINTER_CFG_TEMPLATE.format(
-            tap_output=tap_csv, **machine)
+            tap_output=tap_csv, **machine_full)
         cfg_path = os.path.join(casedir, 'printer.cfg')
         with open(cfg_path, 'w') as f:
             f.write(cfg_text)
