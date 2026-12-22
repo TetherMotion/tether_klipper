@@ -260,6 +260,7 @@ file(GLOB_RECURSE KLIPPER_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/klipper/reliability/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/klipper/objects/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/klipper/motion/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/klipper/oracle/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/klipper/klippy/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/klipper/device/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/klipper/host/*.cpp"
