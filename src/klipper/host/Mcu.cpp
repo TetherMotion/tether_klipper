@@ -189,6 +189,10 @@ Mcu::Mcu(ConfigWrapper& config, std::shared_ptr<McuClockSync> clocksync,
         // once the bus opens, before the 'c' session starts.
         transport::CanTransportConfig cc;
         cc.canConfig.interfaceName = canbusIface_;
+        // vcan has no physical bus: frames only reach other local sockets
+        // when the sender's CAN_RAW_LOOPBACK is enabled. Own frames are
+        // still suppressed via receiveOwn=false and filtered by rxCanId.
+        cc.canConfig.loopback = true;
         cc.txCanId = static_cast<uint32_t>(canbusNodeId_) * 2 + 256;
         cc.rxCanId = cc.txCanId + 1;
         // SET_NODEID: <0x01><uuid 6B MSB-first><nodeid>
