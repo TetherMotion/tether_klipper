@@ -380,8 +380,10 @@ TEST(KlipperCommandTable, DispatchResponse) {
     std::vector<ParamValue> params;
     ParamValue p; p.integer = 1; params.push_back(p);
     std::vector<uint8_t> encoded;
-    encodeMessage(dict, msgid, params, encoded);
+    encodeMessage(dict, msgid, params, encoded,
+                  MessageDirection::Response);
     auto decoded = decodeMessages(dict, encoded);
+    ASSERT_FALSE(decoded.empty());
     table.dispatchResponse(decoded[0]);
     EXPECT_TRUE(called);
 }
