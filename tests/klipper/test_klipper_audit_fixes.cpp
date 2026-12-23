@@ -462,22 +462,29 @@ TEST(AuditVlqTest, MsgIdMaxAccepted) {
 }
 
 TEST(AuditVlqTest, MsgIdOverflowRejected) {
-    // Values above UINT16_MAX are rejected by decodeMsgId's range check.
-    // 0x10000 encodes as {0x84, 0x80, 0x00}.
+    // decodeMsgId accepts the signed int16 range (firmware dictionaries
+    // assign negative ids to async messages; they are keyed by their
+    // uint16 two's-complement wrap) and rejects anything outside it.
+    // 65536 is outside int16: encodes as {0x84, 0x80, 0x00}.
     uint8_t buf[] = {0x84, 0x80, 0x00};
     const uint8_t* p = buf;
     auto result = tether::klipper::protocol::decodeMsgId(p, buf + 3);
     EXPECT_FALSE(result.has_value());
-    // 0xFFFF (max valid) is accepted: {0x83, 0xFF, 0x7F}.
-    uint8_t maxbuf[] = {0x83, 0xFF, 0x7F};
+    // 32768 (first positive overflow) is rejected: {0x82, 0x80, 0x00}.
+    uint8_t ovf[] = {0x82, 0x80, 0x00};
+    p = ovf;
+    EXPECT_FALSE(tether::klipper::protocol::decodeMsgId(p, ovf + 3)
+                     .has_value());
+    // 32767 (max positive) is accepted: {0x81, 0xFF, 0x7F}.
+    uint8_t maxbuf[] = {0x81, 0xFF, 0x7F};
     p = maxbuf;
     auto maxres = tether::klipper::protocol::decodeMsgId(p, maxbuf + 3);
     ASSERT_TRUE(maxres.has_value());
-    EXPECT_EQ(*maxres, 0xFFFF);
-    // Negative values are rejected too (sign-extended PT_int32).
-    // -1 encodes as the single byte {0x7F}.
+    EXPECT_EQ(*maxres, 32767);
+    // Negative ids are accepted and wrap: -1 encodes as {0x7F} -> 0xFFFF.
     uint8_t neg[] = {0x7F};
     p = neg;
-    EXPECT_FALSE(tether::klipper::protocol::decodeMsgId(p, neg + 1)
-                     .has_value());
+    auto negres = tether::klipper::protocol::decodeMsgId(p, neg + 1);
+    ASSERT_TRUE(negres.has_value());
+    EXPECT_EQ(*negres, 0xFFFF);
 }
