@@ -5,23 +5,25 @@
 //
 // Moves arrive as validated (endPos, feed) pairs from ToolHead::move.
 // They are buffered in a tether::motion::executor::MotionExecutor<4>
-// (windowed MotionPlanBuilder + VelocityProfiler), and each finished
-// MotionPlan window is realized by sampling per-stepper position
-// functions into lookup tables. The tables feed
-// itersolveGenStepsRange — the same secant/bisection step solver the
-// TrapQ path uses — through per-stepper IStepSource objects installed
-// on the steppers' SyncEmitters. StepCompress, StepperSync ordering,
-// MCU clock sync, and queue_step wire encoding are unchanged.
+// (windowed MotionPlanBuilder + VelocityProfiler). Each finished
+// MotionPlan window is kept in compact form and positions are evaluated
+// lazily through itersolveGenStepsRange — the same secant/bisection step
+// solver the TrapQ path uses — through per-stepper IStepSource objects
+// installed on the steppers' SyncEmitters. StepCompress, StepperSync
+// ordering, MCU clock sync, and queue_step wire encoding are unchanged.
 //
 // Kinematics: each bound stepper samples the plan's Cartesian position
 // through either its linear cartProj (cartesian-family fast path) or
 // itersolveCalcPositionFromCoord (delta/idex/forward-kinematics
 // fallback — the same projection set_position uses).
 //
-// Pressure advance: applied analytically when building the E-axis
-// position table (triangular-kernel smoothed E velocity, gated to
-// segments with X/Y motion and positive flow — matching upstream's
-// per-move PA flag). Planner-side feedforward coupling mirrors
+// Pressure advance: evaluated against a backend-wide print-time
+// velocity history rather than isolated per-window tables. The triangular
+// smoothing kernel therefore reads across window boundaries (the upstream
+// contiguous-trapq analogue), positive extrusion without X/Y motion does
+// not contribute, and the extruder source generates continuously through
+// gaps/tails instead of restarting correction state at every window.
+// Planner-side feedforward coupling mirrors
 // MotionDispatcher::setPressureAdvanceConfig.
 //
 // Limitations (V1):
@@ -75,9 +77,24 @@ public:
         double bufferTimeHighSec = 1.0;
         /// Modal feed before any explicit feed (mm/min).
         double defaultFeedMmPerMin = 3000.;
-        /// Plan-window sampling: target samples per window for the
-        /// per-stepper position tables.
-        size_t windowTableSamples = 20000;
+    };
+
+    /// One extrusion-active window's contribution to the backend-wide
+    /// pressure-advance velocity profile. Times are absolute print-time
+    /// seconds (not executor time) so re-anchored idle gaps are real gaps
+    /// in the convolution. qE is the PA-qualified velocity contribution:
+    /// positive E velocity while X/Y motion is present, zero otherwise.
+    /// Missing ranges implicitly have zero velocity and constant E.
+    struct PaSegment {
+        double startPrintTime = 0.; ///< absolute window start (s)
+        double endPrintTime = 0.;   ///< absolute window end (s)
+        double duration = 0.;       ///< window duration (s)
+        double dt = 0.;        ///< uniform velocity sample spacing
+        double advance = 0.;   ///< PA coefficient active for this window
+        double eStart = 0.;    ///< exact nominal E at startPrintTime
+        double eEnd = 0.;      ///< exact nominal E at endPrintTime
+        std::vector<float> qE; ///< qualified E velocity samples (mm/s)
+        std::shared_ptr<Plan> plan; ///< exact in-window nominal positions
     };
 
     TetherMotionBackend();
@@ -124,6 +141,8 @@ public:
 
     /// Number of plan windows currently queued for step generation.
     size_t pendingWindows() const;
+    /// Number of retained cross-window PA profile segments.
+    size_t pendingPaSegments() const;
 
 private:
     // Forward decls
@@ -139,8 +158,6 @@ private:
     Config cfg_;
     Limits limits_{};          ///< limits_ = base + PA coupling (live)
     Limits baseLimits_{};      ///< caller-supplied (pre-coupling)
-    bool paCoupled_ = false;
-
     std::unique_ptr<WindowQueue> windows_;
     std::unique_ptr<PlanSink> sink_;
     std::unique_ptr<
@@ -152,6 +169,8 @@ private:
 
     double timeOffset_ = 0.;   ///< plannedPrintTime = timeOffset_ + executor_.timeSec()
     double pendingEstSec_ = 0.;///< buffered-motion estimate for lazy flush
+
+    std::deque<PaSegment> paSegments_; ///< cross-window PA profile
 
     void refreshPaCoupling(bool force = false);
     void addBinding(host::MCUStepper* stepper, bool isExtruder);

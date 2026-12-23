@@ -291,7 +291,7 @@ void MotionQueuing::checkStepGenerationScanWindows()
         if (!sk)
             continue;
         TrapQ* tq = itersolveGetTrapq(*sk);
-        if (!tq)
+        if (!tq && !se->stepSource())
             continue;
         kinFlushDelay = std::max(
             kinFlushDelay,

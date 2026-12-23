@@ -127,6 +127,9 @@ public:
     Kinematics* getKinematics() const { return kin_.get(); }
     motion::TrapQ* getTrapq() const { return trapq_; }
     motion::MotionQueuing* motionQueuing() const { return motionQueuing_; }
+    /// Active motion backend, or nullptr on the legacy TrapQ path.
+    /// Exposed for backend-specific motion-queue integration and tests.
+    motion::IMotionBackend* motionBackend() const { return backend_.get(); }
     Mcu* mcu() const { return mcu_; }
 
     // -- Position -----------------------------------------------------------------

@@ -180,12 +180,18 @@ void ExtruderStepper::setPressureAdvance(double pressureAdvance,
                                             : 0.;
     double newSmoothTime = pressureAdvance ? smoothTime : 0.;
     ToolHead* toolhead = lookupToolHead(printer_);
-    if (newSmoothTime != oldSmoothTime) {
-        // Need full kinematic flush to change the smooth time
+    const bool backendCoefficientChange =
+        pressureAdvance != pressureAdvance_ &&
+        toolhead->motionBackend() != nullptr;
+    if (newSmoothTime != oldSmoothTime || backendCoefficientChange) {
+        // Smooth-time changes need a full kinematic flush. Windowed
+        // backends capture the coefficient per emitted segment, so their
+        // coefficient changes must not retime already queued motion either.
         toolhead->flushStepGeneration();
+        motion::MotionQueuing* motionQueuing = lookupMotionQueuing(printer_);
+        motionQueuing->flushAllStepsSync();
         motion::extruderSetPressureAdvance(skExtruder_, 0., pressureAdvance,
                                            newSmoothTime);
-        motion::MotionQueuing* motionQueuing = lookupMotionQueuing(printer_);
         motionQueuing->checkStepGenerationScanWindows();
     } else {
         toolhead->registerLookaheadCallback(

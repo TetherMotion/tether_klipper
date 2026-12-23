@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <optional>
+#include <memory>
 
 #include "tether/klipper/host/Errors.hpp"
 #include "tether/klipper/motion/IterSolve.hpp"
@@ -17,47 +17,19 @@ namespace tether::klipper::motion {
 
 namespace {
 
-/// One emitted MotionPlan window with per-stepper sampled position
-/// tables. Tables are indexed by binding slot (== AxisStepSource
-/// source id); each entry is the stepper-coordinate position (mm)
-/// sampled at uniform dt over [0, duration].
-///
-/// Two realization modes:
-///  - tables: dense sampled positions (required for pressure-advance,
-///    which needs velocity + kernel smoothing). Built eagerly.
-///  - plan:   the MotionPlan itself is kept and positionAt() is
-///    evaluated lazily inside the step solver. Avoids a multi-second
-///    reactor stall on long windows (trsync expire is only ~0.25 s).
+/// One emitted MotionPlan window. Positions are evaluated lazily from
+/// the stored plan inside the step solver; building dense per-stepper
+/// tables here costs O(samples x evaluateAt) synchronously on the
+/// reactor thread — seconds for long windows, which starves trsync
+/// expire extensions (the MCU-side comms timeout is only ~0.25 s).
 struct PlanWindow {
     double startPrintTime = 0.;
     double duration = 0.;
     double endPrintTime = 0.;
-    double dt = 0.;
-    std::vector<std::vector<float>> tables;
     std::vector<uint8_t> axisActive;
-    std::optional<MotionPlanner::MotionPlan<4, double>> plan;
+    std::shared_ptr<MotionPlanner::MotionPlan<4, double>> plan;
+    bool paMode = false; ///< contributes to the cross-window PA profile
 };
-
-/// Context for tablePosFn — shared between definition and call site.
-struct TableLookupCtx {
-    const float* tab;
-    double dt;
-    size_t n;
-};
-
-/// Position lookup over a sampled table (linear interpolation).
-double tablePosFn(const void* ctx, double t)
-{
-    const auto* c = static_cast<const TableLookupCtx*>(ctx);
-    const double x = t / c->dt;
-    if (x <= 0.)
-        return c->tab[0];
-    const size_t i = static_cast<size_t>(x);
-    if (i + 1 >= c->n)
-        return c->tab[c->n - 1];
-    const double f = x - static_cast<double>(i);
-    return c->tab[i] + (c->tab[i + 1] - c->tab[i]) * f;
-}
 
 /// Per-stepper projection state shared by the lazy plan evaluator and
 /// the control-hull axis-activity scan.
@@ -69,9 +41,8 @@ struct StepGeom {
 };
 
 /// Map a 4-D plan/control-point position to this stepper's coordinate
-/// (mm). Mirrors the table path: E reads axis 3 directly, cartProj
-/// bindings take the linear projection, everything else defers to the
-/// stepper kinematics callback.
+/// (mm). E reads axis 3 directly, cartProj bindings take the linear
+/// projection, everything else defers to the stepper kinematics callback.
 double projectStepperPos(const StepGeom& g, double x, double y, double z,
                          double e)
 {
@@ -97,6 +68,104 @@ double planPosFn(const void* ctx, double t)
     return projectStepperPos(*c->geom, pos[0], pos[1], pos[2], pos[3]);
 }
 
+// ---------------------------------------------------------------------------
+// Cross-window pressure advance
+//
+// The backend keeps a sparse print-time profile of PA-qualified extrusion
+// velocity. Sparse gaps are exact zeros: travel and dwell intervals have
+// no E velocity. The extruder position is then the exact nominal plan
+// position plus advance * triangular-smoothed qualified velocity. Because
+// both pieces are functions of absolute print time, adjacent windows use
+// one canonical value at their shared boundary; nothing is recomputed or
+// patched retroactively. As in upstream, a window emitted before the
+// generation frontier reaches the previous trailing edge participates in
+// that edge's convolution.
+// ---------------------------------------------------------------------------
+
+using PaSegments = std::deque<TetherMotionBackend::PaSegment>;
+
+/// Interpolated qualified E velocity within one segment. Endpoint values
+/// clamp at the exact edges; times outside all segments are zero.
+double paVelInSegment(const TetherMotionBackend::PaSegment& seg, double t)
+{
+    const double x = (t - seg.startPrintTime) / seg.dt;
+    if (x <= 0.)
+        return seg.qE.front();
+    const size_t i = static_cast<size_t>(x);
+    if (i + 1 >= seg.qE.size())
+        return seg.qE.back();
+    const double f = x - static_cast<double>(i);
+    return seg.qE[i] + (seg.qE[i + 1] - seg.qE[i]) * f;
+}
+
+/// Advance-weighted PA velocity contribution at absolute print time t.
+double paVelocityAt(const PaSegments& segs, double t)
+{
+    for (const auto& seg : segs) {
+        if (t < seg.startPrintTime)
+            break; // print-time ordered
+        if (t <= seg.endPrintTime)
+            return seg.advance * paVelInSegment(seg, t);
+    }
+    return 0.;
+}
+
+/// Triangular-kernel convolution of the advance-weighted velocity:
+///   corr(t) = ∫ pa·qE(x)·(hst - |t-x|) dx / hst²
+/// over [t-hst, t+hst]. Midpoint integration on a dense kernel grid; the
+/// input itself is linearly interpolated between velocity samples.
+double paSmoothedCorrection(const PaSegments& segs, double t, double hst,
+                            double dtK)
+{
+    if (hst <= 0.)
+        return paVelocityAt(segs, t);
+    double acc = 0.;
+    const double x1 = t + hst;
+    for (double x = t - hst + dtK * 0.5; x < x1; x += dtK) {
+        const double w = hst - std::abs(t - x);
+        if (w > 0.)
+            acc += paVelocityAt(segs, x) * w;
+    }
+    return acc * dtK / (hst * hst);
+}
+
+/// Exact nominal extruder position on the global print-time profile.
+/// Extrusion-inactive intervals are constant-E gaps; since every E-active
+/// window is represented, the position before/between/after segments is
+/// the neighboring endpoint position.
+double paNominalEAt(const PaSegments& segs, double t)
+{
+    if (segs.empty())
+        return 0.;
+    const TetherMotionBackend::PaSegment* prev = nullptr;
+    for (const auto& seg : segs) {
+        if (t < seg.startPrintTime)
+            return prev ? prev->eEnd : seg.eStart;
+        if (t <= seg.endPrintTime) {
+            const double local =
+                std::clamp(t - seg.startPrintTime, 0., seg.duration);
+            return seg.plan->positionAt(local)[3];
+        }
+        prev = &seg;
+    }
+    return segs.back().eEnd;
+}
+
+struct PaGlobalPosCtx {
+    const PaSegments* segs;
+    double hst;
+    double dtK;
+};
+
+/// Absolute-print-time extruder position under pressure advance.
+double paGlobalPosFn(const void* ctx, double t)
+{
+    const auto* c = static_cast<const PaGlobalPosCtx*>(ctx);
+    return paNominalEAt(*c->segs, t) +
+           paSmoothedCorrection(*c->segs, t, c->hst, c->dtK);
+}
+
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -108,6 +177,10 @@ public:
     void push(PlanWindow&& w) { windows_.push_back(std::move(w)); }
 
     const PlanWindow* at(size_t i) const
+    {
+        return i < windows_.size() ? &windows_[i] : nullptr;
+    }
+    PlanWindow* at(size_t i)
     {
         return i < windows_.size() ? &windows_[i] : nullptr;
     }
@@ -151,14 +224,19 @@ private:
 
 class TetherMotionBackend::AxisStepSource : public IStepSource {
 public:
-    AxisStepSource(WindowQueue* queue, size_t srcId, StepGeom geom)
-        : queue_(queue), srcId_(srcId), geom_(std::move(geom))
+    AxisStepSource(TetherMotionBackend* owner, WindowQueue* queue,
+                   size_t srcId, StepGeom geom)
+        : owner_(owner), queue_(queue), srcId_(srcId),
+          geom_(std::move(geom))
     {
     }
 
     int32_t generateSteps(StepperKinematics& sk, StepCompress& sc,
                           double genStepsTime) override
     {
+        if (useGlobalPa())
+            return generatePaSteps(sk, sc, genStepsTime);
+
         const double lastFlushTime = sk.lastFlushTime;
         sk.lastFlushTime = genStepsTime;
         if (!queue_)
@@ -178,45 +256,27 @@ public:
             const double aS =
                 std::max(lastFlushTime, w->startPrintTime);
             const double aE = std::min(genStepsTime, wEnd);
-            if (aE > aS) {
-                // Tables win when present (PA mode); otherwise evaluate
-                // the stored plan lazily.
-                TableLookupCtx tctx{};
-                PlanPosCtx pctx{};
-                MovePosFn posFn = nullptr;
-                const void* posCtx = nullptr;
-                if (srcId_ < w->tables.size() &&
-                    !w->tables[srcId_].empty()) {
-                    tctx = TableLookupCtx{
-                        w->tables[srcId_].data(), w->dt,
-                        w->tables[srcId_].size()};
-                    posFn = tablePosFn;
-                    posCtx = &tctx;
-                } else if (w->plan) {
-                    pctx = PlanPosCtx{&*w->plan, &geom_};
-                    posFn = planPosFn;
-                    posCtx = &pctx;
+            if (aE > aS && w->plan) {
+                PlanPosCtx pctx{w->plan.get(), &geom_};
+                if (std::getenv("HOMING_DEBUG")) {
+                    const double p0 = planPosFn(
+                        &pctx, std::max(0., aS - w->startPrintTime));
+                    const double p1 = planPosFn(
+                        &pctx,
+                        std::min(w->duration, aE - w->startPrintTime));
+                    std::fprintf(stderr,
+                                 "[tether] genSteps src=%zu w=[%.3f..%.3f]"
+                                 " aS=%.3f aE=%.3f p(aS)=%.4f p(aE)=%.4f"
+                                 " cmdPos=%.4f\n",
+                                 srcId_, w->startPrintTime, wEnd,
+                                 aS, aE, p0, p1, sk.commandedPos);
                 }
-                if (posFn) {
-                    if (std::getenv("HOMING_DEBUG")) {
-                        const double p0 =
-                            posFn(posCtx, std::max(0., aS - w->startPrintTime));
-                        const double p1 =
-                            posFn(posCtx, std::min(w->duration, aE - w->startPrintTime));
-                        std::fprintf(stderr,
-                                     "[tether] genSteps src=%zu w=[%.3f..%.3f]"
-                                     " aS=%.3f aE=%.3f p(aS)=%.4f p(aE)=%.4f"
-                                     " cmdPos=%.4f\n",
-                                     srcId_, w->startPrintTime, wEnd,
-                                     aS, aE, p0, p1, sk.commandedPos);
-                    }
-                    const int32_t ret = itersolveGenStepsRange(
-                        sk, sc, w->startPrintTime, w->duration, aS, aE,
-                        posFn, posCtx);
-                    if (ret) {
-                        queue_->setCursor(srcId_, idx);
-                        return ret;
-                    }
+                const int32_t ret = itersolveGenStepsRange(
+                    sk, sc, w->startPrintTime, w->duration, aS, aE,
+                    planPosFn, &pctx);
+                if (ret) {
+                    queue_->setCursor(srcId_, idx);
+                    return ret;
                 }
             }
             if (wEnd <= genStepsTime) {
@@ -252,6 +312,87 @@ public:
     }
 
 private:
+    bool useGlobalPa() const
+    {
+        return geom_.isExtruder && owner_ &&
+               owner_->lastPa_.active() &&
+               !owner_->paSegments_.empty();
+    }
+
+    /// Advance this source's window cursor after continuous PA
+    /// generation. PlanWindow expiry is independent of paSegments_ —
+    /// the latter owns shared plans for as long as the convolution can
+    /// still reach them.
+    void advancePaCursor(double flushTime)
+    {
+        if (!queue_)
+            return;
+        size_t idx = queue_->cursor(srcId_);
+        while (idx < queue_->size()) {
+            const PlanWindow* w = queue_->at(idx);
+            if (!w || w->endPrintTime > flushTime)
+                break;
+            ++idx;
+        }
+        queue_->setCursor(srcId_, idx);
+        queue_->expire();
+    }
+
+    /// Generate the extruder as one continuous absolute-print-time
+    /// position function. Unlike the per-window XYZ path this covers
+    /// pre-active and post-active smoothing tails and never re-reads a
+    /// mutable correction table at a window boundary.
+    int32_t generatePaSteps(StepperKinematics& sk, StepCompress& sc,
+                            double genStepsTime)
+    {
+        const double lastFlushTime = sk.lastFlushTime;
+        sk.lastFlushTime = genStepsTime;
+
+        const double hst = owner_->lastPa_.smoothTime * 0.5;
+        const double dtK =
+            std::clamp(hst / 32., 5e-5, 1e-3);
+        const double coverEnd =
+            owner_->paSegments_.back().endPrintTime;
+        const double activeEnd = coverEnd + hst;
+        const double end = std::min(genStepsTime, activeEnd);
+        int32_t ret = 0;
+        if (end > lastFlushTime) {
+            PaGlobalPosCtx ctx{&owner_->paSegments_, hst, dtK};
+            if (std::getenv("HOMING_DEBUG")) {
+                std::fprintf(stderr,
+                             "[tether] genSteps PA aS=%.3f aE=%.3f"
+                             " p(aS)=%.5f p(aE)=%.5f cmdPos=%.5f\n",
+                             lastFlushTime, end,
+                             paGlobalPosFn(&ctx, lastFlushTime),
+                             paGlobalPosFn(&ctx, end),
+                             sk.commandedPos);
+            }
+            // movePrintTime=0 makes the solver's move-local time equal
+            // absolute print time; the position function is global.
+            ret = itersolveGenStepsRange(sk, sc, 0., end,
+                                         lastFlushTime, end,
+                                         paGlobalPosFn, &ctx);
+            if (ret) {
+                advancePaCursor(genStepsTime);
+                return ret;
+            }
+            sk.lastMoveTime = std::max(sk.lastMoveTime, end);
+        }
+
+        advancePaCursor(genStepsTime);
+        // Once the generation frontier is beyond a segment's smoothing
+        // tail, neither future convolution nor nominal-position lookups
+        // can reach that segment again.
+        while (!owner_->paSegments_.empty()) {
+            const auto& front = owner_->paSegments_.front();
+            if (front.endPrintTime + hst > sk.lastFlushTime)
+                break;
+            owner_->paSegments_.pop_front();
+        }
+        return 0;
+    }
+
+    TetherMotionBackend* owner_;
     WindowQueue* queue_;
     size_t srcId_;
     StepGeom geom_;
@@ -271,7 +412,7 @@ struct TetherMotionBackend::AxisBinding {
 };
 
 // ---------------------------------------------------------------------------
-// PlanSink — IPlanSink realizing windows into sampled tables
+// PlanSink — IPlanSink retaining emitted windows for lazy evaluation
 // ---------------------------------------------------------------------------
 
 class TetherMotionBackend::PlanSink final
@@ -291,38 +432,36 @@ public:
         w.duration = plan.totalDuration();
         w.startPrintTime = owner_.timeOffset_ + startTimeSec;
         w.endPrintTime = w.startPrintTime + w.duration;
-        if (paCouples()) {
-            buildTables(w, plan);
-        } else {
-            // Lazy mode: keep the plan, evaluate positions on demand.
-            // Building dense tables here costs O(samples x evaluateAt)
-            // synchronously on the reactor thread — seconds for long
-            // windows, which starves trsync expire extensions.
-            w.plan.emplace(std::move(plan));
-            computeAxisActiveHull(w);
-        }
-        const size_t nTables = w.tables.size();
-        const size_t nSamples =
-            w.tables.empty() ? 0 : w.tables[0].size();
-        const bool lazy = w.plan.has_value();
+        // The plan is always kept: positions are evaluated lazily in
+        // the step solver. Shared ownership lets the PA profile retain
+        // exact nominal positions after the FIFO window itself expires.
+        w.plan = std::make_shared<MotionPlanner::MotionPlan<4, double>>(
+            std::move(plan));
+        computeAxisActiveHull(w);
+        const bool extrActive =
+            owner_.extruderBinding_ != SIZE_MAX &&
+            owner_.extruderBinding_ < w.axisActive.size() &&
+            w.axisActive[owner_.extruderBinding_];
+        if (paCouples() && extrActive)
+            w.paMode = appendPaSegment(w);
+        const bool paMode = w.paMode;
+        const double dur = w.duration;
         owner_.windows_->push(std::move(w));
         if (dbg) {
             const double t1 =
                 std::chrono::steady_clock::now().time_since_epoch()
                     .count() / 1e9;
             std::fprintf(stderr,
-                         "[tether] onPlan dur=%.3f tables=%zu samples=%zu "
-                         "lazy=%d ms=%.1f execT=%.3f off=%.3f\n",
-                         w.duration, nTables, nSamples, (int)lazy,
+                         "[tether] onPlan dur=%.3f pa=%d ms=%.1f "
+                         "execT=%.3f off=%.3f\n",
+                         dur, (int)paMode,
                          (t1 - t0) * 1e3, startTimeSec,
                          owner_.timeOffset_);
         }
     }
 
 private:
-    /// True when pressure-advance coupling requires the dense table
-    /// path (velocity + triangular-kernel smoothing). Mirrors the
-    /// doPa condition inside buildTables.
+    /// True when pressure advance is active and an extruder is bound.
     bool paCouples() const
     {
 #if TETHER_ENABLE_PRESSURE_ADVANCE
@@ -379,117 +518,72 @@ private:
         }
     }
 
-    void buildTables(PlanWindow& w,
-                     const MotionPlanner::MotionPlan<4, double>& plan)
-    {
-        const double dur = w.duration;
-        w.tables.assign(owner_.bindings_.size(), {});
-        w.axisActive.assign(owner_.bindings_.size(), 0);
-        if (dur <= 0.) {
-            w.dt = 1e-3;
-            return;
-        }
-        const double dt = std::clamp(
-            dur / static_cast<double>(owner_.cfg_.windowTableSamples),
-            2e-4, 1e-3);
-        const size_t n = static_cast<size_t>(std::ceil(dur / dt)) + 1;
-        w.dt = dt;
+    // -- Cross-window pressure advance --------------------------------
+    //
+    // Sample every E-active window into the backend-wide print-time
+    // profile. The nominal position must be present even when the move
+    // itself is not PA-qualified (retraction or extrude-only), because
+    // later gaps resume from its endpoint. The convolution input qE is
+    // zero for those non-qualified intervals.
 
-#if TETHER_ENABLE_PRESSURE_ADVANCE
+    /// Append the window to the cross-window PA profile. Returns true
+    /// when the window is represented (positive duration).
+    bool appendPaSegment(PlanWindow& w)
+    {
         const auto pa = owner_.paProvider_ ? owner_.paProvider_()
                                            : TetherMotionBackend::PaParams{};
-        const bool doPa =
-            pa.active() && owner_.extruderBinding_ != SIZE_MAX;
+        const double dur = w.duration;
+        if (!pa.active() || dur <= 0. || !w.plan)
+            return false;
         const double hst = pa.smoothTime * 0.5;
-        std::vector<double> ev, vv, xv, yv;
-        if (doPa) {
-            ev.assign(n, 0.);
-            vv.assign(n, 0.);
-            xv.assign(n, 0.);
-            yv.assign(n, 0.);
-        }
-#else
-        const bool doPa = false;
-#endif
+        // Velocity sampling only discretizes the small PA correction;
+        // nominal positions remain exact through the shared plan. About
+        // a dozen samples per half-kernel keep interpolation error far
+        // below extruder step resolution without reintroducing the eager
+        // dense-table reactor stall.
+        const double dtV = std::clamp(hst / 12., 2.5e-4, 1.5e-3);
+        size_t nV = static_cast<size_t>(std::ceil(dur / dtV)) + 1;
+        if (nV < 2)
+            nV = 2;
+        const double dtSeg = dur / static_cast<double>(nV - 1);
 
-        for (size_t b = 0; b < owner_.bindings_.size(); ++b) {
-            auto& binding = *owner_.bindings_[b];
-            auto& tab = w.tables[b];
-            tab.resize(n);
-            const bool isE = (b == owner_.extruderBinding_);
-
-#if TETHER_ENABLE_PRESSURE_ADVANCE
-            if (isE && doPa) {
-                // Single evaluateAt pass: E position, E velocity, and
-                // X/Y velocity (PA gate proxy — upstream gates PA on
-                // moves with X or Y displacement).
-                for (size_t i = 0; i < n; ++i) {
-                    const auto st =
-                        plan.evaluateAt(std::min(i * dt, dur));
-                    ev[i] = st.position[3];
-                    vv[i] = st.velocity[3];
-                    xv[i] = st.velocity[0];
-                    yv[i] = st.velocity[1];
-                }
-                // Triangular-kernel smoothed E velocity -> PA offset.
-                // vsmooth(t) = sum_j v[j] * max(0, 1-|t-tj|/hst)/hst * dt
-                const size_t W =
-                    static_cast<size_t>(std::ceil(hst / dt)) + 1;
-                for (size_t i = 0; i < n; ++i) {
-                    const double ti = i * dt;
-                    const size_t j0 = i > W ? i - W : 0;
-                    const size_t j1 = std::min(n - 1, i + W);
-                    double acc = 0.;
-                    for (size_t j = j0; j <= j1; ++j) {
-                        const double d = std::abs(ti - j * dt);
-                        if (d < hst)
-                            acc += vv[j] * (1. - d / hst);
-                    }
-                    const double vs = acc / hst * dt;
-                    const bool xyMoving =
-                        std::max(std::abs(xv[i]), std::abs(yv[i])) >
-                        1e-9;
-                    tab[i] = static_cast<float>(
-                        ev[i] +
-                        (xyMoving ? pa.advance * std::max(vs, 0.) : 0.));
-                }
-            } else
-#endif
-            if (isE) {
-                for (size_t i = 0; i < n; ++i)
-                    tab[i] = static_cast<float>(
-                        plan.evaluateAt(std::min(i * dt, dur))
-                            .position[3]);
+        TetherMotionBackend::PaSegment seg;
+        seg.startPrintTime = w.startPrintTime;
+        seg.endPrintTime = w.endPrintTime;
+        seg.duration = dur;
+        seg.dt = dtSeg;
+        seg.advance = pa.advance;
+        seg.plan = w.plan;
+        seg.eStart = w.plan->positionAt(0.)[3];
+        seg.eEnd = w.plan->positionAt(dur)[3];
+        seg.qE.resize(nV);
+        const auto analytical = w.plan->analyticalSource();
+        for (size_t i = 0; i < nV; ++i) {
+            const double t = std::min(i * dtSeg, dur);
+            Vec4 velocity{};
+            if (analytical) {
+                // The Pareto planner's analytical source evaluates the
+                // velocity vector directly (with a sequential cursor in
+                // the sampler facade). Full evaluateAt() would pay for
+                // tangent/curvature/source-reference evaluation at every
+                // sample — tens of milliseconds per window on the reactor.
+                velocity = analytical->velocity(t);
             } else {
-                const bool useProj =
-                    binding.cartProj[0] != 0. ||
-                    binding.cartProj[1] != 0. ||
-                    binding.cartProj[2] != 0.;
-                for (size_t i = 0; i < n; ++i) {
-                    const auto st =
-                        plan.evaluateAt(std::min(i * dt, dur));
-                    double p;
-                    if (useProj) {
-                        p = binding.cartProj[0] * st.position[0] +
-                            binding.cartProj[1] * st.position[1] +
-                            binding.cartProj[2] * st.position[2];
-                    } else {
-                        p = itersolveCalcPositionFromCoord(
-                            *binding.sk, st.position[0],
-                            st.position[1], st.position[2]);
-                    }
-                    tab[i] = static_cast<float>(p);
-                }
+                velocity = w.plan->evaluateAt(t).velocity;
             }
-            // Axis-active flag: any excursion worth stepping (drives
-            // stepper-enable callbacks; false positives are harmless).
-            float lo = tab[0], hi = tab[0];
-            for (float v : tab) {
-                lo = std::min(lo, v);
-                hi = std::max(hi, v);
-            }
-            w.axisActive[b] = (hi - lo) > 1e-5f;
+            const double vE = velocity[3];
+            const double xyMoving =
+                std::max(std::abs(velocity[0]), std::abs(velocity[1]));
+            // Upstream qualifies whole extrusion moves by positive E and
+            // X/Y displacement. The plan does not retain per-move flags,
+            // so qualification is instantaneous here; crucially it is
+            // applied before convolution, making the correction continuous
+            // even at rest-to-rest window boundaries.
+            seg.qE[i] = static_cast<float>(
+                vE > 0. && xyMoving > 1e-9 ? vE : 0.);
         }
+        owner_.paSegments_.push_back(std::move(seg));
+        return true;
     }
 
     TetherMotionBackend& owner_;
@@ -592,7 +686,7 @@ void TetherMotionBackend::addBinding(host::MCUStepper* stepper, bool isExtruder)
                    geom.cartProj[2] != 0.;
     geom.isExtruder = isExtruder;
     binding->source = std::make_unique<AxisStepSource>(
-        windows_.get(), srcId, geom);
+        this, windows_.get(), srcId, geom);
     binding->se->setStepSource(binding->source.get());
     if (isExtruder)
         extruderBinding_ = bindings_.size();
@@ -703,6 +797,7 @@ void TetherMotionBackend::setPosition(const std::vector<double>& newPos)
         std::fprintf(stderr, "[tether] setPos execT=%.3f win=%zu\n",
                      executor_->timeSec(), windows_->size());
     windows_->clear();
+    paSegments_.clear();
     pendingEstSec_ = 0.;
 }
 
@@ -747,6 +842,7 @@ void TetherMotionBackend::wipePendingMotion()
                          rewindTo, executor_->timeSec(), windows_->size());
     }
     windows_->clear();
+    paSegments_.clear();
     pendingEstSec_ = 0.;
 }
 
@@ -754,12 +850,18 @@ void TetherMotionBackend::reset()
 {
     executor_->cancel();
     windows_->clear();
+    paSegments_.clear();
     pendingEstSec_ = 0.;
 }
 
 size_t TetherMotionBackend::pendingWindows() const
 {
     return windows_->size();
+}
+
+size_t TetherMotionBackend::pendingPaSegments() const
+{
+    return paSegments_.size();
 }
 
 } // namespace tether::klipper::motion

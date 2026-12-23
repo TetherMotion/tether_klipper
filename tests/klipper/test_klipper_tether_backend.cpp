@@ -20,7 +20,9 @@
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/Errors.hpp"
+#include "tether/klipper/host/Extruder.hpp"
 #include "tether/klipper/host/GcodeDispatch.hpp"
+#include "tether/klipper/host/Heaters.hpp"
 #include "tether/klipper/host/Kinematics.hpp"
 #include "tether/klipper/host/MCUStepper.hpp"
 #include "tether/klipper/host/Mcu.hpp"
@@ -119,6 +121,7 @@ struct TbFixture {
                            std::make_shared<GcodeDispatch>(*printer));
         addEarlyPrinterObjectsWebhooks(*printer);
         registerMotionSupportModules(printer->moduleRegistry());
+        registerHeaterModules(printer->moduleRegistry());
 
         fileconfig_ =
             ConfigFileReader::buildFileconfig(config, "test.cfg");
@@ -169,6 +172,68 @@ struct TbFixture {
     std::shared_ptr<Mcu> mcu_;
     std::shared_ptr<transport::LoopbackTransport> transport_;
 };
+
+/// Controllable temperature sensor for the extruder fixture.
+class BackendFakeSensor : public TemperatureSensor {
+public:
+    void setupMinMax(double, double) override {}
+    void setupCallback(
+        std::function<void(double, double)> cb) override
+    {
+        callback_ = std::move(cb);
+    }
+    double getReportTimeDelta() const override { return 0.1; }
+    std::pair<double, double> getTemp(double) override
+    {
+        return {temp_, 0.};
+    }
+
+    double temp_ = 0.;
+    std::function<void(double, double)> callback_;
+};
+
+std::string paExtruderSection()
+{
+    return "[extruder]\n"
+           "heater_pin = mcu:PC14\n"
+           "sensor_type = test_sensor\n"
+           "min_temp = 0\n"
+           "max_temp = 300\n"
+           "control = watermark\n"
+           "min_extrude_temp = 0\n"
+           "nozzle_diameter = 0.4\n"
+           "filament_diameter = 1.75\n"
+           "step_pin = mcu:PC15\n"
+           "dir_pin = mcu:PC16\n"
+           "rotation_distance = 1.538\n"
+           "microsteps = 32\n"
+           "full_steps_per_rotation = 200\n";
+}
+
+PrinterExtruder* addTestExtruder(TbFixture& f)
+{
+    ConfigWrapper rootCfg = f.section("printer");
+    auto heatersObj = f.printer->loadObject(rootCfg, "heaters");
+    auto heaters =
+        std::dynamic_pointer_cast<PrinterHeaters>(heatersObj);
+    if (!heaters)
+        throw ConfigError("heaters object has unexpected type");
+    heaters->addSensorFactory(
+        "test_sensor",
+        [](ConfigWrapper&) {
+            return std::make_shared<BackendFakeSensor>();
+        });
+    addPrinterObjectsExtruder(rootCfg);
+    auto obj = f.printer->lookupObject("extruder", nullptr);
+    return dynamic_cast<PrinterExtruder*>(obj.get());
+}
+
+tether::klipper::motion::MotionQueuing* testMotionQueuing(TbFixture& f)
+{
+    auto obj = f.printer->lookupObject("motion_queuing", nullptr);
+    return dynamic_cast<tether::klipper::motion::MotionQueuing*>(
+        obj.get());
+}
 
 /// Minimal ExtraAxisHandler (mirrors the toolhead test's FakeExtraAxis).
 class FakeExtraAxis : public ExtraAxisHandler {
@@ -361,4 +426,345 @@ TEST(TetherBackend, WipePendingMotionDropsUngeneratedWindows)
     backend.move({20., 0., 0., 0.}, 3000.);
     backend.flush();
     EXPECT_GT(backend.pendingWindows(), 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Cross-window pressure advance
+// ---------------------------------------------------------------------------
+
+TEST(TetherBackend, CrossWindowPressureAdvanceContinuousAndConservesFilament)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection());
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    ASSERT_NE(es->stepper(), nullptr);
+    es->setPressureAdvance(0.08, 0.04);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+    f.homeAllAxes(*th);
+
+    // Force separate executor windows: every XY move is longer than the
+    // 1 s lazy-flush estimate. Windows 1+2 are adjacent extrusion
+    // windows; window 3 is travel; window 4 extrudes again after that
+    // gap; window 5 is an unqualified retraction.
+    const double moveStart = th->getLastMoveTime();
+    th->move({60., 0., 0., 3.}, 30.);
+    const double boundary12 = th->printTime();
+    th->move({60., 60., 0., 9.}, 30.);
+    const double boundary23 = th->printTime();
+    th->move({0., 60., 0., 9.}, 50.);
+    const double boundary34 = th->printTime();
+    th->move({0., 0., 0., 12.}, 30.);
+    const double boundary45 = th->printTime();
+    th->move({0., 0., 0., 11.}, 5.);
+    ASSERT_GT(boundary12, moveStart + 1.5);
+
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+
+    const double stepDist = es->stepper()->getStepDist();
+    EXPECT_FALSE(f.printer->isShutdown());
+    EXPECT_NEAR(commandedPos(*th, "stepper_x"), 0., 1e-6);
+    EXPECT_NEAR(commandedPos(*th, "stepper_y"), 0., 1e-6);
+    EXPECT_NEAR(es->stepper()->getCommandedPosition(), 11.,
+                0.75 * stepDist);
+
+    // The symmetric convolution starts moving E before nominal extrusion
+    // (upstream genStepsPreActive behaviour). The step history is
+    // quantized, but any cross-window discontinuity larger than a few
+    // step quanta — the original per-window convolution defect was
+    // ~5.4 quanta — remains visible here.
+    const double preActive = ext->findPastPosition(moveStart - 0.005);
+    EXPECT_GT(preActive, 0.0002);
+
+    const double eps = 25e-6;
+    for (const double boundary :
+         {boundary12, boundary23, boundary34, boundary45}) {
+        const double before = ext->findPastPosition(boundary - eps);
+        const double after = ext->findPastPosition(boundary + eps);
+        EXPECT_LE(std::abs(after - before), 4. * stepDist)
+            << "boundary=" << boundary << " before=" << before
+            << " after=" << after << " stepDist=" << stepDist;
+    }
+}
+
+TEST(TetherBackend, PressureAdvanceSurvivesSetPositionAndLaterExtrusion)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection());
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    es->setPressureAdvance(0.06, 0.04);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+    f.homeAllAxes(*th);
+
+    th->move({60., 0., 0., 3.}, 30.);
+    th->move({60., 60., 0., 9.}, 30.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+    ASSERT_FALSE(f.printer->isShutdown());
+    ASSERT_NEAR(es->stepper()->getCommandedPosition(), 9.,
+                0.75 * es->stepper()->getStepDist());
+
+    // toolhead.set_position rebases only XYZ. The backend drops the
+    // already-generated window/profile state; subsequent extrusion must
+    // restart cleanly instead of consulting stale pre-reset history.
+    th->setPosition({0., 0., 0., 9.}, "xyz");
+    th->move({30., 0., 0., 10.}, 30.);
+    th->move({30., 30., 0., 12.}, 30.);
+    th->move({30., 30., 0., 11.5}, 5.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+
+    EXPECT_FALSE(f.printer->isShutdown());
+    EXPECT_NEAR(commandedPos(*th, "stepper_x"), 30., 1e-6);
+    EXPECT_NEAR(commandedPos(*th, "stepper_y"), 30., 1e-6);
+    EXPECT_NEAR(es->stepper()->getCommandedPosition(), 11.5,
+                0.75 * es->stepper()->getStepDist());
+}
+
+TEST(TetherBackend, PressureAdvanceScanWindowIncludesDetachedTrapqStepSource)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection());
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+
+    es->setPressureAdvance(0.08, 0.10);
+    ASSERT_NEAR(mq->getKinFlushDelay(), 0.05, 1e-9);
+    es->stepper()->setTrapq(nullptr);
+    mq->checkStepGenerationScanWindows();
+    EXPECT_NEAR(mq->getKinFlushDelay(), 0.05, 1e-9);
+}
+
+TEST(TetherBackend, PressureAdvanceSmoothTimeChangeFlushesBeforeRetiming)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection());
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+    es->setPressureAdvance(0.08, 0.04);
+    f.homeAllAxes(*th);
+
+    th->move({60., 0., 0., 3.}, 30.);
+    th->move({60., 60., 0., 9.}, 30.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(es->setPressureAdvance(0.08, 0.10));
+    EXPECT_NEAR(mq->getKinFlushDelay(), 0.05, 1e-9);
+    ASSERT_NEAR(es->stepper()->getCommandedPosition(), 9.,
+                0.75 * es->stepper()->getStepDist());
+
+    th->move({0., 60., 0., 12.}, 30.);
+    th->move({0., 60., 30., 11.5}, 5.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+
+    EXPECT_FALSE(f.printer->isShutdown());
+    EXPECT_NEAR(es->stepper()->getCommandedPosition(), 11.5,
+                0.75 * es->stepper()->getStepDist());
+}
+
+TEST(TetherBackend, PressureAdvanceActivationFlushesQueuedUnrepresentedMotion)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection());
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+    f.homeAllAxes(*th);
+    ASSERT_NO_THROW(es->setPressureAdvance(0., 0.04));
+
+    th->move({60., 0., 0., 3.}, 30.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(es->setPressureAdvance(0.08, 0.04));
+    ASSERT_NEAR(es->stepper()->getCommandedPosition(), 3.,
+                0.75 * es->stepper()->getStepDist());
+
+    th->move({60., 60., 0., 9.}, 30.);
+    th->move({60., 60., 0., 8.5}, 5.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+
+    EXPECT_FALSE(f.printer->isShutdown());
+    EXPECT_NEAR(commandedPos(*th, "stepper_x"), 60., 1e-6);
+    EXPECT_NEAR(commandedPos(*th, "stepper_y"), 60., 1e-6);
+    EXPECT_NEAR(es->stepper()->getCommandedPosition(), 8.5,
+                0.75 * es->stepper()->getStepDist());
+}
+
+TEST(TetherBackend, PressureAdvanceCoefficientChangeFlushesBackendWindows)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection());
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+    f.homeAllAxes(*th);
+    ASSERT_NO_THROW(es->setPressureAdvance(0.08, 0.04));
+
+    th->move({60., 0., 0., 3.}, 30.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(es->setPressureAdvance(0.12, 0.04));
+    ASSERT_NEAR(es->stepper()->getCommandedPosition(), 3.,
+                0.75 * es->stepper()->getStepDist());
+
+    th->move({60., 60., 0., 6.}, 30.);
+    th->move({60., 60., 0., 5.5}, 5.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+
+    EXPECT_FALSE(f.printer->isShutdown());
+    EXPECT_NEAR(commandedPos(*th, "stepper_x"), 60., 1e-6);
+    EXPECT_NEAR(commandedPos(*th, "stepper_y"), 60., 1e-6);
+    EXPECT_NEAR(es->stepper()->getCommandedPosition(), 5.5,
+                0.75 * es->stepper()->getStepDist());
+}
+
+TEST(TetherBackend, PressureAdvanceDeactivationFlushesAndExpiresProfile)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection());
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+    f.homeAllAxes(*th);
+    ASSERT_NO_THROW(es->setPressureAdvance(0.08, 0.04));
+
+    th->move({60., 0., 0., 3.}, 30.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(es->setPressureAdvance(0., 0.04));
+    ASSERT_NEAR(es->stepper()->getCommandedPosition(), 3.,
+                0.75 * es->stepper()->getStepDist());
+    auto* backend = dynamic_cast<TetherMotionBackend*>(
+        th->motionBackend());
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->pendingPaSegments(), 0u);
+
+    th->move({60., 60., 0., 6.}, 30.);
+    th->move({60., 60., 0., 5.5}, 5.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+
+    EXPECT_FALSE(f.printer->isShutdown());
+    EXPECT_NEAR(commandedPos(*th, "stepper_x"), 60., 1e-6);
+    EXPECT_NEAR(commandedPos(*th, "stepper_y"), 60., 1e-6);
+    EXPECT_NEAR(es->stepper()->getCommandedPosition(), 5.5,
+                0.75 * es->stepper()->getStepDist());
+}
+
+TEST(TetherBackend, PressureAdvanceWipeDropsPendingProfile)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection());
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+    es->setPressureAdvance(0.08, 0.04);
+    f.homeAllAxes(*th);
+
+    th->move({60., 0., 0., 3.}, 30.);
+    th->move({60., 60., 0., 9.}, 30.);
+    th->flushStepGeneration();
+
+    auto* backend = dynamic_cast<TetherMotionBackend*>(
+        th->motionBackend());
+    ASSERT_NE(backend, nullptr);
+    ASSERT_GT(backend->pendingWindows(), 0u);
+    ASSERT_GT(backend->pendingPaSegments(), 0u);
+    backend->wipePendingMotion();
+    EXPECT_EQ(backend->pendingWindows(), 0u);
+    EXPECT_EQ(backend->pendingPaSegments(), 0u);
+}
+
+TEST(TetherBackend, PressureAdvanceRestartAfterXyzWipeConservesFilament)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection());
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+    es->setPressureAdvance(0.08, 0.04);
+    f.homeAllAxes(*th);
+
+    th->move({60., 0., 0., 3.}, 30.);
+    th->move({60., 60., 0., 9.}, 30.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    ASSERT_NEAR(es->stepper()->getCommandedPosition(), 9.,
+                0.75 * es->stepper()->getStepDist());
+
+    th->move({0., 60., 0., 9.}, 30.);
+    th->flushStepGeneration();
+    auto* backend = dynamic_cast<TetherMotionBackend*>(
+        th->motionBackend());
+    ASSERT_NE(backend, nullptr);
+    ASSERT_GT(backend->pendingWindows(), 0u);
+    backend->wipePendingMotion();
+
+    th->setPosition({0., 0., 0., 9.}, "xyz");
+    th->move({30., 0., 0., 12.}, 30.);
+    th->move({30., 30., 0., 11.5}, 5.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+
+    EXPECT_FALSE(f.printer->isShutdown());
+    EXPECT_NEAR(commandedPos(*th, "stepper_x"), 30., 1e-6);
+    EXPECT_NEAR(commandedPos(*th, "stepper_y"), 30., 1e-6);
+    EXPECT_NEAR(es->stepper()->getCommandedPosition(), 11.5,
+                0.75 * es->stepper()->getStepDist());
 }
