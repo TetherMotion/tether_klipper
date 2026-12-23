@@ -413,6 +413,20 @@ void ToolHead::move(const Coord& newPos, double speed)
     }
     commandedPos_ = move->endPos;
     if (backend_) {
+        // Mirror processLookahead's special-state transition BEFORE the
+        // executor may emit a window (move() flushes eagerly once the
+        // buffered estimate exceeds bufferTimeHigh). calcPrintTime
+        // resyncs print_time ahead of the step-generation frontier
+        // (calcStepGenRestart), so windows scheduled after idle / a
+        // homing wipe start at-or-ahead of sk.lastFlushTime — otherwise
+        // the step sources resume mid-window, skip the window head and
+        // hit a position discontinuity (stepcompress invalid sequence).
+        if (!specialQueuingState_.empty()) {
+            specialQueuingState_.clear();
+            needCheckPause_ = -1.;
+            calcPrintTime();
+            backend_->setPrintTimeAnchor(printTime_);
+        }
         // Path feed = post-checkMove effective speed (kinematics and
         // extruder clamps already folded into maxCruiseV2).
         const double feedMmPerMin =
@@ -785,6 +799,16 @@ host::Task<void> ToolHead::dripMove(
         // drip_update_time step through [start, end].  Unlike upstream
         // the window lives on the shared executor timeline — it is
         // re-anchored away by setPosition after homing completes.
+        // Same NeedPrime transition as move(): upstream dripMove runs
+        // processLookahead first, which resyncs print_time ahead of the
+        // step-gen frontier — without it the homing window can anchor
+        // behind the step generation horizon after a prior wipe.
+        if (!specialQueuingState_.empty()) {
+            specialQueuingState_.clear();
+            needCheckPause_ = -1.;
+            calcPrintTime();
+            backend_->setPrintTimeAnchor(printTime_);
+        }
         const double startTime = backend_->plannedPrintTime();
         if (move->moveD) {
             commandedPos_ = move->endPos;
@@ -796,6 +820,10 @@ host::Task<void> ToolHead::dripMove(
         const double endTime = backend_->plannedPrintTime();
         co_await motionQueuing_->dripUpdateTime(startTime, endTime,
                                                 completion);
+        // Upstream wipes trapq remnants after a drip move; drop plan
+        // windows whose steps were never generated so the following
+        // flush_step_generation cannot resurrect the aborted tail.
+        backend_->wipePendingMotion();
         co_return;
     }
     // Transmit move in "drip" mode

@@ -443,6 +443,11 @@ double MotionQueuing::flushHandler(double eventtime)
             return host::Reactor::NEVER;
         return eventtime + (lastFlushTime_ - kBgflushLowTime) -
                estPrintTime;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Exception in flush_handler: %s\n",
+                     e.what());
+        printer_.invokeShutdown("Exception in flush_handler");
+        return host::Reactor::NEVER;
     } catch (...) {
         std::fprintf(stderr, "Exception in flush_handler\n");
         printer_.invokeShutdown("Exception in flush_handler");

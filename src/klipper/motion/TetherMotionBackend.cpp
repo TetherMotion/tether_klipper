@@ -1,8 +1,13 @@
 #include "tether/klipper/motion/TetherMotionBackend.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <optional>
 
 #include "tether/klipper/host/Errors.hpp"
 #include "tether/klipper/motion/IterSolve.hpp"
@@ -16,6 +21,13 @@ namespace {
 /// tables. Tables are indexed by binding slot (== AxisStepSource
 /// source id); each entry is the stepper-coordinate position (mm)
 /// sampled at uniform dt over [0, duration].
+///
+/// Two realization modes:
+///  - tables: dense sampled positions (required for pressure-advance,
+///    which needs velocity + kernel smoothing). Built eagerly.
+///  - plan:   the MotionPlan itself is kept and positionAt() is
+///    evaluated lazily inside the step solver. Avoids a multi-second
+///    reactor stall on long windows (trsync expire is only ~0.25 s).
 struct PlanWindow {
     double startPrintTime = 0.;
     double duration = 0.;
@@ -23,6 +35,7 @@ struct PlanWindow {
     double dt = 0.;
     std::vector<std::vector<float>> tables;
     std::vector<uint8_t> axisActive;
+    std::optional<MotionPlanner::MotionPlan<4, double>> plan;
 };
 
 /// Context for tablePosFn — shared between definition and call site.
@@ -44,6 +57,44 @@ double tablePosFn(const void* ctx, double t)
         return c->tab[c->n - 1];
     const double f = x - static_cast<double>(i);
     return c->tab[i] + (c->tab[i + 1] - c->tab[i]) * f;
+}
+
+/// Per-stepper projection state shared by the lazy plan evaluator and
+/// the control-hull axis-activity scan.
+struct StepGeom {
+    StepperKinematics* sk = nullptr;
+    double cartProj[3] = {0., 0., 0.};
+    bool useProj = false;
+    bool isExtruder = false;
+};
+
+/// Map a 4-D plan/control-point position to this stepper's coordinate
+/// (mm). Mirrors the table path: E reads axis 3 directly, cartProj
+/// bindings take the linear projection, everything else defers to the
+/// stepper kinematics callback.
+double projectStepperPos(const StepGeom& g, double x, double y, double z,
+                         double e)
+{
+    if (g.isExtruder)
+        return e;
+    if (g.useProj)
+        return g.cartProj[0] * x + g.cartProj[1] * y +
+               g.cartProj[2] * z;
+    return itersolveCalcPositionFromCoord(*g.sk, x, y, z);
+}
+
+/// Context for planPosFn.
+struct PlanPosCtx {
+    const MotionPlanner::MotionPlan<4, double>* plan;
+    const StepGeom* geom;
+};
+
+/// Lazy position lookup: evaluate the stored MotionPlan on demand.
+double planPosFn(const void* ctx, double t)
+{
+    const auto* c = static_cast<const PlanPosCtx*>(ctx);
+    const auto pos = c->plan->positionAt(t);
+    return projectStepperPos(*c->geom, pos[0], pos[1], pos[2], pos[3]);
 }
 
 } // namespace
@@ -100,8 +151,8 @@ private:
 
 class TetherMotionBackend::AxisStepSource : public IStepSource {
 public:
-    AxisStepSource(WindowQueue* queue, size_t srcId)
-        : queue_(queue), srcId_(srcId)
+    AxisStepSource(WindowQueue* queue, size_t srcId, StepGeom geom)
+        : queue_(queue), srcId_(srcId), geom_(std::move(geom))
     {
     }
 
@@ -124,17 +175,44 @@ public:
             }
             if (w->startPrintTime >= genStepsTime)
                 break; // future window
-            if (srcId_ < w->tables.size() && !w->tables[srcId_].empty()) {
-                const double aS =
-                    std::max(lastFlushTime, w->startPrintTime);
-                const double aE = std::min(genStepsTime, wEnd);
-                if (aE > aS) {
-                    const TableLookupCtx ctx{
+            const double aS =
+                std::max(lastFlushTime, w->startPrintTime);
+            const double aE = std::min(genStepsTime, wEnd);
+            if (aE > aS) {
+                // Tables win when present (PA mode); otherwise evaluate
+                // the stored plan lazily.
+                TableLookupCtx tctx{};
+                PlanPosCtx pctx{};
+                MovePosFn posFn = nullptr;
+                const void* posCtx = nullptr;
+                if (srcId_ < w->tables.size() &&
+                    !w->tables[srcId_].empty()) {
+                    tctx = TableLookupCtx{
                         w->tables[srcId_].data(), w->dt,
                         w->tables[srcId_].size()};
+                    posFn = tablePosFn;
+                    posCtx = &tctx;
+                } else if (w->plan) {
+                    pctx = PlanPosCtx{&*w->plan, &geom_};
+                    posFn = planPosFn;
+                    posCtx = &pctx;
+                }
+                if (posFn) {
+                    if (std::getenv("HOMING_DEBUG")) {
+                        const double p0 =
+                            posFn(posCtx, std::max(0., aS - w->startPrintTime));
+                        const double p1 =
+                            posFn(posCtx, std::min(w->duration, aE - w->startPrintTime));
+                        std::fprintf(stderr,
+                                     "[tether] genSteps src=%zu w=[%.3f..%.3f]"
+                                     " aS=%.3f aE=%.3f p(aS)=%.4f p(aE)=%.4f"
+                                     " cmdPos=%.4f\n",
+                                     srcId_, w->startPrintTime, wEnd,
+                                     aS, aE, p0, p1, sk.commandedPos);
+                    }
                     const int32_t ret = itersolveGenStepsRange(
                         sk, sc, w->startPrintTime, w->duration, aS, aE,
-                        &tablePosFn, &ctx);
+                        posFn, posCtx);
                     if (ret) {
                         queue_->setCursor(srcId_, idx);
                         return ret;
@@ -176,6 +254,7 @@ public:
 private:
     WindowQueue* queue_;
     size_t srcId_;
+    StepGeom geom_;
 };
 
 // ---------------------------------------------------------------------------
@@ -203,15 +282,103 @@ public:
     void onPlan(MotionPlanner::MotionPlan<4, double> plan,
                 double startTimeSec) override
     {
+        const bool dbg = std::getenv("HOMING_DEBUG") != nullptr;
+        const double t0 =
+            dbg ? std::chrono::steady_clock::now().time_since_epoch()
+                    .count() / 1e9
+                : 0.;
         PlanWindow w;
         w.duration = plan.totalDuration();
         w.startPrintTime = owner_.timeOffset_ + startTimeSec;
         w.endPrintTime = w.startPrintTime + w.duration;
-        buildTables(w, plan);
+        if (paCouples()) {
+            buildTables(w, plan);
+        } else {
+            // Lazy mode: keep the plan, evaluate positions on demand.
+            // Building dense tables here costs O(samples x evaluateAt)
+            // synchronously on the reactor thread — seconds for long
+            // windows, which starves trsync expire extensions.
+            w.plan.emplace(std::move(plan));
+            computeAxisActiveHull(w);
+        }
+        const size_t nTables = w.tables.size();
+        const size_t nSamples =
+            w.tables.empty() ? 0 : w.tables[0].size();
+        const bool lazy = w.plan.has_value();
         owner_.windows_->push(std::move(w));
+        if (dbg) {
+            const double t1 =
+                std::chrono::steady_clock::now().time_since_epoch()
+                    .count() / 1e9;
+            std::fprintf(stderr,
+                         "[tether] onPlan dur=%.3f tables=%zu samples=%zu "
+                         "lazy=%d ms=%.1f execT=%.3f off=%.3f\n",
+                         w.duration, nTables, nSamples, (int)lazy,
+                         (t1 - t0) * 1e3, startTimeSec,
+                         owner_.timeOffset_);
+        }
     }
 
 private:
+    /// True when pressure-advance coupling requires the dense table
+    /// path (velocity + triangular-kernel smoothing). Mirrors the
+    /// doPa condition inside buildTables.
+    bool paCouples() const
+    {
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+        const auto pa = owner_.paProvider_ ? owner_.paProvider_()
+                                           : TetherMotionBackend::PaParams{};
+        return pa.active() && owner_.extruderBinding_ != SIZE_MAX;
+#else
+        return false;
+#endif
+    }
+
+    /// axisActive for lazy windows: per-binding excursion bounds from
+    /// the NURBS control-point hulls. A curve lies inside the convex
+    /// hull of its control points, so the projected-position range over
+    /// all control points bounds the true range — linear projections
+    /// (cartProj) preserve that containment exactly. For nonlinear
+    /// stepper kinematics (!useProj) the hull does not bound the
+    /// projection, so those bindings are marked active conservatively
+    /// (false positives only cost an early stepper enable).
+    void computeAxisActiveHull(PlanWindow& w)
+    {
+        w.axisActive.assign(owner_.bindings_.size(), 0);
+        if (w.plan->numSegments() == 0)
+            return;
+        const auto& path = w.plan->path().inner();
+        const bool anyPieces = !path.pieces().empty();
+        for (size_t b = 0; b < owner_.bindings_.size(); ++b) {
+            auto& binding = *owner_.bindings_[b];
+            StepGeom g;
+            g.sk = binding.sk;
+            std::memcpy(g.cartProj, binding.cartProj,
+                        sizeof(g.cartProj));
+            g.useProj = g.cartProj[0] != 0. || g.cartProj[1] != 0. ||
+                        g.cartProj[2] != 0.;
+            g.isExtruder = binding.isExtruder;
+            if (!g.isExtruder && !g.useProj) {
+                w.axisActive[b] = anyPieces ? 1 : 0;
+                continue;
+            }
+            double lo = std::numeric_limits<double>::infinity();
+            double hi = -lo;
+            for (const auto& piece : path.pieces()) {
+                for (const auto& cp : piece.controlPoints()) {
+                    const double e =
+                        cp.dim() > 3 ? cp[3] : 0.;
+                    const double p = projectStepperPos(
+                        g, cp[0], cp[1], cp[2], e);
+                    lo = std::min(lo, p);
+                    hi = std::max(hi, p);
+                }
+            }
+            w.axisActive[b] =
+                std::isfinite(lo) && (hi - lo) > 1e-5 ? 1 : 0;
+        }
+    }
+
     void buildTables(PlanWindow& w,
                      const MotionPlanner::MotionPlan<4, double>& plan)
     {
@@ -370,6 +537,9 @@ TetherMotionBackend::~TetherMotionBackend()
 void TetherMotionBackend::bindKinematicSteppers(
     const std::vector<host::MCUStepper*>& steppers)
 {
+    if (std::getenv("HOMING_DEBUG"))
+        std::fprintf(stderr, "[tether] bindKinematicSteppers n=%zu\n",
+                     steppers.size());
     for (auto* s : steppers)
         addBinding(s, false);
 }
@@ -414,12 +584,22 @@ void TetherMotionBackend::addBinding(host::MCUStepper* stepper, bool isExtruder)
     std::memcpy(binding->cartProj, binding->sk->cartProj,
                 sizeof(binding->cartProj));
     const size_t srcId = windows_->registerSource();
-    binding->source =
-        std::make_unique<AxisStepSource>(windows_.get(), srcId);
+    StepGeom geom;
+    geom.sk = binding->sk;
+    std::memcpy(geom.cartProj, binding->cartProj,
+                sizeof(geom.cartProj));
+    geom.useProj = geom.cartProj[0] != 0. || geom.cartProj[1] != 0. ||
+                   geom.cartProj[2] != 0.;
+    geom.isExtruder = isExtruder;
+    binding->source = std::make_unique<AxisStepSource>(
+        windows_.get(), srcId, geom);
     binding->se->setStepSource(binding->source.get());
     if (isExtruder)
         extruderBinding_ = bindings_.size();
     bindings_.push_back(std::move(binding));
+    if (std::getenv("HOMING_DEBUG"))
+        std::fprintf(stderr, "[tether] addBinding extr=%d total=%zu\n",
+                     (int)isExtruder, bindings_.size());
 }
 
 void TetherMotionBackend::refreshPaCoupling(bool force)
@@ -490,7 +670,19 @@ void TetherMotionBackend::flush()
 {
     refreshPaCoupling();
     pendingEstSec_ = 0.;
+    const bool dbg = std::getenv("HOMING_DEBUG") != nullptr;
+    const double t0 =
+        dbg ? std::chrono::steady_clock::now().time_since_epoch()
+                .count() / 1e9
+            : 0.;
     executor_->flush();
+    if (dbg) {
+        const double t1 =
+            std::chrono::steady_clock::now().time_since_epoch()
+                .count() / 1e9;
+        std::fprintf(stderr, "[tether] flush ms=%.1f\n",
+                     (t1 - t0) * 1e3);
+    }
 }
 
 void TetherMotionBackend::dwell(double seconds)
@@ -507,6 +699,9 @@ void TetherMotionBackend::setPosition(const std::vector<double>& newPos)
     // Index 3 (E) intentionally keeps the executor position — upstream
     // toolhead.set_position only rebases XYZ.
     executor_->setPosition(pos);
+    if (getenv("HOMING_DEBUG"))
+        std::fprintf(stderr, "[tether] setPos execT=%.3f win=%zu\n",
+                     executor_->timeSec(), windows_->size());
     windows_->clear();
     pendingEstSec_ = 0.;
 }
@@ -523,7 +718,36 @@ double TetherMotionBackend::plannedPrintTime() const
 
 void TetherMotionBackend::setPrintTimeAnchor(double printTime)
 {
+    if (getenv("HOMING_DEBUG"))
+        std::fprintf(stderr,
+                     "[tether] anchor pt=%.3f execT=%.3f win=%zu\n",
+                     printTime, executor_->timeSec(), windows_->size());
     timeOffset_ = printTime - executor_->timeSec();
+}
+
+void TetherMotionBackend::wipePendingMotion()
+{
+    // Upstream wipe_trapq analogue: drop plan windows whose steps
+    // were never generated. StepperKinematics state (commandedPos,
+    // lastFlushTime/lastMoveTime) persists so position accounting
+    // reflects only what was actually streamed.
+    if (windows_->size() != 0) {
+        // Rewind the plan timeline to the start of the first
+        // ungenerated window: upstream wiped trapq moves never
+        // advanced toolhead.print_time, so the aborted tail must not
+        // occupy the schedule either — otherwise every interrupted
+        // homing/probing move leaves print_time permanently ahead of
+        // the MCU and subsequent moves are scheduled seconds into the
+        // future (trsync timeouts).
+        const double rewindTo = windows_->at(0)->startPrintTime;
+        timeOffset_ = rewindTo - executor_->timeSec();
+        if (getenv("HOMING_DEBUG"))
+            std::fprintf(stderr,
+                         "[tether] wipe rewindTo=%.3f execT=%.3f nwin=%zu\n",
+                         rewindTo, executor_->timeSec(), windows_->size());
+    }
+    windows_->clear();
+    pendingEstSec_ = 0.;
 }
 
 void TetherMotionBackend::reset()

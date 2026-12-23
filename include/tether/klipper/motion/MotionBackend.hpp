@@ -99,6 +99,16 @@ public:
      */
     virtual void setPrintTimeAnchor(double printTime) = 0;
 
+    /**
+     * @brief Discard emitted motion whose steps were never generated.
+     * Called after a drip (homing/probing) move — the upstream
+     * wipe_trapq analogue. Per-stepper step state (commandedPos,
+     * lastFlushTime) intentionally persists: only not-yet-generated
+     * plan content is dropped so position accounting reflects what
+     * was actually streamed to the MCU.
+     */
+    virtual void wipePendingMotion() = 0;
+
     /// Drop buffered (not yet planned) moves — klippy:shutdown.
     virtual void reset() = 0;
 };

@@ -32,6 +32,7 @@
 #include "tether/klipper/host/ToolHead.hpp"
 #include "tether/klipper/host/Webhooks.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
+#include "tether/klipper/motion/TetherMotionBackend.hpp"
 #include "tether/klipper/transport/LoopbackTransport.hpp"
 
 using namespace tether::klipper;
@@ -333,4 +334,31 @@ TEST(TetherBackend, MultiMoveSequenceTracksPosition)
     EXPECT_NEAR(commandedPos(*th, "stepper_x"), 20., 1e-6);
     EXPECT_NEAR(commandedPos(*th, "stepper_y"), 10., 1e-6);
     EXPECT_NEAR(commandedPos(*th, "stepper_z"), 5., 1e-6);
+}
+
+TEST(TetherBackend, WipePendingMotionDropsUngeneratedWindows)
+{
+    // Drip-move interrupt analogue: emitted plan windows whose steps
+    // were never generated must be discardable without disturbing the
+    // executor timeline (upstream wipe_trapq semantics).
+    TetherMotionBackend backend;
+    backend.setPrintTimeAnchor(100.);
+
+    backend.move({10., 0., 0., 0.}, 3000.);
+    backend.flush();
+    ASSERT_GT(backend.pendingWindows(), 0u);
+
+    const double pt = backend.plannedPrintTime();
+    backend.wipePendingMotion();
+    EXPECT_EQ(backend.pendingWindows(), 0u);
+    // The wiped tail must not occupy the schedule: plannedPrintTime
+    // rewinds to the first ungenerated window's start (= the move's
+    // start on this timeline, anchored at 100).
+    EXPECT_LT(backend.plannedPrintTime(), pt);
+    EXPECT_NEAR(backend.plannedPrintTime(), 100., 1e-6);
+
+    // Motion continues normally after a wipe (post-homing moves).
+    backend.move({20., 0., 0., 0.}, 3000.);
+    backend.flush();
+    EXPECT_GT(backend.pendingWindows(), 0u);
 }

@@ -117,6 +117,7 @@ public:
     bool drained() const override;
     double plannedPrintTime() const override;
     void setPrintTimeAnchor(double printTime) override;
+    void wipePendingMotion() override;
     void reset() override;
 
     // -- Inspection ----------------------------------------------------

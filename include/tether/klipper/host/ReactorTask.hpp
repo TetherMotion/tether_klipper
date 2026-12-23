@@ -401,9 +401,18 @@ struct Task<void> {
             if (waiter == nullptr)
                 if (auto* r = detail::t_currentReactor)
                     r->reportTaskError(error);
-            if (std::getenv("HOMING_DEBUG"))
-                std::fprintf(stderr,
-                             "[task<void>] unhandled_exception captured\n");
+            if (std::getenv("HOMING_DEBUG")) {
+                try {
+                    std::rethrow_exception(error);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr,
+                                 "[task<void>] unhandled_exception: %s\n",
+                                 e.what());
+                } catch (...) {
+                    std::fprintf(stderr,
+                                 "[task<void>] unhandled_exception captured\n");
+                }
+            }
         }
     };
 
