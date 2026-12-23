@@ -18,6 +18,7 @@
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/GcodeCommand.hpp"
 #include "tether/klipper/host/PrinterObject.hpp"
+#include "tether/klipper/host/ReactorTask.hpp"
 #include "tether/klipper/host/StatusTypes.hpp"
 #include "tether/klipper/host/TemplateEngine.hpp"
 
@@ -113,7 +114,7 @@ public:
 
 private:
     void handleConnect();
-    void cmd(GcodeCommand& gcmd);
+    Task<void> cmd(GcodeCommand& gcmd);
     void cmdSetGcodeVariable(GcodeCommand& gcmd);
     std::map<std::string, StatusValue> cloneVariables() const;
 

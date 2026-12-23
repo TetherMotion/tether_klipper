@@ -228,9 +228,11 @@ GCodeMacro::GCodeMacro(ConfigWrapper& config)
     }
     else
     {
-        gcode_->registerCommand(
+        gcode_->registerAsyncCommand(
             alias_,
-            [this](GcodeCommand& gcmd) { cmd(gcmd); },
+            [this](GcodeCommand& gcmd) -> Task<void> {
+                return cmd(gcmd);
+            },
             false, description_);
     }
 
@@ -286,12 +288,15 @@ void GCodeMacro::handleConnect()
     if (!gcode_->moveCommand(alias_, *renameExisting_))
         throw ConfigError("Existing command '" + alias_ +
                           "' not found in gcode_macro rename");
-    gcode_->registerCommand(
-        alias_, [this](GcodeCommand& gcmd) { cmd(gcmd); }, false,
-        description_);
+    gcode_->registerAsyncCommand(
+        alias_,
+        [this](GcodeCommand& gcmd) -> Task<void> {
+            return cmd(gcmd);
+        },
+        false, description_);
 }
 
-void GCodeMacro::cmd(GcodeCommand& gcmd)
+Task<void> GCodeMacro::cmd(GcodeCommand& gcmd)
 {
     if (inScript_)
         throw CommandError("Macro " + alias_ + " called recursively");
@@ -302,7 +307,29 @@ void GCodeMacro::cmd(GcodeCommand& gcmd)
         templateName_, cloneVariables(), gcmd.params(), gcmd.rawParams());
     if (!rendered)
         throw CommandError(rendered.error().message());
-    gcode_->runScriptFromCommand(*rendered);
+    // Upstream run_script_from_command executes the template lines
+    // inline in the calling gcode context: _process_commands blocks the
+    // current greenlet until every line (incl. async homing waits) is
+    // done. The port must NOT use the fire-and-forget
+    // processCommands() batching here — the outer command stream would
+    // continue immediately and concurrent macro expansions interleave
+    // (e.g. a second G28 reassigning PrinterHoming::homeTask_ destroys
+    // the in-flight homing coroutine chain mid-drip). Awaiting
+    // processCommandsAsync inline preserves the upstream ordering:
+    // the outer batch suspension resumes only once the whole template
+    // has been processed.
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (true) {
+        const size_t nl = rendered->find('\n', start);
+        if (nl == std::string::npos) {
+            lines.push_back(rendered->substr(start));
+            break;
+        }
+        lines.push_back(rendered->substr(start, nl - start));
+        start = nl + 1;
+    }
+    co_await gcode_->processCommandsAsync(std::move(lines), false);
 }
 
 void GCodeMacro::cmdSetGcodeVariable(GcodeCommand& gcmd)
