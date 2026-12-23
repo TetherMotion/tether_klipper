@@ -47,7 +47,7 @@ uint16_t DataDictionary::addMessage(std::string_view formatStr, MessageDirection
     e.msgid = id;
     e.direction = dir;
     e.format = std::move(*spec);
-    messages_[id] = std::move(e);
+    messages_[MessageKey{dir, id}] = std::move(e);
     if (dir == MessageDirection::Command) commandIndex_[key] = id;
     else if (dir == MessageDirection::Response) responseIndex_[key] = id;
     else outputIndex_[key] = id;
@@ -62,8 +62,9 @@ uint16_t DataDictionary::addOutput(std::string_view f)    { return addMessage(f,
 // Lookups
 // ============================================================================
 
-const MessageEntry* DataDictionary::lookupMsgid(uint16_t msgid) const {
-    auto it = messages_.find(msgid);
+const MessageEntry* DataDictionary::lookupMsgid(
+    uint16_t msgid, MessageDirection direction) const {
+    auto it = messages_.find(MessageKey{direction, msgid});
     return it == messages_.end() ? nullptr : &it->second;
 }
 std::optional<uint16_t> DataDictionary::lookupCommand(std::string_view f) const {

@@ -116,7 +116,8 @@ void KlipperDevice::processBlock(const protocol::MessageBlock& block) {
     }
 
     // Decode and dispatch commands.
-    auto msgs = protocol::decodeMessages(dict_, block.content);
+    auto msgs = protocol::decodeMessages(
+        dict_, block.content, {protocol::MessageDirection::Command});
     for (const auto& msg : msgs) {
         // Check for get_clock command.
         auto getClockOpt = dict_.lookupCommand("get_clock");
@@ -436,7 +437,9 @@ bool KlipperDevice::sendResponse(const std::string& formatStr,
     auto msgidOpt = dict_.lookupResponse(formatStr);
     if (!msgidOpt) return false;
     std::vector<uint8_t> content;
-    if (!protocol::encodeMessage(dict_, *msgidOpt, params, content)) return false;
+    if (!protocol::encodeMessage(dict_, *msgidOpt, params, content,
+                                 protocol::MessageDirection::Response))
+        return false;
     auto blockBytes = protocol::buildBlockVec((lastRecvSeq_ + 1) & 0x0F, content);
     size_t written = transport_->write(blockBytes);
     if (written != blockBytes.size()) {

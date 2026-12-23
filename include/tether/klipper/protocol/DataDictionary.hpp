@@ -10,9 +10,13 @@
  * `identify` handshake, while the device builds it from code-as-config
  * declarations (see config/KlipperConfig.hpp).
  *
- * Message IDs are assigned sequentially starting at kFirstDynamicMsgId (2);
- * msgids 0 (identify_response) and 1 (identify) are hard-coded. Commands,
- * responses, and outputs share a single sequential ID space.
+ * Message IDs are only unique per direction: real firmware dictionaries may
+ * assign the same numeric msgid to a command (host->MCU) and a response
+ * (MCU->host), since direction disambiguates them on the wire. The message
+ * table is therefore keyed by (direction, msgid); lookups must specify the
+ * direction. Locally built dictionaries still assign globally unique ids via
+ * nextMsgid_.
+ *
  *
  * The dictionary can be serialised to/from JSON (the on-wire format is a
  * zlib-compressed JSON string served in chunks by the `identify` command). For
@@ -69,6 +73,19 @@ enum class MessageDirection : uint8_t {
     Command, /**< host -> MCU */
     Response, /**< MCU -> host */
     Output, /**< free-form debug (MCU -> host) */
+};
+
+/**
+ * @brief Message-table key: msgids are unique per direction only.
+ */
+struct MessageKey {
+    MessageDirection direction = MessageDirection::Command;
+    uint16_t msgid = 0;
+    bool operator<(const MessageKey& o) const
+    {
+        return direction < o.direction ||
+               (direction == o.direction && msgid < o.msgid);
+    }
 };
 
 /**
@@ -136,10 +153,13 @@ public:
     // --- Lookups ------------------------------------------------------------
 
     /**
-     * @param msgid Message ID to look up
-     * @return The message entry for a msgid, or nullptr.
+     * @param msgid     Wire msgid.
+     * @param direction Direction namespace the msgid belongs to (msgids are
+     *                  only unique per direction).
+     * @return The message entry for a (direction, msgid) pair, or nullptr.
      */
-    const MessageEntry* lookupMsgid(uint16_t msgid) const;
+    const MessageEntry* lookupMsgid(uint16_t msgid,
+                                    MessageDirection direction) const;
 
     /**
      * @param formatStr Command format string
@@ -159,8 +179,11 @@ public:
      */
     std::optional<uint16_t> lookupOutput(std::string_view formatStr) const;
 
-    /**@return All registered messages (ordered by msgid). */
-    const std::map<uint16_t, MessageEntry>& messages() const { return messages_; }
+    /**@return All registered messages (ordered by direction, then msgid). */
+    const std::map<MessageKey, MessageEntry>& messages() const
+    {
+        return messages_;
+    }
 
     // --- Enumerations -------------------------------------------------------
 
@@ -286,7 +309,7 @@ private:
     std::optional<std::string> kconfig_;
 
     uint16_t nextMsgid_ = kFirstDynamicMsgId;
-    std::map<uint16_t, MessageEntry> messages_;                 // msgid -> entry
+    std::map<MessageKey, MessageEntry> messages_;              // (dir,msgid) -> entry
     std::unordered_map<std::string, uint16_t> commandIndex_;   // fmt -> msgid
     std::unordered_map<std::string, uint16_t> responseIndex_;  // fmt -> msgid
     std::unordered_map<std::string, uint16_t> outputIndex_;    // fmt -> msgid

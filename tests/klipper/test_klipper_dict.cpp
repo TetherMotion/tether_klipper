@@ -24,7 +24,7 @@ TEST(KlipperDataDictionary, AddAndLookupCommand) {
     auto found = dict.lookupCommand("get_clock");
     ASSERT_TRUE(found.has_value());
     EXPECT_EQ(*found, msgid);
-    auto entry = dict.lookupMsgid(msgid);
+    auto entry = dict.lookupMsgid(msgid, MessageDirection::Command);
     ASSERT_NE(entry, nullptr);
     EXPECT_EQ(entry->direction, MessageDirection::Command);
 }
@@ -64,7 +64,7 @@ TEST(KlipperDataDictionary, LookupNonexistent) {
     DataDictionary dict;
     auto found = dict.lookupCommand("nonexistent");
     EXPECT_FALSE(found.has_value());
-    auto entry = dict.lookupMsgid(999);
+    auto entry = dict.lookupMsgid(999, MessageDirection::Command);
     EXPECT_EQ(entry, nullptr);
 }
 

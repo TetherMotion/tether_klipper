@@ -26,6 +26,7 @@
 #include <unordered_map>
 #include <span>
 #include <optional>
+#include <initializer_list>
 #include <algorithm>
 #include <limits>
 
@@ -78,26 +79,33 @@ using ResponseHandler = std::function<void(const std::vector<ParamValue>&)>;
 /**
  * @brief Encode a message (msgid + parameters) into a content byte buffer.
  *
- * @param dict   Data dictionary (for parameter types).
- * @param msgid  Message id.
- * @param params Parameter values (must match the format spec arity).
- * @param out    Output content buffer (appended to).
+ * @param dict      Data dictionary (for parameter types).
+ * @param msgid     Message id (in the `direction` namespace).
+ * @param params    Parameter values (must match the format spec arity).
+ * @param out       Output content buffer (appended to).
+ * @param direction Direction namespace of the msgid (default Command).
  * @return true on success.
  */
 bool encodeMessage(const DataDictionary& dict, uint16_t msgid,
-                   std::span<const ParamValue> params, std::vector<uint8_t>& out);
+                   std::span<const ParamValue> params, std::vector<uint8_t>& out,
+                   MessageDirection direction = MessageDirection::Command);
 
 /**
  * @brief Decode a content buffer into one or more messages.
  *
  * Reads msgid + parameters repeatedly until the content is exhausted.
+ * Msgids are only unique per direction, so `directions` selects which
+ * dictionary namespaces to search (first match wins, in the given order).
+ * An empty list searches Command, Response, then Output.
  *
- * @param dict    Data dictionary.
- * @param content Content bytes.
+ * @param dict       Data dictionary.
+ * @param content    Content bytes.
+ * @param directions Direction namespaces to accept (empty = all).
  * @return Decoded messages (may be more than one for host->MCU blocks).
  */
-std::vector<DecodedMessage> decodeMessages(const DataDictionary& dict,
-                                           std::span<const uint8_t> content);
+std::vector<DecodedMessage> decodeMessages(
+    const DataDictionary& dict, std::span<const uint8_t> content,
+    std::initializer_list<MessageDirection> directions = {});
 
 /**
  * @brief Dispatch table binding msgids to handlers.

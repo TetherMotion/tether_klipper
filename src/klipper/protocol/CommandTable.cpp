@@ -8,8 +8,9 @@
 namespace tether::klipper::protocol {
 
 bool encodeMessage(const DataDictionary& dict, uint16_t msgid,
-                   std::span<const ParamValue> params, std::vector<uint8_t>& out) {
-    const MessageEntry* e = dict.lookupMsgid(msgid);
+                   std::span<const ParamValue> params, std::vector<uint8_t>& out,
+                   MessageDirection direction) {
+    const MessageEntry* e = dict.lookupMsgid(msgid, direction);
     if (!e) return false;
     if (params.size() != e->format.arity()) return false;
     // msgid VLQ
@@ -27,15 +28,28 @@ bool encodeMessage(const DataDictionary& dict, uint16_t msgid,
     return true;
 }
 
-std::vector<DecodedMessage> decodeMessages(const DataDictionary& dict,
-                                            std::span<const uint8_t> content) {
+std::vector<DecodedMessage> decodeMessages(
+    const DataDictionary& dict, std::span<const uint8_t> content,
+    std::initializer_list<MessageDirection> directions) {
+    static constexpr MessageDirection kAll[] = {
+        MessageDirection::Command, MessageDirection::Response,
+        MessageDirection::Output};
+    std::span<const MessageDirection> dirs =
+        directions.size() == 0
+            ? std::span<const MessageDirection>(kAll)
+            : std::span<const MessageDirection>(directions.begin(),
+                                                directions.size());
     std::vector<DecodedMessage> result;
     const uint8_t* p = content.data();
     const uint8_t* end = p + content.size();
     while (p < end) {
         auto msgidOpt = decodeMsgId(p, end);
         if (!msgidOpt) break;
-        const MessageEntry* e = dict.lookupMsgid(*msgidOpt);
+        const MessageEntry* e = nullptr;
+        for (MessageDirection dir : dirs) {
+            e = dict.lookupMsgid(*msgidOpt, dir);
+            if (e) break;
+        }
         if (!e) break; // unknown msgid: stop
         DecodedMessage msg;
         msg.msgid = *msgidOpt;

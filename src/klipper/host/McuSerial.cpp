@@ -339,7 +339,9 @@ void McuSerial::handleBlock(const protocol::MessageBlock& block)
 
 void McuSerial::handleContent(const std::vector<uint8_t>& content)
 {
-    auto msgs = protocol::decodeMessages(dict_, content);
+    auto msgs = protocol::decodeMessages(dict_, content,
+                                         {protocol::MessageDirection::Response,
+                                          protocol::MessageDirection::Output});
     const double receiveTime = reactor_.monotonic();
     for (const auto& msg : msgs)
         dispatchDecoded(msg, content, receiveTime);
@@ -349,7 +351,11 @@ void McuSerial::dispatchDecoded(const protocol::DecodedMessage& msg,
                                 std::span<const uint8_t> rawContent,
                                 double receiveTime)
 {
-    const auto* entry = dict_.lookupMsgid(msg.msgid);
+    const auto* entry =
+        dict_.lookupMsgid(msg.msgid, protocol::MessageDirection::Response);
+    if (!entry)
+        entry = dict_.lookupMsgid(msg.msgid,
+                                  protocol::MessageDirection::Output);
     ResponseParams params;
     // Upstream '#msgid' reports the signed wire value; ids >= 0x8000 are
     // the wrapped form of negative firmware msgids.
@@ -562,8 +568,8 @@ void McuSerial::sendCommandLine(const std::string& cmdline)
 
     // Find the command entry by message name.
     const protocol::MessageEntry* entry = nullptr;
-    for (const auto& [msgid, e] : dict_.messages()) {
-        (void)msgid;
+    for (const auto& [key, e] : dict_.messages()) {
+        (void)key;
         if (e.direction == protocol::MessageDirection::Command &&
             e.format.name == name) {
             entry = &e;

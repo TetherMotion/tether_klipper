@@ -29,11 +29,18 @@ std::string DataDictionary::toJson() const {
         doc["kconfig"] = *kconfig_;
 
     // operator[] auto-converts null to object_t on first key access.
-    for (const auto& [id, e] : messages_) {
+    for (const auto& [key, e] : messages_) {
         std::string fmt = e.format.toString();
-        if (e.direction == MessageDirection::Command) doc["commands"][fmt] = static_cast<double>(id);
-        else if (e.direction == MessageDirection::Response) doc["responses"][fmt] = static_cast<double>(id);
-        else doc["output"][fmt] = static_cast<double>(id);
+        // Negative firmware msgids are stored wrapped in uint16_t; emit
+        // the signed value so the JSON round-trips.
+        const int32_t wireId = (key.msgid & 0x8000)
+            ? static_cast<int32_t>(static_cast<int16_t>(key.msgid))
+            : static_cast<int32_t>(key.msgid);
+        if (e.direction == MessageDirection::Command)
+            doc["commands"][fmt] = static_cast<double>(wireId);
+        else if (e.direction == MessageDirection::Response)
+            doc["responses"][fmt] = static_cast<double>(wireId);
+        else doc["output"][fmt] = static_cast<double>(wireId);
     }
     // Ensure empty maps exist even when there are no entries.
     if (!doc.contains("commands")) doc["commands"] = glz::generic::object_t{};
@@ -105,7 +112,9 @@ bool DataDictionary::fromJson(std::string_view json) {
             e.direction = dir;
             auto spec = parseFormatString(fmt);
             if (spec) e.format = std::move(*spec);
-            messages_[e.msgid] = std::move(e);
+            // Msgids are unique per direction only — real firmware
+            // dictionaries reuse numeric ids across commands/responses.
+            messages_[MessageKey{dir, e.msgid}] = std::move(e);
             if (dir == MessageDirection::Command) commandIndex_[fmt] = static_cast<uint16_t>(id);
             else if (dir == MessageDirection::Response) responseIndex_[fmt] = static_cast<uint16_t>(id);
             else outputIndex_[fmt] = static_cast<uint16_t>(id);
@@ -154,8 +163,9 @@ bool DataDictionary::fromJson(std::string_view json) {
     }
 
     nextMsgid_ = kFirstDynamicMsgId;
-    for (const auto& [id, e] : messages_) {
-        if (id >= nextMsgid_) nextMsgid_ = static_cast<uint16_t>(id + 1);
+    for (const auto& [key, e] : messages_) {
+        if (key.msgid >= nextMsgid_ && !(key.msgid & 0x8000))
+            nextMsgid_ = static_cast<uint16_t>(key.msgid + 1);
     }
     return true;
 }

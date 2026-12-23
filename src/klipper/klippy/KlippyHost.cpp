@@ -209,7 +209,10 @@ void KlippyHost::pump() {
         if (block.content.empty()) {
             serialQueue_->processAck(block);
         } else {
-            auto msgs = protocol::decodeMessages(dict_, block.content);
+            auto msgs = protocol::decodeMessages(
+                dict_, block.content,
+                {protocol::MessageDirection::Response,
+                 protocol::MessageDirection::Output});
             for (const auto& msg : msgs) {
                 if (getClockPending_) {
                     auto clockRespOpt = dict_.lookupResponse("clock clock=%u");
