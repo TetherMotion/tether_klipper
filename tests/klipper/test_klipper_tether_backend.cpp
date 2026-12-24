@@ -396,6 +396,7 @@ TEST(TetherBackend, MultiMoveSequenceTracksPosition)
     th->move({10., 10., 0., 0.}, 60.);
     th->move({20., 10., 5., 0.}, 60.);
     th->flushStepGeneration();
+    ASSERT_NO_THROW(testMotionQueuing(f)->flushAllStepsSync());
     f.pumpSteps();
 
     EXPECT_NEAR(commandedPos(*th, "stepper_x"), 20., 1e-6);
