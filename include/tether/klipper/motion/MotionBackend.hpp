@@ -41,6 +41,13 @@ std::optional<MotionBackendKind> motionBackendKindFromString(
 /// Canonical config/option name for a backend kind.
 const char* motionBackendKindName(MotionBackendKind kind);
 
+/// Circular-interpolation plane for native backend arc moves.
+enum class MotionArcPlane : int {
+    XY = 0,
+    XZ = 1,
+    YZ = 2,
+};
+
 /**
  * @brief ToolHead-facing motion-execution backend interface.
  *
@@ -68,6 +75,23 @@ public:
      */
     virtual void move(const std::vector<double>& endPos,
                       double feedMmPerMin) = 0;
+
+    /// True when the backend can consume circular interpolation as a
+    /// native geometric primitive instead of host-generated chords.
+    virtual bool supportsNativeArcs() const { return false; }
+
+    /**
+     * @brief Queue a validated native circular/helical arc.
+     *
+     * Only called when supportsNativeArcs() is true. @p center uses the
+     * same absolute coordinate frame as @p endPos; only the two plane
+     * coordinates are geometrically relevant. Non-plane axes interpolate
+     * linearly with arc travel.
+     */
+    virtual void moveArc(const std::vector<double>& endPos,
+                         const std::vector<double>& center,
+                         MotionArcPlane plane, bool clockwise,
+                         double feedMmPerMin) = 0;
 
     /// Plan and emit all buffered (not yet planned) motion.
     virtual void flush() = 0;

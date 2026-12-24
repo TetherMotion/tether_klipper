@@ -139,6 +139,11 @@ public:
     MotionBackendKind kind() const override { return MotionBackendKind::TetherKernel; }
     void move(const std::vector<double>& endPos,
               double feedMmPerMin) override;
+    bool supportsNativeArcs() const override { return true; }
+    void moveArc(const std::vector<double>& endPos,
+                 const std::vector<double>& center,
+                 MotionArcPlane plane, bool clockwise,
+                 double feedMmPerMin) override;
     void flush() override;
     void dwell(double seconds) override;
     void setPosition(const std::vector<double>& newPos) override;

@@ -17,6 +17,8 @@
 #include "tether/klipper/host/GcodeMove.hpp"
 #include "tether/klipper/host/ModuleRegistry.hpp"
 #include "tether/klipper/host/Printer.hpp"
+#include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/motion/MotionBackend.hpp"
 
 namespace tether::klipper::host {
 
@@ -191,10 +193,42 @@ void GCodeArcs::planArc(const std::array<double, 4>& currentPos,
         angular_travel = kTwoPi;
     }
 
+    // Native continuous arcs: the Tether motion backend consumes circular
+    // interpolation geometrically instead of upstream-compatible chord
+    // rasterization. Fall back to the exact upstream path when no native
+    // backend is active, a move transform (bed mesh etc.) is installed,
+    // or the endpoint is not radially consistent with the requested
+    // center (upstream tolerates that by forcing the final chord point).
+    const double radius = std::hypot(r_P, r_Q);
+    const double end_radius = std::hypot(rt_Alpha, rt_Beta);
+    bool nativePlanesKnown = true;
+    motion::MotionArcPlane nativePlane = motion::MotionArcPlane::XY;
+    if (alphaAxis == 0 && betaAxis == 1)
+        nativePlane = motion::MotionArcPlane::XY;
+    else if (alphaAxis == 0 && betaAxis == 2)
+        nativePlane = motion::MotionArcPlane::XZ;
+    else if (alphaAxis == 1 && betaAxis == 2)
+        nativePlane = motion::MotionArcPlane::YZ;
+    else
+        nativePlanesKnown = false;
+
+    if (nativePlanesKnown && std::abs(end_radius - radius) <= 1e-6 &&
+        gcodeMove_->moveTransform() == nullptr) {
+        if (auto thObj = printer_->lookupObject("toolhead", nullptr)) {
+            if (auto th = std::dynamic_pointer_cast<ToolHead>(thObj)) {
+                if (auto* backend = th->motionBackend();
+                    backend != nullptr && backend->supportsNativeArcs()) {
+                    gcodeMove_->cmdArc(gcmd, offset, nativePlane,
+                                       clockwise);
+                    return;
+                }
+            }
+        }
+    }
+
     // Determine number of segments
     const double linear_travel =
         targetPos[helicalAxis] - currentPos[helicalAxis];
-    const double radius = std::hypot(r_P, r_Q);
     const double flat_mm = radius * angular_travel;
     const double mm_of_travel =
         linear_travel != 0. ? std::hypot(flat_mm, linear_travel)

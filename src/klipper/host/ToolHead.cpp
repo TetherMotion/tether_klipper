@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <limits>
 
 #include "tether/klipper/host/ConfigWrapper.hpp"
 #include "tether/klipper/host/Errors.hpp"
@@ -446,6 +447,112 @@ void ToolHead::move(const Coord& newPos, double speed)
     } else if (lookahead_->addMove(std::move(move))) {
         processLookahead(true);
     }
+    if (printTime_ > needCheckPause_)
+        checkPause();
+}
+
+void ToolHead::moveArc(const Coord& newPos, const Coord& center,
+                       motion::MotionArcPlane plane, bool clockwise,
+                       double speed)
+{
+    if (!backend_ || !backend_->supportsNativeArcs())
+        throw CommandError("Active motion backend does not support native arcs");
+
+    int alphaAxis = 0, betaAxis = 1, helicalAxis = 2;
+    switch (plane) {
+    case motion::MotionArcPlane::XY:
+        alphaAxis = 0; betaAxis = 1; helicalAxis = 2; break;
+    case motion::MotionArcPlane::XZ:
+        alphaAxis = 0; betaAxis = 2; helicalAxis = 1; break;
+    case motion::MotionArcPlane::YZ:
+        alphaAxis = 1; betaAxis = 2; helicalAxis = 0; break;
+    }
+
+    const Coord startPos = commandedPos_;
+    const double sa = startPos.at(alphaAxis) - center.at(alphaAxis);
+    const double sb = startPos.at(betaAxis) - center.at(betaAxis);
+    const double ea = newPos.at(alphaAxis) - center.at(alphaAxis);
+    const double eb = newPos.at(betaAxis) - center.at(betaAxis);
+    const double radius = std::hypot(sa, sb);
+    if (radius <= 1e-12)
+        throw CommandError("G2/G3 arc has zero radius");
+    const double endRadius = std::hypot(ea, eb);
+    if (std::abs(endRadius - radius) > 1e-6)
+        throw CommandError("G2/G3 arc endpoint is inconsistent with IJ center");
+
+    constexpr double kTwoPi = 2. * 3.14159265358979323846;
+    double sweep = std::atan2(sa * eb - sb * ea,
+                              sa * ea + sb * eb);
+    if (sweep < 0.)
+        sweep += kTwoPi;
+    if (clockwise)
+        sweep -= kTwoPi;
+    if (sweep == 0. && !clockwise &&
+        startPos[alphaAxis] == newPos[alphaAxis] &&
+        startPos[betaAxis] == newPos[betaAxis])
+        sweep = kTwoPi;
+    if (std::abs(sweep) <= 1e-12)
+        throw CommandError("G2/G3 arc has zero angular travel");
+
+    const double linearTravel =
+        newPos.at(helicalAxis) - startPos.at(helicalAxis);
+    const double flatMm = radius * sweep;
+    const double mmOfTravel = linearTravel != 0.
+        ? std::hypot(flatMm, linearTravel) : std::fabs(flatMm);
+
+    // Validate dense invisible chord proxies. This preserves the upstream
+    // segmented command's endstop/kinematics/extrusion checks without
+    // exposing those chords to the motion backend. The geometric motion
+    // itself remains the continuous circular arc.
+    const int validationSegments = static_cast<int>(std::clamp(
+        std::ceil(mmOfTravel / 0.5), 8., 128.));
+    Coord prev = startPos;
+    double maxCruiseV2 = std::numeric_limits<double>::infinity();
+    for (int i = 1; i <= validationSegments; ++i) {
+        const double frac = static_cast<double>(i) / validationSegments;
+        const double theta = frac * sweep;
+        const double ca = sa * std::cos(theta) - sb * std::sin(theta);
+        const double cb = sa * std::sin(theta) + sb * std::cos(theta);
+        Coord cur = startPos;
+        cur[alphaAxis] = center[alphaAxis] + ca;
+        cur[betaAxis] = center[betaAxis] + cb;
+        cur[helicalAxis] = startPos[helicalAxis] + frac * linearTravel;
+        if (cur.size() > 3 && newPos.size() > 3)
+            cur[3] = startPos[3] + frac * (newPos[3] - startPos[3]);
+        if (i == validationSegments)
+            cur = newPos;
+
+        motion::Move proxy(moveContext(), prev, cur, speed);
+        if (proxy.moveD != 0.) {
+            if (proxy.isKinematicMove)
+                kin_->checkMove(proxy);
+            for (size_t e = 0; e < extraAxes_.size(); ++e) {
+                if (e + 3 < proxy.axesD.size() && proxy.axesD[e + 3] != 0.)
+                    extraAxes_[e]->checkMove(proxy, e + 3);
+            }
+            maxCruiseV2 = std::min(maxCruiseV2, proxy.maxCruiseV2);
+        }
+        prev = cur;
+    }
+    if (!std::isfinite(maxCruiseV2))
+        maxCruiseV2 = speed * speed;
+
+    commandedPos_ = newPos;
+    if (!specialQueuingState_.empty()) {
+        // Same NeedPrime transition as move(): re-anchor before the
+        // backend may emit a window from inside moveArc().
+        specialQueuingState_.clear();
+        needCheckPause_ = -1.;
+        calcPrintTime();
+        backend_->setPrintTimeAnchor(printTime_);
+    }
+    const double feedMmPerMin =
+        60. * std::sqrt(std::max(0., maxCruiseV2));
+    backend_->moveArc(newPos, center, plane, clockwise, feedMmPerMin);
+    if (auto* pe = dynamic_cast<PrinterExtruder*>(getExtruder()))
+        pe->setLastPosition(newPos.size() > 3 ? newPos[3]
+                                              : commandedPos_[3]);
+    syncBackendMotion();
     if (printTime_ > needCheckPause_)
         checkPause();
 }

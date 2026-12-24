@@ -10,6 +10,7 @@
  *        and friends.
  */
 
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
@@ -23,6 +24,10 @@
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/PrinterObject.hpp"
 #include "tether/klipper/host/StatusTypes.hpp"
+
+namespace tether::klipper::motion {
+enum class MotionArcPlane : int;
+}
 
 namespace tether::klipper::host {
 
@@ -54,8 +59,22 @@ public:
     void resetLastPosition();
 
     /// Upstream cmd_G1 — public upstream; gcode_arcs.planArc invokes it
-    /// directly for each arc segment.
+    /// directly for each arc segment when using upstream-compatible
+    /// chord rasterization.
     void cmdG1(GcodeCommand& gcmd);
+
+    /**
+     * @brief Native-arc extension used by gcode_arcs on backends with
+     *        geometric arc support.
+     *
+     * Applies the same coordinate-system, extrusion-factor, modal-feed,
+     * and speed-override state updates as cmd_G1, then queues one
+     * continuous arc through the toolhead instead of synthetic chords.
+     * @p offset is the arc-center offset (I/J, I/K, or J/K pair) in the
+     * selected plane.
+     */
+    void cmdArc(GcodeCommand& gcmd, const std::array<double, 2>& offset,
+                motion::MotionArcPlane plane, bool clockwise);
 
     // -- Test/inspection ---------------------------------------------------
     bool isPrinterReady() const { return isPrinterReady_; }
@@ -87,6 +106,10 @@ private:
     void updateExtraAxes();
     void handleActivateExtruder();
     void handleHomeRailsEnd(const EventArgs& args);
+
+    /// Shared cmd_G1 coordinate/feed state update (upstream parsing
+    /// semantics, including the exact error text on malformed values).
+    void consumeMoveParams(GcodeCommand& gcmd);
 
     void cmdG20(GcodeCommand& gcmd);
     void cmdG21(GcodeCommand& gcmd);

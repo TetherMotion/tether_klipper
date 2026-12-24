@@ -292,6 +292,49 @@ double paGlobalPosFn(const void* ctx, double t)
 }
 
 
+MotionPlanner::ArcPlane toPlannerPlane(MotionArcPlane plane)
+{
+    switch (plane) {
+    case MotionArcPlane::XY: return MotionPlanner::ArcPlane::XY;
+    case MotionArcPlane::XZ: return MotionPlanner::ArcPlane::XZ;
+    case MotionArcPlane::YZ: return MotionPlanner::ArcPlane::YZ;
+    }
+    return MotionPlanner::ArcPlane::XY;
+}
+
+std::pair<size_t, size_t> plannerPlaneAxes(MotionArcPlane plane)
+{
+    switch (plane) {
+    case MotionArcPlane::XY: return {0, 1};
+    case MotionArcPlane::XZ: return {0, 2};
+    case MotionArcPlane::YZ: return {1, 2};
+    }
+    return {0, 1};
+}
+
+/// Conservative arc-travel estimate for the backend's lazy flush
+/// heuristic. Exact timing is produced by the finished MotionPlan.
+double estimateArcTravelMm(
+    const TetherMotionBackend::Vec4& start,
+    const TetherMotionBackend::Vec4& end,
+    const TetherMotionBackend::Vec4& center, MotionArcPlane plane,
+    bool clockwise)
+{
+    const auto pp = toPlannerPlane(plane);
+    auto seg = clockwise
+        ? MotionPlanner::MotionSegment::arcCW(start, end, center, 1., pp)
+        : MotionPlanner::MotionSegment::arcCCW(start, end, center, 1., pp);
+    const auto [i1, i2] = plannerPlaneAxes(plane);
+    double extraSq = 0.;
+    for (size_t i = 0; i < 4; ++i) {
+        if (i == i1 || i == i2)
+            continue;
+        const double d = end[i] - start[i];
+        extraSq += d * d;
+    }
+    return std::hypot(seg.segmentLength, std::sqrt(extraSq));
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -754,6 +797,13 @@ TetherMotionBackend::TetherMotionBackend(Config cfg)
     ecfg.maxMovesPerWindow = 0; // flush-driven windows only
     ecfg.maxWindowPathLengthMm = 0.;
     ecfg.defaultFeedMmPerMin = cfg_.defaultFeedMmPerMin;
+    // Klipper does not geometrically round motion junctions: its cornering
+    // is purely velocity planning. ExactPath is therefore the correct
+    // backend semantic. It is also essential for native arcs — a blended
+    // line/arc junction trims the rational arc into a generic NURBS,
+    // which measured ~40x slower to plan and ~250x slower to evaluate in
+    // this Debug build while deviating up to the blend tolerance.
+    ecfg.plan.blendTolerance = 0.;
     executor_ = std::make_unique<
         tether::motion::executor::MotionExecutor<4, double>>(*sink_,
                                                              ecfg);
@@ -908,6 +958,41 @@ void TetherMotionBackend::move(const std::vector<double>& endPos,
         60.;
     pendingEstSec_ += std::sqrt(pathLenSq) / std::max(feedMmS, 1e-6);
     executor_->move(target, feedMmPerMin, true);
+    if (pendingEstSec_ > cfg_.bufferTimeHighSec) {
+        pendingEstSec_ = 0.;
+        flush();
+    }
+}
+
+void TetherMotionBackend::moveArc(const std::vector<double>& endPos,
+                                  const std::vector<double>& centerPos,
+                                  MotionArcPlane plane, bool clockwise,
+                                  double feedMmPerMin)
+{
+    refreshPaCoupling();
+    Vec4 target = executor_->position();
+    Vec4 center = executor_->position();
+    for (size_t i = 0; i < 4; ++i) {
+        if (i < endPos.size())
+            target[i] = endPos[i];
+        if (i < centerPos.size())
+            center[i] = centerPos[i];
+    }
+    if (extruderBinding_ == SIZE_MAX &&
+        std::abs(target[3] - executor_->position()[3]) > 1e-9)
+        throw host::CommandError(
+            "motion_executor=tether: E-axis move without a bound "
+            "extruder stepper");
+
+    const Vec4 start = executor_->position();
+    const double travelMm =
+        estimateArcTravelMm(start, target, center, plane, clockwise);
+    const double feedMmS =
+        (feedMmPerMin > 0. ? feedMmPerMin : cfg_.defaultFeedMmPerMin) /
+        60.;
+    pendingEstSec_ += travelMm / std::max(feedMmS, 1e-6);
+    executor_->moveArc(target, center, toPlannerPlane(plane), clockwise,
+                       feedMmPerMin, true);
     if (pendingEstSec_ > cfg_.bufferTimeHighSec) {
         pendingEstSec_ = 0.;
         flush();

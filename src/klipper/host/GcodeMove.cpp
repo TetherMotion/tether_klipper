@@ -14,6 +14,7 @@
 #include "tether/klipper/host/MCUStepper.hpp"
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/motion/MotionBackend.hpp"
 
 namespace tether::klipper::host {
 
@@ -252,7 +253,7 @@ void GCodeMove::handleHomeRailsEnd(const EventArgs& args)
 
 // -- Commands ---------------------------------------------------------------
 
-void GCodeMove::cmdG1(GcodeCommand& gcmd)
+void GCodeMove::consumeMoveParams(GcodeCommand& gcmd)
 {
     // Upstream wraps all parsing in try/except ValueError →
     // "Unable to parse move '<line>'".
@@ -302,7 +303,44 @@ void GCodeMove::cmdG1(GcodeCommand& gcmd)
         throw CommandError(std::format("Unable to parse move '{}'",
                                        gcmd.commandLine()));
     }
+}
+
+void GCodeMove::cmdG1(GcodeCommand& gcmd)
+{
+    consumeMoveParams(gcmd);
     moveWithTransform_(lastPosition_, speed_);
+}
+
+void GCodeMove::cmdArc(GcodeCommand& gcmd,
+                       const std::array<double, 2>& offset,
+                       motion::MotionArcPlane plane, bool clockwise)
+{
+    if (moveTransform_ != nullptr)
+        throw CommandError(
+            "Native G2/G3 arcs are unavailable while a move transform is active");
+
+    const Coord startPos = lastPosition_;
+    consumeMoveParams(gcmd);
+    const Coord targetPos = lastPosition_;
+
+    int alphaAxis = 0, betaAxis = 1;
+    switch (plane) {
+    case motion::MotionArcPlane::XY:
+        alphaAxis = 0; betaAxis = 1; break;
+    case motion::MotionArcPlane::XZ:
+        alphaAxis = 0; betaAxis = 2; break;
+    case motion::MotionArcPlane::YZ:
+        alphaAxis = 1; betaAxis = 2; break;
+    }
+
+    Coord center = startPos;
+    if (center.size() < 4)
+        center.resize(4, 0.);
+    center[alphaAxis] = startPos.at(alphaAxis) + offset[0];
+    center[betaAxis] = startPos.at(betaAxis) + offset[1];
+
+    ToolHead& toolhead = lookupToolHead(*printer_);
+    toolhead.moveArc(targetPos, center, plane, clockwise, speed_);
 }
 
 void GCodeMove::cmdG20(GcodeCommand& /*gcmd*/)

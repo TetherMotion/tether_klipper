@@ -24,6 +24,7 @@ namespace tether::klipper::motion {
 class MotionQueuing;
 class DripCompletion;
 class IMotionBackend;
+enum class MotionArcPlane : int;
 }
 
 namespace tether::klipper::host {
@@ -146,6 +147,18 @@ public:
     // -- Movement ------------------------------------------------------------------
     /// Upstream move(newpos, speed).
     void move(const Coord& newPos, double speed);
+    /**
+     * @brief Native circular/helical arc extension for backends with
+     *        geometric arc support.
+     *
+     * Validation mirrors the upstream segmented G2/G3 path by checking
+     * dense invisible chord proxies, but the queued backend primitive is
+     * the continuous circular arc itself. @p center is absolute; only the
+     * selected plane coordinates are geometrically relevant.
+     */
+    void moveArc(const Coord& newPos, const Coord& center,
+                 motion::MotionArcPlane plane, bool clockwise,
+                 double speed);
     /// Upstream manual_move(coord, speed) — null entries keep current pos.
     void manualMove(const std::vector<std::optional<double>>& coord,
                     double speed);
