@@ -125,7 +125,7 @@ std::string stepperSection(char axis, int pinBase)
            "homing_positive_dir = false\n";
 }
 
-std::string cartesianConfig()
+std::string cartesianConfig(const std::string& printerExtra = {})
 {
     return std::string(
                "[mcu]\nserial = /tmp/klipper_extruder_test\n\n"
@@ -135,8 +135,8 @@ std::string cartesianConfig()
                "max_accel = 1000\n"
                "max_z_velocity = 10\n"
                "max_z_accel = 100\n") +
-           stepperSection('x', 0) + stepperSection('y', 2) +
-           stepperSection('z', 4);
+           printerExtra + stepperSection('x', 0) +
+           stepperSection('y', 2) + stepperSection('z', 4);
 }
 
 std::string extruderSection(bool withStepper = true,
@@ -612,6 +612,88 @@ TEST(Extruder, ActivateExtruderSwitchesToolhead)
     gcode->processCommands({"ACTIVATE_EXTRUDER EXTRUDER=extruder1"});
     EXPECT_EQ(f.toolhead_->getExtruder(), extruders[1]);
 }
+
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+TEST(Extruder, CrossWlfConfigBuildsLutWithTetherBackend)
+{
+    ExFixture f(cartesianConfig("motion_executor = tether\n") +
+                extruderSection(true,
+                    "pressure_advance_model = cross_wlf\n"
+                    "cross_wlf_compressibility_over_area = 0.000002\n"
+                    "pa_max_compensation = 0.08\n"));
+    auto extruders = f.addExtruders();
+    auto* es = extruders[0]->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    ASSERT_NO_THROW(es->handleConnect());
+
+    const auto& pa = es->pressureAdvanceConfig();
+    EXPECT_EQ(pa.model, ExtrusionCompensationModel::CrossWlf);
+    ASSERT_TRUE(pa.lut != nullptr);
+    EXPECT_FALSE(pa.lut->empty());
+    EXPECT_DOUBLE_EQ(pa.crossWlfCompressibilityOverArea, 0.000002);
+    EXPECT_DOUBLE_EQ(pa.maxCompensation, 0.08);
+
+    auto mqObj = f.printer->lookupObject("motion_queuing", nullptr);
+    auto* mq = dynamic_cast<motion::MotionQueuing*>(mqObj.get());
+    ASSERT_NE(mq, nullptr);
+    // The configured 20 ms smooth time from extruderSection() is still
+    // used for the step-generation scan margin even though the trapq
+    // kinematics itself cannot apply the nonlinear law.
+    EXPECT_NEAR(mq->getKinFlushDelay(), 0.010, 1e-9);
+
+    auto st = es->getStatus(0.);
+    const auto* model = std::get_if<std::string>(&st.items.at("model").data);
+    ASSERT_NE(model, nullptr);
+    EXPECT_EQ(*model, "cross_wlf");
+}
+
+TEST(Extruder, NonLinearPressureAdvanceRejectedOnTrapqExecutor)
+{
+    ExFixture f(cartesianConfig() +
+                extruderSection(true,
+                    "pressure_advance_model = cross_wlf\n"
+                    "cross_wlf_compressibility_over_area = 0.000002\n"));
+    auto extruders = f.addExtruders();
+    auto* es = extruders[0]->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    EXPECT_THROW(es->handleConnect(), CommandError);
+}
+
+TEST(Extruder, SetPressureAdvanceModelCommandRoundTrip)
+{
+    ExFixture f(cartesianConfig("motion_executor = tether\n") +
+                extruderSection(true,
+                    "pressure_advance_model = cross_wlf\n"
+                    "cross_wlf_compressibility_over_area = 0.000002\n"
+                    "pa_max_compensation = 0.08\n"));
+    auto extruders = f.addExtruders();
+    auto* es = extruders[0]->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    ASSERT_NO_THROW(es->handleConnect());
+    f.printer->sendEvent("klippy:ready");
+    auto* gcode = dynamic_cast<GcodeDispatch*>(
+        f.printer->lookupObject("gcode").get());
+    ASSERT_NE(gcode, nullptr);
+
+    gcode->processCommands(
+        {"SET_PRESSURE_ADVANCE EXTRUDER=extruder MODEL=linear "
+         "ADVANCE=0.06 SMOOTH_TIME=0.03"});
+    EXPECT_EQ(es->pressureAdvanceConfig().model,
+              ExtrusionCompensationModel::Linear);
+    EXPECT_DOUBLE_EQ(es->pressureAdvance(), 0.06);
+    EXPECT_DOUBLE_EQ(es->smoothTime(), 0.03);
+
+    gcode->processCommands(
+        {"SET_PRESSURE_ADVANCE EXTRUDER=extruder MODEL=cross_wlf"});
+    EXPECT_EQ(es->pressureAdvanceConfig().model,
+              ExtrusionCompensationModel::CrossWlf);
+    // The linear runtime coefficients remain stored while MODEL selects
+    // the nonlinear law, matching upstream's coefficient-preserving
+    // SET_PRESSURE_ADVANCE semantics.
+    EXPECT_DOUBLE_EQ(es->pressureAdvance(), 0.06);
+    EXPECT_DOUBLE_EQ(es->smoothTime(), 0.03);
+}
+#endif
 
 TEST(Extruder, SetPressureAdvanceCommand)
 {

@@ -6,6 +6,7 @@
 
 #include "tether/klipper/host/Extruder.hpp"
 
+#include <cctype>
 #include <cmath>
 #include <format>
 #include <memory>
@@ -53,6 +54,148 @@ motion::MotionQueuing* lookupMotionQueuing(Printer* printer)
     return mq;
 }
 
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+std::string lowerCopy(std::string v)
+{
+    for (char& c : v)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return v;
+}
+
+motion::ExtrusionCompensationModel parseCompensationModel(
+    const std::string& value)
+{
+    using motion::ExtrusionCompensationModel;
+    const std::string model = lowerCopy(value);
+    if (model == "linear")
+        return ExtrusionCompensationModel::Linear;
+    if (model == "power_law")
+        return ExtrusionCompensationModel::PowerLaw;
+    if (model == "cross_wlf")
+        return ExtrusionCompensationModel::CrossWlf;
+    throw ConfigError("Invalid pressure_advance_model '" + value +
+                      "' (expected linear|power_law|cross_wlf)");
+}
+
+const char* compensationModelName(motion::ExtrusionCompensationModel model)
+{
+    using motion::ExtrusionCompensationModel;
+    switch (model) {
+    case ExtrusionCompensationModel::Linear:
+        return "linear";
+    case ExtrusionCompensationModel::PowerLaw:
+        return "power_law";
+    case ExtrusionCompensationModel::CrossWlf:
+        return "cross_wlf";
+    }
+    return "linear";
+}
+
+motion::PressureAdvanceConfig parsePressureAdvanceConfig(
+    ConfigWrapper& config, double linearPa, double smoothTime)
+{
+    motion::PressureAdvanceConfig pa;
+    pa.enabled = true;
+    pa.pressureAdvance = linearPa;
+    pa.smoothTime = smoothTime;
+    pa.extruderAxis = 3;
+    pa.filamentDiameterMm =
+        config.getFloatOr("filament_diameter", 1.75,
+                          std::nullopt, std::nullopt, 0.)
+            .value_or(1.75);
+    pa.nozzleDiameterMm =
+        config.getFloatOr("nozzle_diameter", 0.4,
+                          std::nullopt, std::nullopt, 0.)
+            .value_or(0.4);
+    pa.nozzleLengthMm =
+        config.getFloatOr("cross_wlf_nozzle_length", 10.0,
+                          std::nullopt, std::nullopt, 0.)
+            .value_or(10.0);
+
+    const std::string modelValue =
+        config.getOr("pressure_advance_model",
+                     std::optional<std::string>{"linear"})
+            .value_or("linear");
+    try {
+        pa.model = parseCompensationModel(modelValue);
+    } catch (const ConfigError& e) {
+        throw ConfigError(e.what() + std::string(" in section '") +
+                          config.getName() + "'");
+    }
+
+    pa.powerLawBaseGain =
+        config.getFloatOr("pa_consistency", 0.0, 0.0).value_or(0.0);
+    pa.flowIndex =
+        config.getFloatOr("pa_flow_index", 1.0,
+                          std::nullopt, std::nullopt, 0.)
+            .value_or(1.0);
+    pa.maxCompensation =
+        config.getFloatOr("pa_max_compensation", 0.5, 0.0)
+            .value_or(0.5);
+
+    auto& rheology = pa.crossWlfRheology;
+    rheology.tauStar =
+        config.getFloatOr("cross_wlf_tau_star", 1.0e5,
+                          std::nullopt, std::nullopt, 0.)
+            .value_or(1.0e5);
+    rheology.flowIndex =
+        config.getFloatOr("cross_wlf_flow_index", 0.4,
+                          std::nullopt, std::nullopt, 0., 1.)
+            .value_or(0.4);
+    rheology.wlfC1 =
+        config.getFloatOr("cross_wlf_c1", 17.44,
+                          std::nullopt, std::nullopt, 0.)
+            .value_or(17.44);
+    rheology.wlfC2 =
+        config.getFloatOr("cross_wlf_c2", 51.6,
+                          std::nullopt, std::nullopt, 0.)
+            .value_or(51.6);
+    rheology.refTempC =
+        config.getFloatOr("cross_wlf_ref_temp", 200.0)
+            .value_or(200.0);
+    rheology.zeroShearViscosityRef =
+        config.getFloatOr("cross_wlf_zero_shear_viscosity", 1000.0,
+                          std::nullopt, std::nullopt, 0.)
+            .value_or(1000.0);
+    pa.crossWlfCompressibilityOverArea =
+        config.getFloatOr("cross_wlf_compressibility_over_area", 0.0,
+                          0.0)
+            .value_or(0.0);
+    pa.meltTempC =
+        config.getFloatOr("cross_wlf_melt_temp", pa.meltTempC)
+            .value_or(pa.meltTempC);
+
+    const std::string lutPath =
+        config.getOr("cross_wlf_lut_path", std::optional<std::string>{""})
+            .value_or("");
+    if (!lutPath.empty())
+        throw ConfigError(
+            "cross_wlf_lut_path is not supported by the klippy host yet; "
+            "omit it to build the LUT from the cross_wlf_* rheology keys");
+
+    motion::ensurePressureAdvanceLut(pa);
+    return pa;
+}
+
+bool compensationTimingActive(const motion::PressureAdvanceConfig& pa)
+{
+    if (!pa.enabled)
+        return false;
+    using motion::ExtrusionCompensationModel;
+    switch (pa.model) {
+    case ExtrusionCompensationModel::Linear:
+        return pa.pressureAdvance > 0.;
+    case ExtrusionCompensationModel::PowerLaw:
+        return pa.powerLawBaseGain > 0. && pa.flowIndex > 0. &&
+               pa.maxCompensation > 0.;
+    case ExtrusionCompensationModel::CrossWlf:
+        return pa.crossWlfCompressibilityOverArea > 0. &&
+               pa.maxCompensation > 0.;
+    }
+    return false;
+}
+#endif
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -84,6 +227,10 @@ ExtruderStepper::ExtruderStepper(ConfigWrapper& config)
     configSmoothTime_ = config.getFloatOr(
         "pressure_advance_smooth_time", 0.040,
         std::nullopt, 0.200, 0.).value_or(0.040);
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+    configPaConfig_ = parsePressureAdvanceConfig(
+        config, configPa_, configSmoothTime_);
+#endif
 
     // Setup stepper
     stepper_ = PrinterStepper(config);
@@ -127,7 +274,11 @@ ExtruderStepper::~ExtruderStepper() = default;
 
 void ExtruderStepper::handleConnect()
 {
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+    setPressureAdvanceConfig(configPaConfig_);
+#else
     setPressureAdvance(configPa_, configSmoothTime_);
+#endif
 }
 
 StatusMap ExtruderStepper::getStatus(double eventtime)
@@ -136,6 +287,9 @@ StatusMap ExtruderStepper::getStatus(double eventtime)
     StatusMap res;
     res.items["pressure_advance"] = statusDouble(pressureAdvance_);
     res.items["smooth_time"] = statusDouble(pressureAdvanceSmoothTime_);
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+    res.items["model"] = statusString(compensationModelName(paConfig_.model));
+#endif
     if (hasMotionQueue_)
         res.items["motion_queue"] = statusString(motionQueue_);
     else
@@ -173,6 +327,72 @@ void ExtruderStepper::syncToExtruder(const std::string& extruderName)
     motionQueuing->checkStepGenerationScanWindows();
 }
 
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+void ExtruderStepper::setPressureAdvanceConfig(
+    const motion::PressureAdvanceConfig& config)
+{
+    motion::PressureAdvanceConfig next = config;
+    motion::ensurePressureAdvanceLut(next);
+
+    ToolHead* toolhead = lookupToolHead(printer_);
+    const bool hasWindowedBackend = toolhead->motionBackend() != nullptr;
+    if (next.enabled &&
+        next.model != motion::ExtrusionCompensationModel::Linear &&
+        compensationTimingActive(next) && !hasWindowedBackend) {
+        throw CommandError(
+            "Non-linear pressure advance requires motion_executor=tether");
+    }
+
+    const double oldSmoothTime =
+        compensationTimingActive(paConfig_) ? paConfig_.smoothTime : 0.;
+    const double newSmoothTime =
+        compensationTimingActive(next) ? next.smoothTime : 0.;
+    const bool backendConfigChange =
+        hasWindowedBackend &&
+        !motion::samePressureAdvanceConfig(next, paConfig_);
+    // The trapq kinematics only understand linear PA. Non-linear models
+    // still install the smoothing half-window (for scan margins), but a
+    // zero linear coefficient; the tether backend applies their actual
+    // position law through its own step source.
+    const double trapqAdvance =
+        next.enabled &&
+                next.model == motion::ExtrusionCompensationModel::Linear
+            ? next.pressureAdvance
+            : 0.;
+
+    if (newSmoothTime != oldSmoothTime || backendConfigChange) {
+        // Smooth-time changes need a full kinematic flush. Windowed
+        // backends capture the whole compensation configuration per
+        // emitted segment, so model/coefficient/law changes must not
+        // retime already queued motion either.
+        toolhead->flushStepGeneration();
+        motion::MotionQueuing* motionQueuing = lookupMotionQueuing(printer_);
+        motionQueuing->flushAllStepsSync();
+        motion::extruderSetPressureAdvance(skExtruder_, 0., trapqAdvance,
+                                           newSmoothTime);
+        motionQueuing->checkStepGenerationScanWindows();
+    } else {
+        toolhead->registerLookaheadCallback(
+            [this, trapqAdvance, newSmoothTime](double printTime) {
+                motion::extruderSetPressureAdvance(
+                    skExtruder_, printTime, trapqAdvance, newSmoothTime);
+            });
+    }
+    paConfig_ = std::move(next);
+    pressureAdvance_ = paConfig_.pressureAdvance;
+    pressureAdvanceSmoothTime_ = paConfig_.smoothTime;
+}
+
+void ExtruderStepper::setPressureAdvance(double pressureAdvance,
+                                         double smoothTime)
+{
+    motion::PressureAdvanceConfig next = paConfig_;
+    next.enabled = true;
+    next.pressureAdvance = pressureAdvance;
+    next.smoothTime = smoothTime;
+    setPressureAdvanceConfig(next);
+}
+#else
 void ExtruderStepper::setPressureAdvance(double pressureAdvance,
                                          double smoothTime)
 {
@@ -203,6 +423,7 @@ void ExtruderStepper::setPressureAdvance(double pressureAdvance,
     pressureAdvance_ = pressureAdvance;
     pressureAdvanceSmoothTime_ = smoothTime;
 }
+#endif
 
 void ExtruderStepper::cmdDefaultSetPressureAdvance(GcodeCommand& gcmd)
 {
@@ -224,14 +445,43 @@ void ExtruderStepper::cmdDefaultSetPressureAdvance(GcodeCommand& gcmd)
 
 void ExtruderStepper::cmdSetPressureAdvance(GcodeCommand& gcmd)
 {
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+    motion::PressureAdvanceConfig next = paConfig_;
+    next.enabled = true;
+    next.pressureAdvance = gcmd.getFloat(
+        "ADVANCE", pressureAdvance_, 0.);
+    next.smoothTime = gcmd.getFloat(
+        "SMOOTH_TIME", pressureAdvanceSmoothTime_, 0., 0.200);
+    if (gcmd.params().find("MODEL") != nullptr) {
+        try {
+            next.model = parseCompensationModel(gcmd.get("MODEL"));
+        } catch (const ConfigError& e) {
+            throw CommandError(e.what());
+        }
+    }
+    next.flowIndex = gcmd.getFloat("FLOW_INDEX", next.flowIndex, 0.);
+    next.powerLawBaseGain =
+        gcmd.getFloat("CONSISTENCY", next.powerLawBaseGain, 0.);
+    setPressureAdvanceConfig(next);
+    const double pressureAdvance = next.pressureAdvance;
+    const double smoothTime = next.smoothTime;
+#else
     double pressureAdvance = gcmd.getFloat(
         "ADVANCE", pressureAdvance_, 0.);
     double smoothTime = gcmd.getFloat(
         "SMOOTH_TIME", pressureAdvanceSmoothTime_, 0., 0.200);
     setPressureAdvance(pressureAdvance, smoothTime);
+#endif
     std::string msg = std::format(
         "pressure_advance: {:.6f}\npressure_advance_smooth_time: {:.6f}",
         pressureAdvance, smoothTime);
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+    if (paConfig_.model != motion::ExtrusionCompensationModel::Linear ||
+        gcmd.params().find("MODEL") != nullptr) {
+        msg += std::format("\npressure_advance_model: {}",
+                           compensationModelName(paConfig_.model));
+    }
+#endif
     printer_->setRolloverInfo(name_, name_ + ": " + msg);
     gcmd.responder()->respondInfo(msg, false);
 }

@@ -84,6 +84,111 @@ double planPosFn(const void* ctx, double t)
 
 using PaSegments = std::deque<TetherMotionBackend::PaSegment>;
 
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+/// True when a compensation configuration produces an application-side
+/// offset in this backend. As in the host trapq path, zero smoothing
+/// disables pressure advance here; the backend's convolution machinery is
+/// defined around the smoothing half-window.
+bool backendPaActive(const PressureAdvanceConfig& pa,
+                     const MotionPlanner::FeedforwardLawPtr& law)
+{
+    if (!pa.enabled || pa.smoothTime <= 0.)
+        return false;
+    switch (pa.model) {
+    case ExtrusionCompensationModel::Linear:
+        return pa.pressureAdvance > 0.;
+    case ExtrusionCompensationModel::PowerLaw:
+        return pa.powerLawBaseGain > 0. && pa.flowIndex > 0. &&
+               pa.maxCompensation > 0.;
+    case ExtrusionCompensationModel::CrossWlf:
+        return pa.crossWlfCompressibilityOverArea > 0. &&
+               pa.maxCompensation > 0. && pa.lut && !pa.lut->empty() &&
+               law != nullptr;
+    }
+    return false;
+}
+
+/// Continuous pressure lookup used when no spline law is available. LUT
+/// grids commonly start at a small positive flow and clamp lookups below
+/// it; pressure physically vanishes at zero flow, so interpolate through
+/// the origin instead of introducing an offset step at the first knot.
+double paContinuousLutPressure(
+    const tether::control::extrusion::PressureFlowLut& lut, double q,
+    double tempC)
+{
+    if (q <= 0. || lut.empty())
+        return 0.;
+    const auto& axis = lut.flowAxis();
+    if (!axis.empty() && axis.front() > 0. && q < axis.front()) {
+        const double p0 = lut.pressure(axis.front(), tempC);
+        return p0 * q / axis.front();
+    }
+    return lut.pressure(q, tempC);
+}
+
+/// Evaluate the immutable application-side compensation offset f(vE)
+/// for one profile segment. Linear and power-law use their exact
+/// application formulas; Cross-WLF uses the same continuously
+/// differentiable spline law the planner constrains, avoiding both LUT
+/// derivative jumps and the first-grid-knot pressure discontinuity.
+double paSegmentOffset(const TetherMotionBackend::PaSegment& seg,
+                       double vE)
+{
+    if (vE <= 0.)
+        return 0.;
+    const auto& pa = seg.pa;
+    switch (pa.model) {
+    case ExtrusionCompensationModel::Linear:
+        return pa.pressureAdvance * vE;
+    case ExtrusionCompensationModel::PowerLaw: {
+        const double af = M_PI * pa.filamentDiameterMm *
+                          pa.filamentDiameterMm / 4.;
+        const double q = vE * af;
+        double off = pa.powerLawBaseGain *
+                     std::pow(q, pa.flowIndex);
+        if (pa.maxCompensation > 0.)
+            off = std::clamp(off, -pa.maxCompensation,
+                             pa.maxCompensation);
+        return off;
+    }
+    case ExtrusionCompensationModel::CrossWlf:
+        if (seg.law)
+            return seg.law->evaluate(vE).f0;
+        if (pa.lut && !pa.lut->empty()) {
+            const double af = M_PI * pa.filamentDiameterMm *
+                              pa.filamentDiameterMm / 4.;
+            const double p = paContinuousLutPressure(
+                *pa.lut, vE * af, pa.meltTempC);
+            double off = pa.crossWlfCompressibilityOverArea * p;
+            if (pa.maxCompensation > 0.)
+                off = std::clamp(off, -pa.maxCompensation,
+                                 pa.maxCompensation);
+            return off;
+        }
+        return 0.;
+    }
+    return 0.;
+}
+
+/// Segment whose immutable compensation law owns the correction at time
+/// t. Pre-active tails use the upcoming segment, post-active tails the
+/// preceding one. Runtime model changes are fully flushed before new
+/// windows are emitted, so overlapping convolution epochs share one law.
+const TetherMotionBackend::PaSegment* paLawSegmentAt(
+    const PaSegments& segs, double t)
+{
+    const TetherMotionBackend::PaSegment* prev = nullptr;
+    for (const auto& seg : segs) {
+        if (t < seg.startPrintTime)
+            return &seg;
+        if (t <= seg.endPrintTime)
+            return &seg;
+        prev = &seg;
+    }
+    return prev;
+}
+#endif
+
 /// Interpolated qualified E velocity within one segment. Endpoint values
 /// clamp at the exact edges; times outside all segments are zero.
 double paVelInSegment(const TetherMotionBackend::PaSegment& seg, double t)
@@ -105,7 +210,11 @@ double paVelocityAt(const PaSegments& segs, double t)
         if (t < seg.startPrintTime)
             break; // print-time ordered
         if (t <= seg.endPrintTime)
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+            return paVelInSegment(seg, t);
+#else
             return seg.advance * paVelInSegment(seg, t);
+#endif
     }
     return 0.;
 }
@@ -117,6 +226,22 @@ double paVelocityAt(const PaSegments& segs, double t)
 double paSmoothedCorrection(const PaSegments& segs, double t, double hst,
                             double dtK)
 {
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+    double acc = 0.;
+    if (hst > 0.) {
+        const double x1 = t + hst;
+        for (double x = t - hst + dtK * 0.5; x < x1; x += dtK) {
+            const double w = hst - std::abs(t - x);
+            if (w > 0.)
+                acc += paVelocityAt(segs, x) * w;
+        }
+    }
+    const double vSmooth = hst > 0.
+                               ? acc * dtK / (hst * hst)
+                               : paVelocityAt(segs, t);
+    const auto* lawSeg = paLawSegmentAt(segs, t);
+    return lawSeg ? paSegmentOffset(*lawSeg, vSmooth) : 0.;
+#else
     if (hst <= 0.)
         return paVelocityAt(segs, t);
     double acc = 0.;
@@ -127,6 +252,7 @@ double paSmoothedCorrection(const PaSegments& segs, double t, double hst,
             acc += paVelocityAt(segs, x) * w;
     }
     return acc * dtK / (hst * hst);
+#endif
 }
 
 /// Exact nominal extruder position on the global print-time profile.
@@ -314,9 +440,15 @@ public:
 private:
     bool useGlobalPa() const
     {
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+        return geom_.isExtruder && owner_ &&
+               backendPaActive(owner_->lastPa_, owner_->lastPaLaw_) &&
+               !owner_->paSegments_.empty();
+#else
         return geom_.isExtruder && owner_ &&
                owner_->lastPa_.active() &&
                !owner_->paSegments_.empty();
+#endif
     }
 
     /// Advance this source's window cursor after continuous PA
@@ -465,9 +597,8 @@ private:
     bool paCouples() const
     {
 #if TETHER_ENABLE_PRESSURE_ADVANCE
-        const auto pa = owner_.paProvider_ ? owner_.paProvider_()
-                                           : TetherMotionBackend::PaParams{};
-        return pa.active() && owner_.extruderBinding_ != SIZE_MAX;
+        return backendPaActive(owner_.lastPa_, owner_.lastPaLaw_) &&
+               owner_.extruderBinding_ != SIZE_MAX;
 #else
         return false;
 #endif
@@ -530,11 +661,15 @@ private:
     /// when the window is represented (positive duration).
     bool appendPaSegment(PlanWindow& w)
     {
-        const auto pa = owner_.paProvider_ ? owner_.paProvider_()
-                                           : TetherMotionBackend::PaParams{};
+        const auto pa = owner_.lastPa_;
         const double dur = w.duration;
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+        if (!backendPaActive(pa, owner_.lastPaLaw_) || dur <= 0. || !w.plan)
+            return false;
+#else
         if (!pa.active() || dur <= 0. || !w.plan)
             return false;
+#endif
         const double hst = pa.smoothTime * 0.5;
         // Velocity sampling only discretizes the small PA correction;
         // nominal positions remain exact through the shared plan. About
@@ -552,7 +687,12 @@ private:
         seg.endPrintTime = w.endPrintTime;
         seg.duration = dur;
         seg.dt = dtSeg;
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+        seg.pa = pa;
+        seg.law = owner_.lastPaLaw_;
+#else
         seg.advance = pa.advance;
+#endif
         seg.plan = w.plan;
         seg.eStart = w.plan->positionAt(0.)[3];
         seg.eEnd = w.plan->positionAt(dur)[3];
@@ -654,6 +794,10 @@ void TetherMotionBackend::bindExtruderStepper(host::MCUStepper* stepper)
             "motion_executor=tether: extruder must be bound before "
             "motion starts");
     addBinding(stepper, true);
+    // Coupling is suppressed until the extruder binding exists. Force a
+    // refresh here: an unchanged PA snapshot must not leave the planner
+    // uncoupled merely because the last refresh predated the binding.
+    refreshPaCoupling(true);
 }
 
 void TetherMotionBackend::setBaseLimits(const Limits& limits)
@@ -699,29 +843,39 @@ void TetherMotionBackend::addBinding(host::MCUStepper* stepper, bool isExtruder)
 void TetherMotionBackend::refreshPaCoupling(bool force)
 {
 #if TETHER_ENABLE_PRESSURE_ADVANCE
-    const PaParams pa = paProvider_ ? paProvider_() : PaParams{};
-    if (!force && pa.advance == lastPa_.advance &&
-        pa.smoothTime == lastPa_.smoothTime)
+    PaParams pa = paProvider_ ? paProvider_() : PaParams{};
+    ensurePressureAdvanceLut(pa);
+    if (!force && samePressureAdvanceConfig(pa, lastPa_))
         return;
     lastPa_ = pa;
+
     auto& ff = limits_.axis.velocityFeedforward;
     auto& gate = limits_.axis.feedforwardRequiresOtherAxes;
     auto& laws = limits_.axis.feedforwardLaws;
     ff[3] = 0.;
     gate[3] = false;
     laws[3].reset();
-    if (pa.active() && extruderBinding_ != SIZE_MAX) {
-        // Mirror MotionDispatcher::setPressureAdvanceConfig: scalar
-        // coefficient + other-axes gate for the linear model.
-        ff[3] = pa.advance;
+    lastPaLaw_.reset();
+
+    // Mirror MotionDispatcher::setPressureAdvanceConfig: the linear
+    // model uses the scalar coefficient path, while nonlinear models
+    // couple through their exact immutable law objects. Cross-WLF also
+    // reuses that law application-side: it is the continuous physical
+    // pressure curve through (0,0), unlike a raw positive-flow LUT whose
+    // low-end clamping would introduce a position jump at flow onset.
+    MotionPlanner::FeedforwardLawPtr nonlinearLaw;
+    if (pa.model != ExtrusionCompensationModel::Linear)
+        nonlinearLaw = buildFeedforwardLaw(pa);
+    lastPaLaw_ = nonlinearLaw;
+
+    if (backendPaActive(pa, nonlinearLaw) &&
+        extruderBinding_ != SIZE_MAX) {
         gate[3] = true;
-        PressureAdvanceConfig pc;
-        pc.enabled = true;
-        pc.pressureAdvance = pa.advance;
-        pc.smoothTime = pa.smoothTime;
-        pc.extruderAxis = 3;
-        pc.model = ExtrusionCompensationModel::Linear;
-        laws[3] = buildFeedforwardLaw(pc); // nullptr for Linear
+        if (pa.model == ExtrusionCompensationModel::Linear) {
+            ff[3] = pa.pressureAdvance;
+        } else {
+            laws[3] = nonlinearLaw;
+        }
     }
     executor_->setKinematicLimits(limits_);
 #else

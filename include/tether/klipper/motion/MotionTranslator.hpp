@@ -282,6 +282,80 @@ inline bool feedforwardCouplingActive(const PressureAdvanceConfig& pa) {
     }
     return buildFeedforwardLaw(pa) != nullptr;
 }
+
+/**
+ * @brief Ensure that a Cross-WLF configuration owns a pressure/flow LUT.
+ *
+ * When a Cross-WLF configuration is active but carries no LUT, build one
+ * from its rheology parameters in-place. Both the application-side offset
+ * and the planner-side feedforward law then share the same immutable table.
+ * The flow axis spans 0–60 mm³/s with geometric growth for low-flow
+ * resolution where the shear-thinning response is steepest; the temperature
+ * axis covers the normal hotend operating range. No-op for other models,
+ * inactive configurations, or configurations that already carry a table.
+ *
+ * @param pa Configuration to complete in-place.
+ */
+inline void ensurePressureAdvanceLut(PressureAdvanceConfig& pa) {
+    if (pa.enabled &&
+        pa.model == ExtrusionCompensationModel::CrossWlf &&
+        pa.crossWlfCompressibilityOverArea > 0.0 &&
+        (!pa.lut || pa.lut->empty()) &&
+        pa.nozzleDiameterMm > 0.0) {
+        auto built = std::make_shared<
+            tether::control::extrusion::PressureFlowLut>();
+        tether::control::extrusion::NozzleGeometry geom;
+        geom.radiusMm = pa.nozzleDiameterMm / 2.0;
+        geom.lengthMm = pa.nozzleLengthMm;
+        std::vector<double> flowAxis;
+        flowAxis.push_back(0.5);
+        for (int i = 0; i < 39; ++i) {
+            flowAxis.push_back(
+                0.5 * std::pow(60.0 / 0.5, (i + 1) / 39.0));
+        }
+        std::vector<double> tempAxis;
+        for (int i = 0; i <= 9; ++i) {
+            tempAxis.push_back(170.0 + i * 10.0);
+        }
+        built->build(pa.crossWlfRheology, geom,
+                     std::move(flowAxis), std::move(tempAxis));
+        pa.lut = std::move(built);
+    }
+}
+
+/**
+ * @brief Compare all application-affecting fields of two PA configurations.
+ *
+ * LUT identity is deliberate: runtime model epochs are immutable, and a
+ * different table object is conservatively treated as a configuration
+ * change even when its contents happen to compare equal.
+ *
+ * @param a First configuration.
+ * @param b Second configuration.
+ * @return true when both snapshots are application-equivalent.
+ */
+inline bool samePressureAdvanceConfig(const PressureAdvanceConfig& a,
+                                      const PressureAdvanceConfig& b) {
+    const auto& ar = a.crossWlfRheology;
+    const auto& br = b.crossWlfRheology;
+    return a.enabled == b.enabled &&
+           a.pressureAdvance == b.pressureAdvance &&
+           a.smoothTime == b.smoothTime &&
+           a.extruderAxis == b.extruderAxis && a.model == b.model &&
+           a.filamentDiameterMm == b.filamentDiameterMm &&
+           a.powerLawBaseGain == b.powerLawBaseGain &&
+           a.flowIndex == b.flowIndex &&
+           a.maxCompensation == b.maxCompensation &&
+           a.crossWlfCompressibilityOverArea ==
+               b.crossWlfCompressibilityOverArea &&
+           a.meltTempC == b.meltTempC && a.lut == b.lut &&
+           ar.zeroShearViscosityRef == br.zeroShearViscosityRef &&
+           ar.tauStar == br.tauStar && ar.flowIndex == br.flowIndex &&
+           ar.wlfC1 == br.wlfC1 && ar.wlfC2 == br.wlfC2 &&
+           ar.refTempC == br.refTempC &&
+           a.nozzleDiameterMm == b.nozzleDiameterMm &&
+           a.nozzleLengthMm == b.nozzleLengthMm;
+}
 #endif
 
 /**@brief A translated step sequence for one axis. */
@@ -383,43 +457,9 @@ public:
      */
     void setPressureAdvanceConfig(const PressureAdvanceConfig& pa) {
         paConfig_ = pa;
-        // Lazy LUT provisioning: the CrossWlf model is meaningless
-        // without a {Q,T}→P table — both the application side (below,
-        // in translate) and the planner-side coupling law
-        // (buildFeedforwardLaw) read it. When the caller did not
-        // supply one, build it once here from the rheology parameters
-        // and keep it in the live config so every consumer shares the
-        // same instance. The flow axis spans 0–60 mm³/s (beyond any
-        // realistic hotend; out-of-range lookups clamp to the endpoint
-        // in both application and law, consistently) with geometric
-        // growth for low-flow resolution where the shear-thinning
-        // response is steepest; the temperature axis brackets the
-        // melt-temperature estimate — evaluation always happens at a
-        // fixed temperature, so few points suffice.
-        if (paConfig_.enabled &&
-            paConfig_.model == ExtrusionCompensationModel::CrossWlf &&
-            paConfig_.crossWlfCompressibilityOverArea > 0.0 &&
-            (!paConfig_.lut || paConfig_.lut->empty()) &&
-            paConfig_.nozzleDiameterMm > 0.0) {
-            auto built = std::make_shared<
-                tether::control::extrusion::PressureFlowLut>();
-            tether::control::extrusion::NozzleGeometry geom;
-            geom.radiusMm = paConfig_.nozzleDiameterMm / 2.0;
-            geom.lengthMm = paConfig_.nozzleLengthMm;
-            std::vector<double> flowAxis;
-            flowAxis.push_back(0.5);
-            for (int i = 0; i < 39; ++i) {
-                flowAxis.push_back(
-                    0.5 * std::pow(60.0 / 0.5, (i + 1) / 39.0));
-            }
-            std::vector<double> tempAxis;
-            for (int i = 0; i <= 9; ++i) {
-                tempAxis.push_back(170.0 + i * 10.0);
-            }
-            built->build(paConfig_.crossWlfRheology, geom,
-                         std::move(flowAxis), std::move(tempAxis));
-            paConfig_.lut = std::move(built);
-        }
+        // Keep application and planner-side law on one shared table;
+        // the helper is a no-op for non-Cross-WLF configurations.
+        ensurePressureAdvanceLut(paConfig_);
     }
 
     /**

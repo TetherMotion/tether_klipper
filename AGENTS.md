@@ -259,7 +259,13 @@ provisioning: `MotionTranslator::setPressureAdvanceConfig` lazily builds
 the {Q,T}→P table from the configured rheology when the caller supplied
 none (flow axis 0.5–60 mm³/s geometric, temp 170–260°C) so application
 and law share one instance; the klipper config keys cross_wlf_* +
-nozzle_diameter feed it.
+nozzle_diameter feed it. In the klippy host, `[extruder]` parses the same
+keys through `ExtruderStepper::pressureAdvanceConfig()`. Non-linear
+models require `motion_executor = tether` (the trapq kinematics are
+linear-only); the tether backend captures immutable per-window
+compensation snapshots, uses the nonlinear feedforward law as its
+continuous application-side offset model, and flushes already emitted
+windows before runtime model/coefficient changes take effect.
 
 ## Non-Newtonian Extrusion Compensation
 

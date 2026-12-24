@@ -190,8 +190,12 @@ void ToolHead::initMotionBackend(
         motion::TetherMotionBackend::PaParams pa;
         auto* pe = dynamic_cast<PrinterExtruder*>(getExtruder());
         if (pe && pe->extruderStepper()) {
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+            pa = pe->extruderStepper()->pressureAdvanceConfig();
+#else
             pa.advance = pe->extruderStepper()->pressureAdvance();
             pa.smoothTime = pe->extruderStepper()->smoothTime();
+#endif
         }
         return pa;
     });

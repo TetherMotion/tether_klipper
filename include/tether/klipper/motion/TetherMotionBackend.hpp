@@ -32,7 +32,8 @@
 //    (cadence ~ lookahead buffer time).
 //  - Only the primary extruder axis (index 3) is representable;
 //    additional extra axes are rejected at configuration time.
-//  - Linear pressure advance only for the application side.
+//  - Non-linear pressure-advance models use the planner law as their
+//    continuous application-side offset model.
 
 #include <array>
 #include <cstddef>
@@ -55,12 +56,17 @@ public:
     using Vec4 = MotionPlanner::Vec<4, double>;
     using Limits = MotionPlanner::KinematicLimits<4, double>;
 
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+    /// Live pressure-advance/extrusion-compensation snapshot.
+    using PaParams = PressureAdvanceConfig;
+#else
     /// Live pressure-advance snapshot (linear model).
     struct PaParams {
         double advance = 0.;    ///< mm per (mm/s), 0 = disabled
         double smoothTime = 0.; ///< s smoothing window, 0 = raw
         bool active() const { return advance > 0. && smoothTime > 0.; }
     };
+#endif
 
     /// Provider polled at window-plan time (live M900/config values).
     using PaProvider = std::function<PaParams()>;
@@ -90,7 +96,12 @@ public:
         double endPrintTime = 0.;   ///< absolute window end (s)
         double duration = 0.;       ///< window duration (s)
         double dt = 0.;        ///< uniform velocity sample spacing
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+        PressureAdvanceConfig pa; ///< immutable compensation config
+        MotionPlanner::FeedforwardLawPtr law; ///< continuous nonlinear offset law
+#else
         double advance = 0.;   ///< PA coefficient active for this window
+#endif
         double eStart = 0.;    ///< exact nominal E at startPrintTime
         double eEnd = 0.;      ///< exact nominal E at endPrintTime
         std::vector<float> qE; ///< qualified E velocity samples (mm/s)
@@ -153,7 +164,10 @@ private:
 
     friend class PlanSink;
 
-    struct PaParams lastPa_{};
+    PaParams lastPa_{};
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+    MotionPlanner::FeedforwardLawPtr lastPaLaw_;
+#endif
     PaProvider paProvider_;
     Config cfg_;
     Limits limits_{};          ///< limits_ = base + PA coupling (live)

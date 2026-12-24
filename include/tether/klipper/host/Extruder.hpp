@@ -20,6 +20,9 @@
 #include "tether/klipper/host/StatusTypes.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
 #include "tether/klipper/motion/ExtruderStepperKinematics.hpp"
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+#include "tether/klipper/motion/MotionTranslator.hpp"
+#endif
 #include "tether/klipper/motion/TrapQ.hpp"
 
 namespace tether::klipper::host {
@@ -48,8 +51,22 @@ public:
     double findPastPosition(double printTime);
     /// Upstream sync_to_extruder(extruder_name).
     void syncToExtruder(const std::string& extruderName);
-    /// Upstream _set_pressure_advance.
+    /// Upstream _set_pressure_advance. Updates the linear coefficient
+    /// and smoothing fields while preserving the configured compensation
+    /// model (MODEL selects whether they are active).
     void setPressureAdvance(double pressureAdvance, double smoothTime);
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+    /// Install the full Tether extrusion-compensation configuration.
+    /// Non-linear models require motion_executor=tether because the
+    /// upstream-compatible trapq kinematics can only apply linear PA.
+    void setPressureAdvanceConfig(
+        const motion::PressureAdvanceConfig& config);
+    /// Live extrusion-compensation configuration.
+    const motion::PressureAdvanceConfig& pressureAdvanceConfig() const
+    {
+        return paConfig_;
+    }
+#endif
     void cmdSetPressureAdvance(GcodeCommand& gcmd);
     void cmdDefaultSetPressureAdvance(GcodeCommand& gcmd);
     void cmdSetERotationDistance(GcodeCommand& gcmd);
@@ -72,6 +89,10 @@ public:
     double pressureAdvanceSmoothTime_ = 0.;
     double configPa_ = 0.;
     double configSmoothTime_ = 0.040;
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+    motion::PressureAdvanceConfig paConfig_{};
+    motion::PressureAdvanceConfig configPaConfig_{};
+#endif
     std::shared_ptr<MCUStepper> stepper_;
     motion::ExtruderStepperKinematics* skExtruder_ = nullptr;
     std::string motionQueue_; // upstream None -> ""

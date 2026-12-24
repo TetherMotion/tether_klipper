@@ -34,6 +34,7 @@
 #include "tether/klipper/host/ToolHead.hpp"
 #include "tether/klipper/host/Webhooks.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
+#include "tether/klipper/motion/MotionTranslator.hpp"
 #include "tether/klipper/motion/TetherMotionBackend.hpp"
 #include "tether/klipper/transport/LoopbackTransport.hpp"
 
@@ -192,7 +193,7 @@ public:
     std::function<void(double, double)> callback_;
 };
 
-std::string paExtruderSection()
+std::string paExtruderSection(const std::string& extra = {})
 {
     return "[extruder]\n"
            "heater_pin = mcu:PC14\n"
@@ -207,7 +208,8 @@ std::string paExtruderSection()
            "dir_pin = mcu:PC16\n"
            "rotation_distance = 1.538\n"
            "microsteps = 32\n"
-           "full_steps_per_rotation = 200\n";
+           "full_steps_per_rotation = 200\n" +
+           extra;
 }
 
 PrinterExtruder* addTestExtruder(TbFixture& f)
@@ -493,6 +495,194 @@ TEST(TetherBackend, CrossWindowPressureAdvanceContinuousAndConservesFilament)
             << " after=" << after << " stepDist=" << stepDist;
     }
 }
+
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+TEST(TetherBackend, CrossWlfPressureAdvanceContinuousAndConservesFilament)
+{
+    // The Cross-WLF LUT starts at 0.5 mm³/s. This integration sequence
+    // deliberately operates around/below that end as well as in the
+    // compensation clamp, so both the physical-origin continuation and
+    // the exact clamped tail are exercised through the real host config
+    // -> provider -> planner-law -> backend-step-generation path.
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection(
+                    "pressure_advance_model = cross_wlf\n"
+                    "pressure_advance_smooth_time = 0.08\n"
+                    "cross_wlf_compressibility_over_area = 0.000002\n"
+                    "pa_max_compensation = 0.08\n"));
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    ASSERT_NE(es->stepper(), nullptr);
+    ASSERT_NO_THROW(es->handleConnect());
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+
+    const auto& pa = es->pressureAdvanceConfig();
+    ASSERT_EQ(pa.model, ExtrusionCompensationModel::CrossWlf);
+    ASSERT_TRUE(pa.lut != nullptr);
+    ASSERT_FALSE(pa.lut->empty());
+    auto law = buildFeedforwardLaw(pa);
+    ASSERT_NE(law, nullptr);
+    EXPECT_DOUBLE_EQ(law->evaluate(0.).f0, 0.);
+    EXPECT_GT(std::abs(law->evaluate(1e-3).f0), 0.);
+    EXPECT_LT(std::abs(law->evaluate(1e-3).f0), 1e-3);
+    EXPECT_NEAR(law->evaluate(100.).f0, pa.maxCompensation, 1e-12);
+    // At an unclamped LUT flow knot the spline law must interpolate the
+    // exact compressibility-scaled table pressure. This pins the
+    // application-side law to the configured Cross-WLF rheology rather
+    // than merely checking that some positive offset exists.
+    const auto& flowAxis = pa.lut->flowAxis();
+    ASSERT_GE(flowAxis.size(), 2u);
+    const double filamentArea =
+        M_PI * pa.filamentDiameterMm * pa.filamentDiameterMm / 4.;
+    std::optional<std::pair<double, double>> unclampedProbe;
+    for (const double q : flowAxis) {
+        const double expected =
+            pa.crossWlfCompressibilityOverArea *
+            pa.lut->pressure(q, pa.meltTempC);
+        if (expected > 0. && expected < 0.8 * pa.maxCompensation) {
+            unclampedProbe = std::make_pair(q, expected);
+            break;
+        }
+    }
+    ASSERT_TRUE(unclampedProbe.has_value());
+    EXPECT_NEAR(
+        law->evaluate(unclampedProbe->first / filamentArea).f0,
+        unclampedProbe->second, 1e-9);
+    // The trapq copy of the extruder kinematics is linear-only; the
+    // non-linear law must not be double-applied there.
+    EXPECT_NEAR(mq->getKinFlushDelay(), 0.04, 1e-9);
+
+    f.homeAllAxes(*th);
+
+    // Force separate executor windows: 60 mm at 30 mm/s is a 2 s
+    // nominal move, above the 1 s lazy-flush threshold. E velocity is
+    // 3 mm/s (about 7.2 mm³/s), inside the nonlinear Cross-WLF
+    // response and, with the coefficients above, in the compensation
+    // clamp for much of the cruise region.
+    const double moveStart = th->getLastMoveTime();
+    th->move({60., 0., 0., 6.}, 30.);
+    const double boundary12 = th->printTime();
+    th->move({60., 60., 0., 12.}, 30.);
+    const double boundary23 = th->printTime();
+    th->move({0., 60., 0., 12.}, 30.);
+    const double boundary34 = th->printTime();
+    th->move({0., 0., 0., 18.}, 30.);
+    const double boundary45 = th->printTime();
+    th->move({0., 0., 0., 17.}, 30.);
+    ASSERT_GT(boundary12, moveStart + 1.5);
+
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+
+    const double stepDist = es->stepper()->getStepDist();
+    EXPECT_FALSE(f.printer->isShutdown());
+    EXPECT_NEAR(commandedPos(*th, "stepper_x"), 0., 1e-6);
+    EXPECT_NEAR(commandedPos(*th, "stepper_y"), 0., 1e-6);
+    EXPECT_NEAR(es->stepper()->getCommandedPosition(), 17.,
+                0.75 * stepDist);
+
+    // Symmetric smoothing reaches ahead of nominal extrusion even for
+    // the nonlinear law; because the law includes the physical origin,
+    // that pre-active motion starts continuously from zero rather than
+    // jumping to the first positive LUT knot's pressure.
+    const double preActive = ext->findPastPosition(moveStart - 0.005);
+    EXPECT_GT(preActive, 0.0002);
+
+    const double eps = 25e-6;
+    for (const double boundary :
+         {boundary12, boundary23, boundary34, boundary45}) {
+        const double before = ext->findPastPosition(boundary - eps);
+        const double after = ext->findPastPosition(boundary + eps);
+        EXPECT_LE(std::abs(after - before), 4. * stepDist)
+            << "boundary=" << boundary << " before=" << before
+            << " after=" << after << " stepDist=" << stepDist;
+    }
+}
+
+TEST(TetherBackend, CrossWlfPlannerCouplingSlowsExtrusionMove)
+{
+    // Black-box planner-coupling check: the same geometric extrusion
+    // move must become longer when the nonlinear law contributes its
+    // physical E-axis demand. Merely observing pa=1 segments would not
+    // prove that the Pareto planner consumes feedforwardLaws[3].
+    const auto planFirstMove = [](const std::string& extruderExtra) {
+        TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                    paExtruderSection(extruderExtra));
+        auto th = f.makeToolHead();
+        PrinterExtruder* ext = addTestExtruder(f);
+        auto* es = ext->extruderStepper();
+        es->handleConnect();
+        f.homeAllAxes(*th);
+        const double start = th->getLastMoveTime();
+        th->move({60., 0., 0., 6.}, 30.);
+        return th->printTime() - start;
+    };
+
+    const double inactive = planFirstMove(
+        "pressure_advance_smooth_time = 0.08\n");
+    const double coupled = planFirstMove(
+        "pressure_advance_model = cross_wlf\n"
+        "pressure_advance_smooth_time = 0.08\n"
+        "cross_wlf_compressibility_over_area = 0.000002\n"
+        "pa_max_compensation = 0.08\n");
+
+    EXPECT_GT(coupled, inactive + 0.05)
+        << "inactive=" << inactive << " coupled=" << coupled;
+}
+
+TEST(TetherBackend, CrossWlfRuntimeActivationFlushesOldEpoch)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection(
+                    "pressure_advance_smooth_time = 0.08\n"
+                    "cross_wlf_compressibility_over_area = 0.000002\n"
+                    "pa_max_compensation = 0.08\n"));
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+    ASSERT_NO_THROW(es->handleConnect());
+    f.homeAllAxes(*th);
+    ASSERT_EQ(es->pressureAdvanceConfig().model,
+              ExtrusionCompensationModel::Linear);
+    ASSERT_NO_THROW(es->setPressureAdvance(0., 0.08));
+
+    // Queue motion in the inactive linear epoch, then activate the
+    // configured Cross-WLF rheology at runtime. The already-emitted
+    // window belongs to the old immutable epoch and must be generated
+    // to its nominal endpoint before the new law is used.
+    th->move({60., 0., 0., 3.}, 300.);
+    th->flushStepGeneration();
+    PressureAdvanceConfig cross = es->pressureAdvanceConfig();
+    cross.model = ExtrusionCompensationModel::CrossWlf;
+    ASSERT_NO_THROW(es->setPressureAdvanceConfig(cross));
+    ASSERT_NEAR(es->stepper()->getCommandedPosition(), 3.,
+                0.75 * es->stepper()->getStepDist());
+
+    th->move({60., 60., 0., 9.}, 300.);
+    th->move({60., 60., 0., 8.5}, 30.);
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+
+    EXPECT_FALSE(f.printer->isShutdown());
+    EXPECT_NEAR(commandedPos(*th, "stepper_x"), 60., 1e-6);
+    EXPECT_NEAR(commandedPos(*th, "stepper_y"), 60., 1e-6);
+    EXPECT_NEAR(es->stepper()->getCommandedPosition(), 8.5,
+                0.75 * es->stepper()->getStepDist());
+}
+
+#endif
 
 TEST(TetherBackend, PressureAdvanceSurvivesSetPositionAndLaterExtrusion)
 {
