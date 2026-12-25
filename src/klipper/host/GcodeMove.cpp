@@ -54,8 +54,19 @@ std::string fmtFixed(double v, int prec)
 
 } // namespace
 
-GCodeMove::GCodeMove(Printer* printer) : printer_(printer)
+GCodeMove::GCodeMove(Printer* printer, ConfigWrapper* config)
+    : printer_(printer)
 {
+    if (config) {
+        g0Rapid_ = config->getBoolOr("g0_rapid", false).value_or(false);
+        // rapid_velocity is a mm/s rate like max_velocity; unset means
+        // machine-maximum (the planner caps at the machine limits).
+        rapidVelocity_ =
+            config->getFloatOr("rapid_velocity", std::nullopt, 0.,
+                               std::nullopt)
+                .value_or(1e9);
+    }
+
     auto& gcode = dynamic_cast<GcodeDispatch&>(
         *printer_->lookupObject("gcode"));
 
@@ -87,7 +98,7 @@ GCodeMove::GCodeMove(Printer* printer) : printer_(printer)
                               },
                               false, std::nullopt);
     gcode.registerCommand("G0",
-                          [this](GcodeCommand& gcmd) { cmdG1(gcmd); },
+                          [this](GcodeCommand& gcmd) { cmdG0(gcmd); },
                           false, std::nullopt);
     gcode.registerCommand("M114",
                           [this](GcodeCommand& gcmd) { cmdM114(gcmd); },
@@ -309,6 +320,24 @@ void GCodeMove::cmdG1(GcodeCommand& gcmd)
 {
     consumeMoveParams(gcmd);
     moveWithTransform_(lastPosition_, speed_);
+}
+
+void GCodeMove::cmdG0(GcodeCommand& gcmd)
+{
+    if (!g0Rapid_) {
+        cmdG1(gcmd);
+        return;
+    }
+    // CNC rapid traverse: ignore the modal feedrate entirely, run at
+    // the configured rapid rate. An E word on a rapid line is a
+    // programming error in every CNC dialect — reject it loudly (and
+    // before mutating any state) instead of silently extruding during
+    // a traversal.
+    if (gcmd.params().find("E"))
+        throw CommandError(
+            "Extrusion during G0 rapid move is not supported");
+    consumeMoveParams(gcmd);
+    moveWithTransform_(lastPosition_, rapidVelocity_);
 }
 
 void GCodeMove::cmdArc(GcodeCommand& gcmd,
@@ -640,7 +669,8 @@ void registerGcodeMoveModule(ModuleRegistry& registry)
         [](ConfigWrapper& config) -> std::shared_ptr<PrinterObject> {
             // Upstream load_config(config) → GCodeMove(config); the
             // config wrapper carries the printer via getPrinter().
-            return std::make_shared<GCodeMove>(config.getPrinter());
+            return std::make_shared<GCodeMove>(config.getPrinter(),
+                                               &config);
         });
 }
 

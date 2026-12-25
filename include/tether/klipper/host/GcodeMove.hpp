@@ -40,7 +40,8 @@ class ToolHead;
 /// printer object by the `gcode_move` config module.
 class GCodeMove : public PrinterObject {
 public:
-    explicit GCodeMove(Printer* printer);
+    explicit GCodeMove(Printer* printer,
+                       ConfigWrapper* config = nullptr);
     ~GCodeMove() override = default;
 
     /// Upstream get_status(eventtime).
@@ -62,6 +63,22 @@ public:
     /// directly for each arc segment when using upstream-compatible
     /// chord rasterization.
     void cmdG1(GcodeCommand& gcmd);
+
+    /**
+     * @brief CNC rapid-motion extension (ticket #72).
+     *
+     * With `[gcode_move] g0_rapid: true`, G0 ignores the modal feedrate
+     * and the F word entirely and traverses at the configured rapid rate
+     * (`rapid_velocity`, mm/s — default: machine maximum, since the
+     * planner caps at the axis/velocity limits anyway). Extrusion is
+     * meaningless during a rapid; following CNC convention an E word on
+     * a rapid line is rejected. M220 feedrate override does not scale
+     * rapids — rapid override is a separate machine control.
+     *
+     * With `g0_rapid` unset/false (default) G0 remains an exact alias
+     * for G1, byte-compatible with upstream Klipper.
+     */
+    void cmdG0(GcodeCommand& gcmd);
 
     /**
      * @brief Native-arc extension used by gcode_arcs on backends with
@@ -143,6 +160,9 @@ private:
     double speed_ = 25.;
     double speedFactor_ = 1. / 60.;
     double extrudeFactor_ = 1.;
+    /// CNC rapid-motion configuration (ticket #72); both default off.
+    bool g0Rapid_ = false;
+    double rapidVelocity_ = 1e9;  // mm/s; sentinel large = machine max
     std::map<std::string, GcodeState> savedStates_;
     MoveTransform* moveTransform_ = nullptr;
     std::function<void(const Coord&, double)> moveWithTransform_;

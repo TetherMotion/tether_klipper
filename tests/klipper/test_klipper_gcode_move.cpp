@@ -145,6 +145,18 @@ std::string cartesianConfig(bool withExtruder = true)
     return cfg;
 }
 
+/// Cartesian config with CNC rapid-motion enabled (ticket #72).
+std::string rapidConfig()
+{
+    std::string cfg = cartesianConfig();
+    const std::string needle = "[gcode_move]\n";
+    const auto pos = cfg.find(needle);
+    if (pos != std::string::npos)
+        cfg.insert(pos + needle.size(),
+                   "g0_rapid = true\nrapid_velocity = 100\n");
+    return cfg;
+}
+
 struct GmFixture {
     explicit GmFixture(const std::string& config,
                        bool withExtruder = true)
@@ -311,6 +323,66 @@ TEST(GcodeMove, G0AliasesG1)
     f.ready();
     f.run("G0 X7");
     EXPECT_DOUBLE_EQ(f.gm_->lastPosition()[0], 7.);
+}
+
+TEST(GcodeMove, G0RapidTraversesAtRapidVelocity)
+{
+    GmFixture f(rapidConfig());
+    f.ready();
+    // printTime materializes one move behind in this port (the first
+    // move does not advance it at all), so every duration is measured
+    // from the print-time delta when the FOLLOWING move queues.
+    // m2 runs at the modal 10 mm/s feedrate, m3 is the rapid.
+    f.run("G1 X50 F600");              // m1: priming move
+    f.run("G1 X0 F600");               // m2: feedrate move
+    const double pt2 = f.toolhead_->printTime();
+    f.run("G0 X50");                   // m3: rapid move
+    const double pt3 = f.toolhead_->printTime();
+    f.run("G1 X0.1 F600");             // m4: materializes m3
+    const double pt4 = f.toolhead_->printTime();
+
+    const double feedDuration = pt3 - pt2;    // m2 duration
+    const double rapidDuration = pt4 - pt3;   // m3 duration
+    // 50 mm at 10 mm/s dominates accel: several seconds.
+    EXPECT_GT(feedDuration, 3.);
+    // 50 mm at 100 mm/s rapid with 1000 mm/s^2 accel: ~0.6 s.
+    EXPECT_LT(rapidDuration, 1.5);
+    EXPECT_GT(rapidDuration, 0.3);
+    EXPECT_LT(rapidDuration, feedDuration / 2.);
+    EXPECT_DOUBLE_EQ(f.gm_->lastPosition()[0], 0.1);
+}
+
+TEST(GcodeMove, G0RapidRejectsExtrusion)
+{
+    GmFixture f(rapidConfig());
+    f.ready();
+    f.out.clear();
+    const double eBefore = f.gm_->lastPosition().size() > 3
+                               ? f.gm_->lastPosition()[3]
+                               : 0.;
+    f.run("G0 X5 E1");
+    EXPECT_NE(f.out.find("Extrusion during G0 rapid move"),
+              std::string::npos);
+    // Rejected before any state mutation: neither X nor E moved.
+    EXPECT_DOUBLE_EQ(f.gm_->lastPosition()[0], 0.);
+    if (f.gm_->lastPosition().size() > 3)
+        EXPECT_DOUBLE_EQ(f.gm_->lastPosition()[3], eBefore);
+}
+
+TEST(GcodeMove, G0RapidOffKeepsFeedrateSemantics)
+{
+    // Without g0_rapid, G0 stays a byte-compatible G1 alias: the very
+    // same program must take the slow feedrate path.
+    GmFixture f(cartesianConfig());
+    f.ready();
+    f.run("G1 X50 F600");              // priming move
+    f.run("G0 X0 F600");               // measured move (G0 alias)
+    const double pt2 = f.toolhead_->printTime();
+    // printTime advances on backend window emission, which small moves
+    // never trigger — the trailing move must be substantial.
+    f.run("G1 X50 F600");
+    const double duration = f.toolhead_->printTime() - pt2;
+    EXPECT_GT(duration, 3.);
 }
 
 TEST(GcodeMove, CommandsGatedBeforeReady)
