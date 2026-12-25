@@ -623,6 +623,33 @@ public:
     int32_t generateSteps(StepperKinematics& sk, StepCompress& sc,
                           double genStepsTime) override
     {
+        // Inactive extruders (runtime switching): consume the window
+        // timeline without emitting steps. Their physical filament does
+        // not move while inactive, so nothing is lost; the cursor advance
+        // is required or window expiry would be blocked forever and
+        // reactivation would replay history.
+        if (geom_.isExtruder && owner_ &&
+            owner_->extruderBinding_ != srcId_) {
+            sk.lastFlushTime = genStepsTime;
+            if (!queue_)
+                return 0;
+            size_t idx = queue_->cursor(srcId_);
+            for (;;) {
+                const PlanWindow* w = queue_->at(idx);
+                if (!w)
+                    break;
+                if (w->endPrintTime <= genStepsTime) {
+                    sk.lastMoveTime = w->endPrintTime;
+                    ++idx;
+                } else {
+                    sk.lastMoveTime = genStepsTime;
+                    break;
+                }
+            }
+            queue_->setCursor(srcId_, idx);
+            queue_->expire();
+            return 0;
+        }
         if (useGlobalPa())
             return generatePaSteps(sk, sc, genStepsTime);
         if (useShaping())
@@ -1099,6 +1126,14 @@ private:
         const bool anyPieces = !path.pieces().empty();
         for (size_t b = 0; b < owner_.bindings_.size(); ++b) {
             auto& binding = *owner_.bindings_[b];
+            // Inactive extruders share the logical E geometry but must
+            // never generate motion: only the active extruder binding is
+            // credited with E-axis activity. Extruder switches happen
+            // drained, so no window ever straddles the active set.
+            if (binding.isExtruder && b != owner_.extruderBinding_) {
+                w.axisActive[b] = 0;
+                continue;
+            }
             StepGeom g;
             g.sk = binding.sk;
             std::memcpy(g.cartProj, binding.cartProj,
@@ -1262,25 +1297,67 @@ void TetherMotionBackend::bindKinematicSteppers(
         addBinding(s, false);
 }
 
-void TetherMotionBackend::bindExtruderStepper(host::MCUStepper* stepper)
+void TetherMotionBackend::activateExtruderStepper(
+    host::MCUStepper* stepper, double extrudePos)
 {
-    if (extruderBinding_ != SIZE_MAX) {
-        if (bindings_[extruderBinding_]->stepper == stepper)
-            return; // already bound
-        throw host::ConfigError(
-            "motion_executor=tether: runtime extruder switch is not "
-            "supported");
-    }
     if (!stepper)
         return; // no extruder stepper — E moves will be rejected
+
+    // Switching is a rest-state operation: upstream flushes step
+    // generation before ACTIVATE_EXTRUDER, and toolchange macros only
+    // ever activate while idle. Finalize any buffered lookahead
+    // transparently (motion is unchanged — only window boundaries move),
+    // then verify nothing remains in flight: rebasing the E coordinate
+    // with ungenerated windows outstanding would corrupt their absolute
+    // positions, so fail loudly rather than drop motion.
+    flush();
     if (windows_->size() != 0 || !executor_->drained())
         throw host::ConfigError(
-            "motion_executor=tether: extruder must be bound before "
-            "motion starts");
-    addBinding(stepper, true);
-    // Coupling is suppressed until the extruder binding exists. Force a
-    // refresh here: an unchanged PA snapshot must not leave the planner
-    // uncoupled merely because the last refresh predated the binding.
+            "motion_executor=tether: extruder activation requires "
+            "completed step generation (flushStepGeneration first)");
+
+    // Find or create the binding for this stepper. Late bindings must not
+    // replay history: their cursor starts past every window committed so
+    // far and their clock starts at the current print time. Since the
+    // machine is drained here, no motion exists in that span for anyone.
+    size_t idx = SIZE_MAX;
+    for (size_t b = 0; b < bindings_.size(); ++b)
+        if (bindings_[b]->isExtruder && bindings_[b]->stepper == stepper)
+            idx = b;
+    if (idx == SIZE_MAX) {
+        addBinding(stepper, true);
+        idx = bindings_.size() - 1;
+        auto& binding = *bindings_[idx];
+        const size_t srcId = idx; // binding order == source order
+        windows_->setCursor(srcId, windows_->size());
+        const double now = plannedPrintTime();
+        binding.sk->lastFlushTime = now;
+        binding.sk->lastMoveTime = now;
+    }
+
+    if (extruderBinding_ != idx) {
+        // Upstream set_extruder semantics: the logical E coordinate
+        // adopts the newly active extruder's own filament position.
+        // Machine E coordinates are continuous per extruder (G92 is a
+        // user-space offset in the gcode layer), so this is a pure
+        // at-rest rebase. The stepper's commandedPos invariant makes it
+        // exact: a stepper's commanded mm always equals its physical
+        // filament position, which never changed while inactive.
+        auto pos = executor_->position();
+        pos[3] = extrudePos;
+        executor_->setPosition(pos);
+        // Position-carrying artifacts of the previous extruder's logical
+        // chain are meaningless after the rebase. Everything is drained,
+        // so this drops no motion.
+        windows_->clear();
+        paSegments_.clear();
+        extruderBinding_ = idx;
+    }
+
+    // Coupling follows the ACTIVE extruder's configuration — the PA
+    // provider reads getExtruder() dynamically. Force a refresh: an
+    // unchanged snapshot must not leave the planner coupled to the
+    // previous extruder's model merely because the values coincide.
     refreshPaCoupling(true);
 }
 
@@ -1324,7 +1401,7 @@ void TetherMotionBackend::addBinding(host::MCUStepper* stepper, bool isExtruder)
     binding->source = std::make_unique<AxisStepSource>(
         this, windows_.get(), srcId, geom);
     binding->se->setStepSource(binding->source.get());
-    if (isExtruder)
+    if (isExtruder && extruderBinding_ == SIZE_MAX)
         extruderBinding_ = bindings_.size();
     bindings_.push_back(std::move(binding));
     if (std::getenv("HOMING_DEBUG"))

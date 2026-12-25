@@ -356,6 +356,39 @@ it through `MotionBackend::moveNurbs` / `MotionExecutor::moveNurbs`:
   quantization); regression tests use it to prove planned transformed
   arcs stay on the certified circle/mesh geometry.
 
+## Runtime extruder switching (issue #71 phase A)
+
+`ACTIVATE_EXTRUDER` works on the tether executor path with upstream
+`toolhead.set_extruder` semantics: the logical E axis adopts the newly
+active extruder's own filament position (`extrudePos`, continuous
+machine coordinates — G92 is a user-space offset layer in
+`GCodeMove::basePosition`, so machine E coordinates never rebase
+mid-motion). Implementation in
+`TetherMotionBackend::activateExtruderStepper`:
+
+- Every extruder stepper gets its own `AxisStepSource` binding; exactly
+  one is the active E-axis consumer. Inactive extruders consume the
+  window timeline WITHOUT emitting steps (idle-consume) — otherwise
+  window expiry would block forever and reactivation would replay
+  history.
+- Switching is a rest-state operation: buffered lookahead is finalized
+  transparently, and activation throws unless step generation has
+  completed (upstream `ACTIVATE_EXTRUDER` flushes step generation
+  first; toolchanges only ever happen while idle — mid-motion switches
+  are physically meaningless since two filaments share one melt zone).
+- Position continuity is invariant-based, not synced: a stepper's
+  commanded mm always equals its physical filament position, which
+  never changes while inactive, so rebasing logical E to the extruder's
+  `lastPosition` is exact.
+- Late-bound steppers (first activation mid-print) fast-forward their
+  window cursor and clock past the drained history.
+- PA coupling follows the ACTIVE extruder: `ToolHead::setExtruder`
+  updates the extra-axes bookkeeping BEFORE backend activation because
+  the PA provider reads `getExtruder()` dynamically; different per-
+  extruder PA configs take effect on the next move. Regression tests:
+  `RuntimeExtruderSwitchIsolatesAndRebases`,
+  `ExtruderSwitchAppliesActiveExtruderPressureAdvance`.
+
 ## Corner dynamics at interior C0 knots (issue #76)
 
 The bilinear bed mesh is genuinely tangent-discontinuous at cell

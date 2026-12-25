@@ -1756,6 +1756,181 @@ struct BedMeshGeometryFixture {
 
 } // namespace
 
+
+TEST(TetherBackend, RuntimeExtruderSwitchIsolatesAndRebases)
+{
+    // Runtime extruder switching (upstream ACTIVATE_EXTRUDER parity):
+    // two extruders with independent steppers. Switching routes the
+    // logical E axis to the newly active stepper at a rest boundary;
+    // the inactive stepper must not move while the other extrudes, and
+    // switching back must continue the first extruder's filament
+    // continuously from where it stopped.
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() +
+                "[extruder1]\n"
+                "heater_pin = mcu:PC17\n"
+                "sensor_type = test_sensor\n"
+                "min_temp = 0\n"
+                "max_temp = 300\n"
+                "control = watermark\n"
+                "min_extrude_temp = 0\n"
+                "nozzle_diameter = 0.4\n"
+                "filament_diameter = 1.75\n"
+                "step_pin = mcu:PC18\n"
+                "dir_pin = mcu:PC19\n"
+                "rotation_distance = 1.538\n"
+                "microsteps = 32\n"
+                "full_steps_per_rotation = 200\n");
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext0 = addTestExtruder(f);
+    ASSERT_NE(ext0, nullptr);
+    auto ext1Obj = f.printer->lookupObject("extruder1", nullptr);
+    auto* ext1 = dynamic_cast<PrinterExtruder*>(ext1Obj.get());
+    ASSERT_NE(ext1, nullptr);
+    ASSERT_NE(ext0->extruderStepper(), nullptr);
+    ASSERT_NE(ext1->extruderStepper(), nullptr);
+    auto* stepper0 = ext0->extruderStepper()->stepper();
+    auto* stepper1 = ext1->extruderStepper()->stepper();
+    ASSERT_NE(stepper0, nullptr);
+    ASSERT_NE(stepper1, nullptr);
+    // G1/G92 come from the gcode_move object — without loading it the
+    // dispatch swallows them as unknown commands.
+    ConfigWrapper rootCfg = f.section("printer");
+    f.printer->loadObject(rootCfg, "gcode_move");
+    const double tol0 = 2. * stepper0->getStepDist();
+    const double tol1 = 2. * stepper1->getStepDist();
+
+    f.homeAllAxes(*th);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+    auto* dispatch = dynamic_cast<GcodeDispatch*>(
+        f.printer->lookupObject("gcode", nullptr).get());
+    ASSERT_NE(dispatch, nullptr);
+    f.printer->sendEvent("klippy:ready");
+
+    const auto settle = [&]() {
+        th->flushStepGeneration();
+        mq->flushAllStepsSync();
+        f.pumpSteps();
+    };
+
+    // Extrude 5 mm on the first extruder.
+    ASSERT_NO_THROW(dispatch->processCommands({"G1 E5 F300"}, false));
+    settle();
+    EXPECT_NEAR(stepper0->getCommandedPosition(), 5., tol0);
+    EXPECT_NEAR(stepper1->getCommandedPosition(), 0., tol1);
+
+    // Switch to extruder1 and extrude 3 mm: the first extruder must not
+    // move at all, the second must produce exactly its own motion.
+    ASSERT_NO_THROW(dispatch->processCommands(
+        {"ACTIVATE_EXTRUDER EXTRUDER=extruder1"}, false));
+    EXPECT_EQ(th->getExtruder(), ext1);
+    ASSERT_NO_THROW(dispatch->processCommands({"G92 E0"}, false));
+    ASSERT_NO_THROW(dispatch->processCommands({"G1 E3 F300"}, false));
+    settle();
+    EXPECT_NEAR(stepper0->getCommandedPosition(), 5., tol0)
+        << "inactive extruder moved while extruder1 was active";
+    EXPECT_NEAR(stepper1->getCommandedPosition(), 3., tol1);
+
+    // Switch back: extruder0's filament continues from 5 mm — no jump,
+    // no replay. A further 2 mm extrusion lands at 7 mm total.
+    ASSERT_NO_THROW(dispatch->processCommands(
+        {"ACTIVATE_EXTRUDER EXTRUDER=extruder"}, false));
+    EXPECT_EQ(th->getExtruder(), ext0);
+    ASSERT_NO_THROW(dispatch->processCommands({"G92 E0"}, false));
+    ASSERT_NO_THROW(dispatch->processCommands({"G1 E2 F300"}, false));
+    settle();
+    EXPECT_NEAR(stepper0->getCommandedPosition(), 7., tol0)
+        << "reactivated extruder did not continue from its own position";
+    EXPECT_NEAR(stepper1->getCommandedPosition(), 3., tol1);
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, ExtruderSwitchAppliesActiveExtruderPressureAdvance)
+{
+    // PA coupling must follow the ACTIVE extruder: extruder has no PA
+    // configured, extruder1 carries pressure_advance. Cross-window PA
+    // segments only appear when the coupled extruder's axis moves.
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() +
+                "[extruder1]\n"
+                "heater_pin = mcu:PC17\n"
+                "sensor_type = test_sensor\n"
+                "min_temp = 0\n"
+                "max_temp = 300\n"
+                "control = watermark\n"
+                "min_extrude_temp = 0\n"
+                "nozzle_diameter = 0.4\n"
+                "filament_diameter = 1.75\n"
+                "step_pin = mcu:PC18\n"
+                "dir_pin = mcu:PC19\n"
+                "rotation_distance = 1.538\n"
+                "microsteps = 32\n"
+                "full_steps_per_rotation = 200\n"
+                "pressure_advance = 0.05\n"
+                "pressure_advance_smooth_time = 0.02\n");
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext0 = addTestExtruder(f);
+    ASSERT_NE(ext0, nullptr);
+    auto* ext1 = dynamic_cast<PrinterExtruder*>(
+        f.printer->lookupObject("extruder1", nullptr).get());
+    ASSERT_NE(ext1, nullptr);
+    ext0->extruderStepper()->handleConnect();
+    ext1->extruderStepper()->handleConnect();
+    auto* backend = dynamic_cast<motion::TetherMotionBackend*>(
+        th->motionBackend());
+    ASSERT_NE(backend, nullptr);
+    ConfigWrapper rootCfg = f.section("printer");
+    f.printer->loadObject(rootCfg, "gcode_move");
+
+    f.homeAllAxes(*th);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+    auto* dispatch = dynamic_cast<GcodeDispatch*>(
+        f.printer->lookupObject("gcode", nullptr).get());
+    ASSERT_NE(dispatch, nullptr);
+    f.printer->sendEvent("klippy:ready");
+
+    const auto settle = [&]() {
+        th->flushStepGeneration();
+        mq->flushAllStepsSync();
+        f.pumpSteps();
+    };
+
+    // PA segments are appended at window emission and expire as step
+    // generation consumes them, so capture right after the planning
+    // flush — before generation runs.
+    const auto planMoveAndCountSegments = [&](const char* cmd) -> size_t {
+        dispatch->processCommands({cmd}, false);
+        th->flushStepGeneration();
+        const size_t segs = backend->pendingPaSegments();
+        mq->flushAllStepsSync();
+        f.pumpSteps();
+        return segs;
+    };
+
+    // Printing move with the PA-free extruder: no PA profile segments.
+    EXPECT_EQ(planMoveAndCountSegments("G1 X10 E2 F600"), 0u);
+
+    // Switch to the PA-carrying extruder: the same move shape now builds
+    // the cross-window PA profile.
+    ASSERT_NO_THROW(dispatch->processCommands(
+        {"ACTIVATE_EXTRUDER EXTRUDER=extruder1"}, false));
+    ASSERT_NO_THROW(dispatch->processCommands({"G92 E0"}, false));
+EXPECT_GT(planMoveAndCountSegments("G1 X20 E2 F600"), 0u)
+        << "PA coupling did not follow the activated extruder";
+
+    // And back: coupling disengages with the PA-free extruder active.
+    ASSERT_NO_THROW(dispatch->processCommands(
+        {"ACTIVATE_EXTRUDER EXTRUDER=extruder"}, false));
+    ASSERT_NO_THROW(dispatch->processCommands({"G92 E0"}, false));
+    EXPECT_EQ(planMoveAndCountSegments("G1 X30 E2 F600"), 0u)
+        << "PA coupling did not disengage after switching back";
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
 TEST(TetherBackendTransformedGeometry, LineCompilesToExactPiecewiseQuadratic)
 {
     BedMeshGeometryFixture fx;

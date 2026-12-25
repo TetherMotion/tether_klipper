@@ -188,7 +188,24 @@ public:
      * Pass nullptr to leave E unbound (DummyExtruder / no [extruder]).
      * May only be called while no motion is buffered.
      */
-    void bindExtruderStepper(host::MCUStepper* stepper);
+    /**
+     * @brief Activate an extruder stepper for subsequent E motion.
+     *
+     * Upstream toolhead.set_extruder semantics: the logical E coordinate
+     * adopts the newly active extruder's own filament position
+     * (extrudePos, in continuous machine coordinates). First activation
+     * binds the stepper; later activations switch E-axis routing at the
+     * current rest state. Inactive extruder steppers keep consuming the
+     * window timeline without emitting steps, so reactivation never
+     * replays history.
+     *
+     * This is a rest-state operation: buffered lookahead is finalized
+     * transparently, and activation throws ConfigError unless step
+     * generation has completed (upstream ACTIVATE_EXTRUDER flushes step
+     * generation first — toolchanges only ever happen while idle).
+     */
+    void activateExtruderStepper(host::MCUStepper* stepper,
+                                 double extrudePos);
 
     /// Install the live PA provider (called by ToolHead).
     void setPaProvider(PaProvider provider) { paProvider_ = std::move(provider); }

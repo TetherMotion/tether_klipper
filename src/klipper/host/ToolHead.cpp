@@ -975,6 +975,14 @@ void ToolHead::buildExtraAxesStatus()
 
 void ToolHead::setExtruder(ExtraAxisHandler* extruder, double extrudePos)
 {
+    // XXX - upstream notes this should use add_extra_axis. Update the
+    // active-extruder bookkeeping BEFORE backend activation: the PA
+    // provider reads getExtruder() dynamically, so coupling refresh
+    // during activation must already observe the new extruder.
+    if (!extraAxes_.empty())
+        extraAxes_[0] = extruder;
+    else
+        extraAxes_.push_back(extruder);
     if (backend_) {
         auto* pe = dynamic_cast<PrinterExtruder*>(extruder);
         if (!pe || !pe->extruderStepper() || !pe->extruderStepper()->stepper())
@@ -984,7 +992,8 @@ void ToolHead::setExtruder(ExtraAxisHandler* extruder, double extrudePos)
         auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
             backend_.get());
         if (tb) {
-            tb->bindExtruderStepper(pe->extruderStepper()->stepper());
+            tb->activateExtruderStepper(pe->extruderStepper()->stepper(),
+                                        extrudePos);
             const auto [eVel, eAccel] = extruderLimits(
                 extruder, maxVelocity_, maxAccel_);
             tb->setBaseLimits(
@@ -994,11 +1003,6 @@ void ToolHead::setExtruder(ExtraAxisHandler* extruder, double extrudePos)
                                    maxSnap_));
         }
     }
-    // XXX - upstream notes this should use add_extra_axis
-    if (!extraAxes_.empty())
-        extraAxes_[0] = extruder;
-    else
-        extraAxes_.push_back(extruder);
     if (commandedPos_.size() > 3)
         commandedPos_[3] = extrudePos;
     buildExtraAxesStatus();
