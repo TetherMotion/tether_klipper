@@ -1,6 +1,8 @@
 #include "tether/klipper/motion/StepCompress.hpp"
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -211,6 +213,11 @@ int StepCompress::checkLine(const StepMove& move) const
         return 0;
     if (!move.count || (!move.interval && !move.add && move.count > 1)
         || move.interval >= 0x80000000u) {
+        if (std::getenv("HOMING_DEBUG"))
+            std::fprintf(stderr,
+                         "[stepcompress] invalid seq count=%u interval=%u add=%d qp=%zu qn=%zu lastClock=%llu\n",
+                         move.count, move.interval, move.add, queuePos_,
+                         queueNext_, (unsigned long long)lastStepClock_);
         throw std::runtime_error("stepcompress: invalid sequence");
     }
     uint32_t interval = move.interval;
@@ -378,6 +385,23 @@ int StepCompress::queueAppend()
         if (ret)
             return ret;
     }
+
+    // Continuous trajectories can reverse exactly on a step boundary.
+    // Integer-clock quantization then places the entry/exit steps on the
+    // same MCU tick, which queue_step cannot encode (interval=0). Perturb
+    // near-ties by one output clock; this is bounded adapter quantization,
+    // not a trajectory change. Large backwards jumps remain errors.
+    if (queueNext_ > queuePos_) {
+        const uint32_t prev32 = queue_[queueNext_ - 1].clock32;
+        const uint32_t cur32 = static_cast<uint32_t>(nextStepClock_);
+        const int32_t delta = static_cast<int32_t>(cur32 - prev32);
+        if (delta <= 0 && delta > -1024)
+            nextStepClock_ += static_cast<uint64_t>(1 - delta);
+    } else if (nextStepClock_ <= lastStepClock_ &&
+               lastStepClock_ - nextStepClock_ < 1024) {
+        nextStepClock_ = lastStepClock_ + 1;
+    }
+
     if (nextStepClock_ >= lastStepClock_ + kClockDiffMax)
         return queueAppendFar();
     if (queueNext_ >= queue_.size())

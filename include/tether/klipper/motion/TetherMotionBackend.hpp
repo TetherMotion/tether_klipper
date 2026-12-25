@@ -50,6 +50,52 @@
 
 namespace tether::klipper::motion {
 
+/// Move-local arc synchronization metadata. The generic NURBS backend
+/// geometry cannot represent a true circular helix (or angle-linear E
+/// extrusion) as a finite rational curve. The executor therefore plans
+/// the rational approximation but annotates each native arc with its
+/// exact center/sweep so the application-side position function can
+/// evaluate out-of-plane coordinates linearly in the actual circular
+/// angle. In ExactPath executor windows piece index == input move index.
+struct TetherBackendMoveMeta {
+    bool isArc = false;
+    MotionPlanner::Vec<4, double> start{};
+    MotionPlanner::Vec<4, double> end{};
+    MotionPlanner::Vec<4, double> center{};
+    size_t axis1 = 0;
+    size_t axis2 = 1;
+    double radius = 0.;
+    double startAngle = 0.;
+    double sweep = 0.;
+};
+
+/// Exact application-side evaluation facade for one MotionPlan window.
+/// Positions and velocities match the raw plan except inside annotated
+/// arcs, where out-of-plane coordinates are resynchronized exactly to
+/// circular angle (and derivatives thereof for velocity).
+class TetherBackendSyncedPlan {
+public:
+    using Plan = MotionPlanner::MotionPlan<4, double>;
+    using Vec4 = MotionPlanner::Vec<4, double>;
+
+    TetherBackendSyncedPlan(std::shared_ptr<Plan> plan,
+                            std::vector<TetherBackendMoveMeta> moves);
+
+    Vec4 positionAt(double t) const;
+    Vec4 velocityAt(double t) const;
+    const Plan& rawPlan() const { return *plan_; }
+    const std::shared_ptr<Plan>& planPtr() const { return plan_; }
+    bool hasArcSync() const { return hasArcSync_; }
+
+private:
+    const TetherBackendMoveMeta* arcAt(size_t piece) const;
+
+    std::shared_ptr<Plan> plan_;
+    std::vector<TetherBackendMoveMeta> moves_;
+    bool valid_ = false;
+    bool hasArcSync_ = false;
+};
+
 class TetherMotionBackend final : public IMotionBackend {
 public:
     using Plan = MotionPlanner::MotionPlan<4, double>;
@@ -83,6 +129,20 @@ public:
         double bufferTimeHighSec = 1.0;
         /// Modal feed before any explicit feed (mm/min).
         double defaultFeedMmPerMin = 3000.;
+        /// Corner contract for unblended exact-path junctions. The
+        /// CNC-correct default is ExactStop; JunctionDeviation is retained
+        /// only as an explicit Klipper compatibility mode.
+        MotionPlanner::CornerVelocityMode cornerVelocityMode =
+            MotionPlanner::CornerVelocityMode::ExactStop;
+        /// Deviation used by the optional JunctionDeviation compatibility
+        /// corner-speed heuristic (mm).
+        double junctionDeviation = 0.;
+        /// Certified geometric corner-blend tolerance (mm). Positive values
+        /// realize cornering as actual tangent-continuous geometry instead
+        /// of Klipper's unrounded velocity heuristic. Windows containing
+        /// native arcs temporarily use ExactPath because move-local arc
+        /// synchronization requires the one-piece-per-move invariant.
+        double blendTolerance = 0.;
     };
 
     /// One extrusion-active window's contribution to the backend-wide
@@ -105,7 +165,8 @@ public:
         double eStart = 0.;    ///< exact nominal E at startPrintTime
         double eEnd = 0.;      ///< exact nominal E at endPrintTime
         std::vector<float> qE; ///< qualified E velocity samples (mm/s)
-        std::shared_ptr<Plan> plan; ///< exact in-window nominal positions
+        std::shared_ptr<Plan> plan; ///< exact raw in-window plan
+        std::shared_ptr<TetherBackendSyncedPlan> positions; ///< arc-synced nominal positions
     };
 
     TetherMotionBackend();
@@ -153,6 +214,23 @@ public:
     void wipePendingMotion() override;
     void reset() override;
 
+    /**
+     * @brief Register a callback for the end of the newest buffered move.
+     *
+     * This is the backend analogue of upstream Move::timing_callbacks.
+     * If no move is buffered the callback is invoked immediately with the
+     * end print time of already emitted motion. Otherwise it is invoked
+     * when the containing window is planned, with the exact print time at
+     * that move's path-piece boundary. In particular, registering an
+     * output-pin event does not force a rest-to-rest window flush.
+     */
+    void registerMoveCallback(std::function<void(double)> callback);
+
+    /// Update the corner contract for subsequently planned windows.
+    void setCornerVelocityConfig(
+        MotionPlanner::CornerVelocityMode mode, double junctionDeviation,
+        double blendTolerance);
+
     // -- Inspection ----------------------------------------------------
 
     /// Number of plan windows currently queued for step generation.
@@ -191,7 +269,23 @@ private:
 
     std::deque<PaSegment> paSegments_; ///< cross-window PA profile
 
+    /// Metadata parallel to the executor's pending-move list. Moves are
+    /// transferred to planningMoveMeta_ only for the synchronous duration
+    /// of executor_->flush(), allowing PlanSink to attach them to the
+    /// emitted window without changing the generic executor interface.
+    std::vector<TetherBackendMoveMeta> pendingMoveMeta_;
+    std::vector<TetherBackendMoveMeta> planningMoveMeta_;
+    /// Move-end callbacks parallel to the metadata vectors (outer index
+    /// is input move/path piece; inner vector preserves registration order).
+    std::vector<std::vector<std::function<void(double)>>> pendingMoveCallbacks_;
+    std::vector<std::vector<std::function<void(double)>>> planningMoveCallbacks_;
+    /// Crude queued-motion time estimate parallel to pendingMoveMeta_.
+    /// Rolling flushes consume only their emitted prefix; retaining the
+    /// unemitted tail's estimate keeps the lazy high-water mark honest.
+    std::vector<double> pendingMoveEstSec_;
+
     void refreshPaCoupling(bool force = false);
+    void flushRolling();
     void addBinding(host::MCUStepper* stepper, bool isExtruder);
 };
 

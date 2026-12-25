@@ -19,6 +19,7 @@
 #include "tether/klipper/motion/LookAheadQueue.hpp"
 #include "tether/klipper/motion/Move.hpp"
 #include "tether/klipper/motion/TrapQ.hpp"
+#include "tether/motion_planner/PathAdapter.hpp"
 
 namespace tether::klipper::motion {
 class MotionQueuing;
@@ -289,6 +290,11 @@ private:
     bool canPause_ = true;
 
     double maxVelocity_ = 0., maxAccel_ = 0.;
+    double maxZVelocity_ = 0., maxZAccel_ = 0.;
+    MotionPlanner::CornerVelocityMode pathCornerMode_ =
+        MotionPlanner::CornerVelocityMode::ExactStop;
+    double pathBlendTolerance_ = 0.;
+    bool pathBlendToleranceAuto_ = true;
     double minCruiseRatio_ = 0.5, squareCornerVelocity_ = 5.;
     double junctionDeviation_ = 0., mcrPseudoAccel_ = 0.;
     double checkStallTime_ = 0.;

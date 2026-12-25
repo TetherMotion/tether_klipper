@@ -153,6 +153,31 @@ TEST(StepCompressUnit, AcceleratingStepsUseNonzeroAdd)
     EXPECT_TRUE(sawAdd);
 }
 
+TEST(StepCompressUnit, QuantizedDuplicateStepClocksAreStrictlyOrdered)
+{
+    Fixture f;
+    f.setTime();
+    // A continuous turning point exactly on a step boundary can quantize
+    // the entry/exit steps onto the same MCU tick. The output adapter
+    // perturbs that tie by one tick rather than emitting an unencodable
+    // zero queue_step interval.
+    ASSERT_EQ(f.sc.append(0, 0., 0.001), 0);
+    ASSERT_EQ(f.sc.append(0, 0., 0.001), 0);
+    ASSERT_EQ(f.sc.append(0, 0., 0.002), 0);
+    ASSERT_NO_THROW(f.sc.flush(UINT64_MAX));
+
+    bool sawQueueStep = false;
+    for (const auto& m : f.mq) {
+        if (m.msgid != kQueueStepMsgid)
+            continue;
+        sawQueueStep = true;
+        ASSERT_GE(m.params.size(), 4u);
+        if (m.params[2] > 1)
+            EXPECT_NE(m.params[1], 0);
+    }
+    EXPECT_TRUE(sawQueueStep);
+}
+
 TEST(StepCompressUnit, ResetFlushesPendingSteps)
 {
     Fixture f;

@@ -436,4 +436,37 @@ TEST(InputShaperMaster, CommandErrors)
                  CommandError);
 }
 
+TEST(InputShaperMaster, TetherExecutorRejectsEnabledShaper)
+{
+    std::string cfg = baseConfig(
+        "[input_shaper]\n"
+        "shaper_type = mzv\n"
+        "shaper_freq_x = 50\n"
+        "shaper_freq_y = 50\n"
+        "damping_ratio_x = 0.1\n"
+        "damping_ratio_y = 0.1\n");
+    const std::string needle = "kinematics = cartesian\n";
+    const auto pos = cfg.find(needle);
+    ASSERT_NE(pos, std::string::npos);
+    cfg.insert(pos + needle.size(), "motion_executor = tether\n");
+
+    IsFixture f(cfg);
+    EXPECT_THROW(f.connect(), ConfigError);
+}
+
+TEST(InputShaperMaster, TetherExecutorRejectsRuntimeShaperActivation)
+{
+    std::string cfg = baseConfig("[input_shaper]\n");
+    const std::string needle = "kinematics = cartesian\n";
+    const auto pos = cfg.find(needle);
+    ASSERT_NE(pos, std::string::npos);
+    cfg.insert(pos + needle.size(), "motion_executor = tether\n");
+
+    IsFixture f(cfg);
+    ASSERT_NO_THROW(f.connect());
+    EXPECT_THROW(f.gcodeDispatch()->processCommands(
+                     {"SET_INPUT_SHAPER SHAPER_FREQ_X=50"}, false),
+                 CommandError);
+}
+
 } // namespace

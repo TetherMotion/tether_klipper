@@ -21,6 +21,7 @@
 #include "tether/klipper/host/ModuleRegistry.hpp"
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/motion/MotionBackend.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
 
 namespace tether::klipper::host {
@@ -38,6 +39,13 @@ std::string toLower(std::string s)
         c = static_cast<char>(
             std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+bool tetherBackendActive(const ToolHead* th)
+{
+    return th && th->motionBackend() &&
+           th->motionBackend()->kind() ==
+               motion::MotionBackendKind::TetherKernel;
 }
 
 std::string asStatusString(const StatusValue& v)
@@ -277,6 +285,19 @@ void InputShaper::connect()
     if (!th)
         throw ConfigError("toolhead object has unexpected type");
     toolhead_ = th;
+    // The shaper implementation is a convolution over the legacy trapq
+    // move list. On the executor backend there is no such move list;
+    // wrapping the steppers therefore silently bypasses shaping instead
+    // of shaping the actual trajectory. Fail loudly until a
+    // trajectory-domain implementation exists.
+    if (tetherBackendActive(th)) {
+        for (const auto& shaper : shapers_) {
+            if (shaper.isEnabled())
+                throw ConfigError(
+                    "[input_shaper] is not supported with "
+                    "motion_executor=tether");
+        }
+    }
     // Upstream lookup_object('dual_carriage', None): dual_carriage
     // exists in master (IDEXModes/GenericCartesianKinematics), so this
     // check is live — any enabled shaper section is a config error.
@@ -401,6 +422,10 @@ void InputShaper::enableShaping()
 void InputShaper::cmdSetInputShaper(GcodeCommand& gcmd)
 {
     if (!gcmd.params().empty()) {
+        if (tetherBackendActive(toolhead_))
+            gcmdError(gcmd,
+                      "input shaping is not supported with "
+                      "motion_executor=tether");
         for (auto& shaper : shapers_)
             shaper.update(gcmd);
         updateInputShaping(/*throwCommandError=*/true);

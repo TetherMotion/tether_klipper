@@ -11,6 +11,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include <memory>
 #include <optional>
 #include <string>
@@ -37,6 +39,7 @@
 #include "tether/klipper/motion/MotionTranslator.hpp"
 #include "tether/klipper/motion/TetherMotionBackend.hpp"
 #include "tether/klipper/transport/LoopbackTransport.hpp"
+#include "tether/motion_planner/executor/MotionExecutor.hpp"
 
 using namespace tether::klipper;
 using namespace tether::klipper::host;
@@ -404,6 +407,327 @@ TEST(TetherBackend, MultiMoveSequenceTracksPosition)
     EXPECT_NEAR(commandedPos(*th, "stepper_z"), 5., 1e-6);
 }
 
+TEST(TetherBackend, ConfigurableCornerModeChangesExactPathCornering)
+{
+    const auto runCornerSequence = [](const std::string& mode) {
+        TbFixture f(cartesianConfig(
+            "motion_executor = tether\n"
+            "square_corner_velocity = 50\n"
+            "path_corner_mode = " + mode + "\n"));
+        auto th = f.makeToolHead();
+        f.homeAllAxes(*th);
+
+        // Prime normal scheduling, then queue both perpendicular legs in
+        // one exact-path window so the corner contract — not a semantic
+        // flush — determines the corner velocity.
+        th->move({0.01, 0., 0., 0.}, 10.);
+        th->flushStepGeneration();
+        testMotionQueuing(f)->flushAllStepsSync();
+        const double t0 = th->printTime();
+        th->move({20., 0., 0., 0.}, 50.);
+        th->move({20., 20., 0., 0.}, 50.);
+        th->flushStepGeneration();
+        return th->printTime() - t0;
+    };
+
+    const double exactStopDuration = runCornerSequence("exact_stop");
+    const double junctionDuration =
+        runCornerSequence("junction_deviation");
+
+    // ExactStop must physically brake the 90° corner to zero vector
+    // velocity. The Klipper compatibility heuristic may carry the
+    // configured square-corner velocity through it and is therefore
+    // measurably shorter (while still being an explicitly opt-in
+    // approximation, not the CNC-safe default).
+    EXPECT_GT(exactStopDuration, junctionDuration * 1.02)
+        << "exact=" << exactStopDuration << " junction=" << junctionDuration;
+}
+
+TEST(TetherBackend, InvalidCornerModeRejected)
+{
+    TbFixture f(cartesianConfig(
+        "motion_executor = tether\n"
+        "path_corner_mode = definitely_not_a_mode\n"));
+    EXPECT_THROW(f.makeToolHead(), ConfigError);
+}
+
+TEST(TetherBackend, ExtrusionDoesNotSlowSpatialFeedrate)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection("max_extrude_cross_section = 3\n"));
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    f.homeAllAxes(*th);
+
+    // Prime the normal queuing state so the two measured moves have the
+    // same scheduling constant (if any), then compare two geometrically
+    // identical 1 mm X moves: the second additionally extrudes 1 mm.
+    th->move({0.01, 0., 0., 0.}, 10.);
+    th->flushStepGeneration();
+    testMotionQueuing(f)->flushAllStepsSync();
+
+    const double t0 = th->printTime();
+    th->move({1.01, 0., 0., 0.}, 1.);
+    th->flushStepGeneration();
+    testMotionQueuing(f)->flushAllStepsSync();
+    const double plainDur = th->printTime() - t0;
+
+    const double t1 = th->printTime();
+    th->move({2.01, 0., 0., 1.}, 1.);
+    th->flushStepGeneration();
+    testMotionQueuing(f)->flushAllStepsSync();
+    const double extrudingDur = th->printTime() - t1;
+
+    // Klipper F is spatial XYZ surface feed; E is slaved to that motion.
+    // Treating E as a fourth Euclidean feed dimension made this move
+    // sqrt(2)x longer instead.
+    EXPECT_NEAR(extrudingDur, plainDur, 0.04 * plainDur)
+        << "plain=" << plainDur << " extruding=" << extrudingDur;
+}
+
+TEST(TetherBackend, DiagonalMoveUsesSpatialResultantAcceleration)
+{
+    const auto measure = [](const std::vector<double>& target) {
+        std::string cfg = cartesianConfig("motion_executor = tether\n");
+        const std::string needle = "max_accel = 1000\n";
+        const auto pos = cfg.find(needle);
+        EXPECT_NE(pos, std::string::npos);
+        cfg.replace(pos, needle.size(), "max_accel = 10\n");
+        const std::string zNeedle = "max_z_accel = 100\n";
+        const auto zPos = cfg.find(zNeedle);
+        EXPECT_NE(zPos, std::string::npos);
+        cfg.replace(zPos, zNeedle.size(), "max_z_accel = 10\n");
+
+        // Use an identical fresh scheduling state for both directions.
+        // Reusing one toolhead conflates the move duration with the
+        // NeedPrime re-anchor offset left by the preceding flush.
+        TbFixture f(cfg);
+        auto th = f.makeToolHead();
+        f.homeAllAxes(*th);
+        th->move({0.01, 0., 0., 0.}, 100.);
+        th->flushStepGeneration();
+        testMotionQueuing(f)->flushAllStepsSync();
+
+        const double t0 = th->printTime();
+        th->move(target, 100.);
+        th->flushStepGeneration();
+        testMotionQueuing(f)->flushAllStepsSync();
+        return th->printTime() - t0;
+    };
+
+    // Two short rest-to-rest moves with the same 10 mm spatial length.
+    // They are acceleration dominated, so treating max_accel as independent
+    // per-axis authority would make the diagonal sqrt(2) times faster.
+    const double xDuration = measure({10.01, 0., 0., 0.});
+    const double invSqrt2 = 1. / std::sqrt(2.);
+    const double diagonalDuration = measure(
+        {0.01 + 10. * invSqrt2, 10. * invSqrt2, 0., 0.});
+
+    EXPECT_NEAR(diagonalDuration, xDuration, 0.06 * xDuration)
+        << "x=" << xDuration << " diagonal=" << diagonalDuration;
+}
+
+TEST(TetherBackend, ZAxisAccelerationLimitIsEnforcedByExecutor)
+{
+    std::string cfg = cartesianConfig("motion_executor = tether\n");
+    const std::string needle = "max_z_accel = 100\n";
+    const auto pos = cfg.find(needle);
+    ASSERT_NE(pos, std::string::npos);
+    cfg.replace(pos, needle.size(), "max_z_accel = 10\n");
+
+    TbFixture f(cfg);
+    auto th = f.makeToolHead();
+    f.homeAllAxes(*th);
+
+    th->move({0., 0., 0.01, 0.}, 10.);
+    th->flushStepGeneration();
+    testMotionQueuing(f)->flushAllStepsSync();
+
+    const double t0 = th->printTime();
+    th->move({0., 0., 5., 0.}, 10.);
+    th->flushStepGeneration();
+    testMotionQueuing(f)->flushAllStepsSync();
+    const double dur = th->printTime() - t0;
+
+    // A 5 mm Z move at 10 mm/s with 10 mm/s² acceleration is a triangular
+    // profile of about 1.41 s. If Z incorrectly inherits max_accel=1000
+    // the same move takes only about half a second.
+    EXPECT_GT(dur, 1.15);
+}
+
+TEST(TetherBackend, ExtrudingArcSynchronizesEWithCircularAngle)
+{
+    using ::MotionPlanner::ArcPlane;
+    using ::MotionPlanner::MotionPlan;
+    using ::MotionPlanner::Vec;
+    using tether::motion::executor::IPlanSink;
+    using tether::motion::executor::MotionExecutor;
+
+    struct CaptureSink final : IPlanSink<4, double> {
+        std::vector<MotionPlan<4, double>> plans;
+        void onPlan(MotionPlan<4, double> plan,
+                    double /*startTimeSec*/) override
+        {
+            plans.push_back(std::move(plan));
+        }
+    };
+
+    CaptureSink sink;
+    MotionExecutor<4, double> executor(sink);
+    const Vec<4, double> start{60., 30., 0., 0.};
+    const Vec<4, double> end{0., 30., 1., 5.};
+    const Vec<4, double> center{30., 30., 0., 0.};
+    executor.setPosition(start);
+    executor.moveArc(end, center, ArcPlane::XY, false, 1800.);
+    executor.flush();
+    ASSERT_EQ(sink.plans.size(), 1u);
+    auto rawPlan = std::make_shared<MotionPlan<4, double>>(
+        std::move(sink.plans.front()));
+
+    constexpr double pi = 3.14159265358979323846;
+    TetherBackendMoveMeta meta;
+    meta.isArc = true;
+    meta.start = start;
+    meta.end = end;
+    meta.center = center;
+    meta.axis1 = 0;
+    meta.axis2 = 1;
+    meta.radius = 30.;
+    meta.startAngle = 0.;
+    meta.sweep = pi;
+    TetherBackendSyncedPlan synced(rawPlan, {meta});
+    ASSERT_TRUE(synced.hasArcSync());
+
+    // The uncorrected rational arc interpolates the E control ordinate
+    // over control-point index, not angle. Keep this sentinel so the
+    // regression cannot pass merely because the defect disappeared from
+    // the input curve representation.
+    double maxRawError = 0.;
+    for (double fracT = 0.05; fracT < 1.; fracT += 0.05) {
+        const double t = rawPlan->totalDuration() * fracT;
+        const auto raw = rawPlan->positionAt(t);
+        const double angle = std::atan2(raw[1] - 30., raw[0] - 30.);
+        if (angle > 0.01 && angle < pi - 0.01)
+            maxRawError = std::max(maxRawError,
+                                   std::abs(raw[3] - 5. * angle / pi));
+    }
+    EXPECT_GT(maxRawError, 0.02);
+
+    for (double fracT = 0.02; fracT < 1.; fracT += 0.02) {
+        const double t = rawPlan->totalDuration() * fracT;
+        const auto pos = synced.positionAt(t);
+        const double angle = std::atan2(pos[1] - 30., pos[0] - 30.);
+        if (angle < 0.01 || angle > pi - 0.01)
+            continue;
+        const double frac = angle / pi;
+        EXPECT_NEAR(pos[3], 5. * frac, 1e-9)
+            << "t=" << t << " x=" << pos[0] << " y=" << pos[1]
+            << " angle=" << angle;
+        EXPECT_NEAR(pos[2], frac, 1e-9)
+            << "helical Z is not angle-linear at t=" << t;
+    }
+    EXPECT_NEAR(synced.positionAt(rawPlan->totalDuration())[3], 5., 1e-9);
+    EXPECT_NEAR(synced.positionAt(rawPlan->totalDuration())[2], 1., 1e-9);
+}
+
+TEST(TetherBackend, ExactPathWindowKeepsOnePiecePerQueuedMove)
+{
+    using tether::motion::executor::IPlanSink;
+    using tether::motion::executor::MotionExecutor;
+    using ::MotionPlanner::ArcPlane;
+    using ::MotionPlanner::MotionPlan;
+    using ::MotionPlanner::Vec;
+
+    struct CaptureSink final : IPlanSink<4, double> {
+        std::vector<MotionPlan<4, double>> plans;
+        void onPlan(MotionPlan<4, double> plan,
+                    double /*startTimeSec*/) override
+        {
+            plans.push_back(std::move(plan));
+        }
+    };
+
+    CaptureSink sink;
+    MotionExecutor<4, double>::Config cfg;
+    cfg.plan.blendTolerance = 0.;
+    MotionExecutor<4, double> executor(sink, cfg);
+    executor.move(Vec<4, double>{10., 0., 0., 0.}, 1800.);
+    executor.moveArc(Vec<4, double>{10., 10., 0., 1.},
+                     Vec<4, double>{10., 5., 0., 0.},
+                     ArcPlane::XY, false, 1800.);
+    executor.flush();
+    ASSERT_EQ(sink.plans.size(), 1u);
+    // TetherBackendSyncedPlan relies on this ExactPath invariant to map
+    // move-local arc metadata onto path pieces.
+    EXPECT_EQ(sink.plans.front().numSegments(), 2u);
+}
+
+TEST(TetherBackend, RollingLazyFlushKeepsTailPendingAndCallbacksAligned)
+{
+    TetherMotionBackend::Config cfg;
+    cfg.bufferTimeHighSec = 2.9;
+    cfg.blendTolerance = 0.;
+    cfg.limits.axis = MotionPlanner::AxisLimits<4>(300., 3000.);
+    cfg.limits.path = MotionPlanner::PathLimits<double>{300., 3000.};
+    TetherMotionBackend backend(cfg);
+    backend.setPrintTimeAnchor(100.);
+
+    std::vector<double> callbackTimes;
+    backend.move({10., 0., 0., 0.}, 600.);
+    backend.registerMoveCallback(
+        [&](double printTime) { callbackTimes.push_back(printTime); });
+    backend.move({20., 0., 0., 0.}, 600.);
+    backend.registerMoveCallback(
+        [&](double printTime) { callbackTimes.push_back(printTime); });
+    EXPECT_EQ(backend.pendingWindows(), 0u);
+
+    // The third 1-second move crosses the lazy buffered-time threshold.
+    // Rolling lookahead emits only the safe prefix and retains the last
+    // move as the uncommitted braking/replanning tail.
+    backend.move({30., 0., 0., 0.}, 600.);
+    backend.registerMoveCallback(
+        [&](double printTime) { callbackTimes.push_back(printTime); });
+
+    EXPECT_EQ(backend.pendingWindows(), 1u);
+    EXPECT_FALSE(backend.drained());
+    EXPECT_EQ(callbackTimes.size(), 2u);
+
+    backend.flush();
+    EXPECT_TRUE(backend.drained());
+    ASSERT_EQ(callbackTimes.size(), 3u);
+    EXPECT_LT(callbackTimes[0], callbackTimes[1]);
+    EXPECT_LT(callbackTimes[1], callbackTimes[2]);
+    EXPECT_NEAR(callbackTimes[2], backend.plannedPrintTime(), 1e-6);
+}
+
+TEST(TetherBackend, RollingBufferedTimeEstimateIncludesRetainedTail)
+{
+    TetherMotionBackend::Config cfg;
+    cfg.bufferTimeHighSec = 2.9;
+    cfg.blendTolerance = 0.;
+    cfg.limits.axis = MotionPlanner::AxisLimits<4>(300., 3000.);
+    cfg.limits.path = MotionPlanner::PathLimits<double>{300., 3000.};
+    TetherMotionBackend backend(cfg);
+    backend.setPrintTimeAnchor(100.);
+
+    // Three nominal 1 s moves emit a two-move rolling prefix and retain
+    // one move as tail. That retained second of lookahead must remain in
+    // the high-water estimate: two further nominal seconds must trigger
+    // the next rolling emission without requiring a final flush.
+    backend.move({10., 0., 0., 0.}, 600.);
+    backend.move({20., 0., 0., 0.}, 600.);
+    backend.move({30., 0., 0., 0.}, 600.);
+    ASSERT_EQ(backend.pendingWindows(), 1u);
+    ASSERT_FALSE(backend.drained());
+
+    backend.move({40., 0., 0., 0.}, 600.);
+    EXPECT_EQ(backend.pendingWindows(), 1u);
+    backend.move({50., 0., 0., 0.}, 600.);
+    EXPECT_EQ(backend.pendingWindows(), 2u);
+    EXPECT_FALSE(backend.drained());
+}
+
 TEST(TetherBackend, WipePendingMotionDropsUngeneratedWindows)
 {
     // Drip-move interrupt analogue: emitted plan windows whose steps
@@ -425,10 +749,43 @@ TEST(TetherBackend, WipePendingMotionDropsUngeneratedWindows)
     EXPECT_LT(backend.plannedPrintTime(), pt);
     EXPECT_NEAR(backend.plannedPrintTime(), 100., 1e-6);
 
+    // The wipe also cancels moves that were still only buffered in the
+    // rolling lookahead and had never become plan windows.
+    backend.move({15., 0., 0., 0.}, 3000.);
+    ASSERT_FALSE(backend.drained());
+    backend.wipePendingMotion();
+    EXPECT_TRUE(backend.drained());
+
     // Motion continues normally after a wipe (post-homing moves).
     backend.move({20., 0., 0., 0.}, 3000.);
     backend.flush();
     EXPECT_GT(backend.pendingWindows(), 0u);
+}
+
+TEST(TetherBackend, MoveCallbacksUsePieceEndTimesWithoutForcedFlush)
+{
+    TetherMotionBackend backend;
+    backend.setPrintTimeAnchor(100.);
+
+    std::vector<double> callbackTimes;
+    backend.move({10., 0., 0., 0.}, 3000.);
+    backend.registerMoveCallback(
+        [&](double printTime) { callbackTimes.push_back(printTime); });
+    backend.move({20., 0., 0., 0.}, 3000.);
+    backend.registerMoveCallback(
+        [&](double printTime) { callbackTimes.push_back(printTime); });
+
+    // Unlike the previous flush-and-callback adaptation, registration is
+    // only annotation of buffered motion. It must not emit a rest-to-rest
+    // executor window by itself.
+    EXPECT_EQ(backend.pendingWindows(), 0u);
+    EXPECT_TRUE(callbackTimes.empty());
+
+    backend.flush();
+    ASSERT_EQ(callbackTimes.size(), 2u);
+    EXPECT_GT(callbackTimes[0], 100.);
+    EXPECT_LT(callbackTimes[0], callbackTimes[1]);
+    EXPECT_NEAR(callbackTimes[1], backend.plannedPrintTime(), 1e-6);
 }
 
 // ---------------------------------------------------------------------------

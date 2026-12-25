@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
 
@@ -28,6 +29,7 @@ struct PlanWindow {
     double endPrintTime = 0.;
     std::vector<uint8_t> axisActive;
     std::shared_ptr<MotionPlanner::MotionPlan<4, double>> plan;
+    std::shared_ptr<TetherBackendSyncedPlan> positions;
     bool paMode = false; ///< contributes to the cross-window PA profile
 };
 
@@ -56,15 +58,17 @@ double projectStepperPos(const StepGeom& g, double x, double y, double z,
 
 /// Context for planPosFn.
 struct PlanPosCtx {
-    const MotionPlanner::MotionPlan<4, double>* plan;
+    const TetherBackendSyncedPlan* positions;
     const StepGeom* geom;
 };
 
-/// Lazy position lookup: evaluate the stored MotionPlan on demand.
+/// Lazy position lookup: evaluate the stored MotionPlan on demand,
+/// including exact angle synchronization for annotated helical/extruding
+/// arcs.
 double planPosFn(const void* ctx, double t)
 {
     const auto* c = static_cast<const PlanPosCtx*>(ctx);
-    const auto pos = c->plan->positionAt(t);
+    const auto pos = c->positions->positionAt(t);
     return projectStepperPos(*c->geom, pos[0], pos[1], pos[2], pos[3]);
 }
 
@@ -270,7 +274,7 @@ double paNominalEAt(const PaSegments& segs, double t)
         if (t <= seg.endPrintTime) {
             const double local =
                 std::clamp(t - seg.startPrintTime, 0., seg.duration);
-            return seg.plan->positionAt(local)[3];
+            return seg.positions->positionAt(local)[3];
         }
         prev = &seg;
     }
@@ -312,9 +316,14 @@ std::pair<size_t, size_t> plannerPlaneAxes(MotionArcPlane plane)
     return {0, 1};
 }
 
+struct ArcTravelMm {
+    double spatial = 0.; ///< XYZ circular/helical travel
+    double full = 0.;    ///< executor-curve travel including the E coordinate
+};
+
 /// Conservative arc-travel estimate for the backend's lazy flush
 /// heuristic. Exact timing is produced by the finished MotionPlan.
-double estimateArcTravelMm(
+ArcTravelMm estimateArcTravelMm(
     const TetherMotionBackend::Vec4& start,
     const TetherMotionBackend::Vec4& end,
     const TetherMotionBackend::Vec4& center, MotionArcPlane plane,
@@ -325,17 +334,168 @@ double estimateArcTravelMm(
         ? MotionPlanner::MotionSegment::arcCW(start, end, center, 1., pp)
         : MotionPlanner::MotionSegment::arcCCW(start, end, center, 1., pp);
     const auto [i1, i2] = plannerPlaneAxes(plane);
-    double extraSq = 0.;
-    for (size_t i = 0; i < 4; ++i) {
+    double spatialExtraSq = 0.;
+    for (size_t i = 0; i < 3; ++i) {
         if (i == i1 || i == i2)
             continue;
         const double d = end[i] - start[i];
-        extraSq += d * d;
+        spatialExtraSq += d * d;
     }
-    return std::hypot(seg.segmentLength, std::sqrt(extraSq));
+    ArcTravelMm out;
+    out.spatial = std::hypot(std::abs(seg.segmentLength),
+                             std::sqrt(spatialExtraSq));
+    out.full = std::hypot(out.spatial, std::abs(end[3] - start[3]));
+    return out;
+}
+
+/// Klipper F semantics are spatial (XYZ) surface speed with E slaved to
+/// the XYZ travel ratio. The generic executor geometry treats E as a
+/// fourth Euclidean coordinate, so the same numeric feed would otherwise
+/// slow the spatial projection by spatial/full. Scale the planner feed
+/// back out; the per-axis E constraints still enforce the resulting flow.
+double plannerFeedForSpatialSemantics(double feedMmPerMin,
+                                      double spatialMm, double fullMm)
+{
+    if (feedMmPerMin <= 0. || spatialMm <= 1e-12 ||
+        fullMm <= spatialMm * (1. + 1e-12))
+        return feedMmPerMin;
+    return feedMmPerMin * fullMm / spatialMm;
+}
+
+/// Build exact angular synchronization metadata for one queued native arc.
+TetherBackendMoveMeta makeArcMoveMeta(
+    const TetherMotionBackend::Vec4& start,
+    const TetherMotionBackend::Vec4& end,
+    const TetherMotionBackend::Vec4& center,
+    MotionArcPlane plane, bool clockwise)
+{
+    constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+    const auto [axis1, axis2] = plannerPlaneAxes(plane);
+    TetherBackendMoveMeta meta;
+    meta.isArc = true;
+    meta.start = start;
+    meta.end = end;
+    meta.center = center;
+    meta.axis1 = axis1;
+    meta.axis2 = axis2;
+
+    const double sa = start[axis1] - center[axis1];
+    const double sb = start[axis2] - center[axis2];
+    const double ea = end[axis1] - center[axis1];
+    const double eb = end[axis2] - center[axis2];
+    meta.radius = std::hypot(sa, sb);
+    meta.startAngle = std::atan2(sb, sa);
+    double sweep = std::atan2(sa * eb - sb * ea,
+                              sa * ea + sb * eb);
+    if (sweep < 0.)
+        sweep += kTwoPi;
+    if (clockwise)
+        sweep -= kTwoPi;
+    if (sweep == 0. && !clockwise &&
+        start[axis1] == end[axis1] && start[axis2] == end[axis2])
+        sweep = kTwoPi;
+    meta.sweep = sweep;
+    return meta;
 }
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// TetherBackendSyncedPlan
+// ---------------------------------------------------------------------------
+
+TetherBackendSyncedPlan::TetherBackendSyncedPlan(
+    std::shared_ptr<Plan> plan, std::vector<TetherBackendMoveMeta> moves)
+    : plan_(std::move(plan)), moves_(std::move(moves))
+{
+    valid_ = plan_ && moves_.size() == plan_->numSegments();
+    for (const auto& m : moves_)
+        hasArcSync_ = hasArcSync_ || m.isArc;
+}
+
+const TetherBackendMoveMeta* TetherBackendSyncedPlan::arcAt(
+    size_t piece) const
+{
+    if (!valid_ || piece >= moves_.size() || !moves_[piece].isArc)
+        return nullptr;
+    return &moves_[piece];
+}
+
+TetherBackendSyncedPlan::Vec4 TetherBackendSyncedPlan::positionAt(
+    double t) const
+{
+    const auto eval = plan_->positionAndSegmentAt(t);
+    Vec4 pos = eval.position;
+    const auto* arc = arcAt(eval.segmentIndex);
+    if (!arc)
+        return pos;
+
+    constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+    const double x = pos[arc->axis1] - arc->center[arc->axis1];
+    const double y = pos[arc->axis2] - arc->center[arc->axis2];
+    const double angle = std::atan2(y, x);
+    double delta = std::remainder(angle - arc->startAngle, kTwoPi);
+    if (arc->sweep >= 0.) {
+        if (delta < 0.)
+            delta += kTwoPi;
+        // A closed arc has coincident start/end planar coordinates.
+        // Piece-local arc-length progress disambiguates the final
+        // endpoint from the initial one; angle alone cannot.
+        if (eval.segmentProgress > 0.5 && delta < 1e-8 &&
+            std::abs(arc->sweep - kTwoPi) < 1e-7)
+            delta += kTwoPi;
+    } else {
+        if (delta > 0.)
+            delta -= kTwoPi;
+        if (eval.segmentProgress > 0.5 && delta > -1e-8 &&
+            std::abs(arc->sweep + kTwoPi) < 1e-7)
+            delta -= kTwoPi;
+    }
+    const double frac =
+        std::clamp(delta / arc->sweep, 0., 1.);
+    for (size_t k = 0; k < 4; ++k) {
+        if (k == arc->axis1 || k == arc->axis2)
+            continue;
+        pos[k] = arc->start[k] +
+                 frac * (arc->end[k] - arc->start[k]);
+    }
+    return pos;
+}
+
+TetherBackendSyncedPlan::Vec4 TetherBackendSyncedPlan::velocityAt(
+    double t) const
+{
+    // Fast path: no arc correction anywhere in this window, so the raw
+    // analytical velocity evaluation is exact and inexpensive.
+    if (!hasArcSync_) {
+        if (const auto analytical = plan_->analyticalSource())
+            return analytical->velocity(t);
+        return plan_->evaluateAt(t).velocity;
+    }
+
+    const auto state = plan_->evaluateAt(t);
+    Vec4 velocity = state.velocity;
+    const auto* arc = arcAt(state.segmentIndex);
+    if (!arc)
+        return velocity;
+
+    const double x = state.position[arc->axis1] - arc->center[arc->axis1];
+    const double y = state.position[arc->axis2] - arc->center[arc->axis2];
+    const double r2 = x * x + y * y;
+    if (!(r2 > 1e-24))
+        return velocity;
+    // θdot = (x·y' − y·x') / r². Out-of-plane axes are exact linear
+    // functions of θ, so their velocities are Δaxis/sweep · θdot.
+    const double thetaDot =
+        (x * velocity[arc->axis2] - y * velocity[arc->axis1]) / r2;
+    for (size_t k = 0; k < 4; ++k) {
+        if (k == arc->axis1 || k == arc->axis2)
+            continue;
+        velocity[k] =
+            (arc->end[k] - arc->start[k]) / arc->sweep * thetaDot;
+    }
+    return velocity;
+}
 
 // ---------------------------------------------------------------------------
 // WindowQueue — plan windows + per-source consumption cursors
@@ -426,7 +586,7 @@ public:
                 std::max(lastFlushTime, w->startPrintTime);
             const double aE = std::min(genStepsTime, wEnd);
             if (aE > aS && w->plan) {
-                PlanPosCtx pctx{w->plan.get(), &geom_};
+                PlanPosCtx pctx{w->positions.get(), &geom_};
                 if (std::getenv("HOMING_DEBUG")) {
                     const double p0 = planPosFn(
                         &pctx, std::max(0., aS - w->startPrintTime));
@@ -612,6 +772,26 @@ public:
         // exact nominal positions after the FIFO window itself expires.
         w.plan = std::make_shared<MotionPlanner::MotionPlan<4, double>>(
             std::move(plan));
+
+        // Attach exactly the input moves represented by this emitted
+        // window. flushRolling() deliberately transfers *all* pending
+        // metadata into planningMoveMeta_ because the executor cannot
+        // know its final rolling cut before profiling; consuming the
+        // leading numSegments() entries here makes the actual emitted
+        // window authoritative and leaves tail metadata unemitted for the
+        // next rolling reoptimization.
+        const size_t moveCount = std::min<size_t>(
+            w.plan->numSegments(), owner_.planningMoveMeta_.size());
+        std::vector<TetherBackendMoveMeta> windowMeta;
+        windowMeta.reserve(moveCount);
+        std::move(owner_.planningMoveMeta_.begin(),
+                  owner_.planningMoveMeta_.begin() + moveCount,
+                  std::back_inserter(windowMeta));
+        owner_.planningMoveMeta_.erase(
+            owner_.planningMoveMeta_.begin(),
+            owner_.planningMoveMeta_.begin() + moveCount);
+        w.positions = std::make_shared<TetherBackendSyncedPlan>(
+            w.plan, std::move(windowMeta));
         computeAxisActiveHull(w);
         const bool extrActive =
             owner_.extruderBinding_ != SIZE_MAX &&
@@ -621,6 +801,7 @@ public:
             w.paMode = appendPaSegment(w);
         const bool paMode = w.paMode;
         const double dur = w.duration;
+        fireMoveCallbacks(w, moveCount);
         owner_.windows_->push(std::move(w));
         if (dbg) {
             const double t1 =
@@ -645,6 +826,46 @@ private:
 #else
         return false;
 #endif
+    }
+
+    /// Invoke move-end timing callbacks with their exact print-time
+    /// boundaries. Executor windows in callback-bearing flushes are kept
+    /// ExactPath, so piece index is the input-move index. If that
+    /// invariant is ever broken, degrade conservatively to the window end
+    /// rather than firing an output event early.
+    void fireMoveCallbacks(const PlanWindow& w, size_t moveCount)
+    {
+        auto& allCallbacks = owner_.planningMoveCallbacks_;
+        moveCount = std::min(moveCount, allCallbacks.size());
+        if (moveCount == 0)
+            return;
+
+        std::vector<std::vector<std::function<void(double)>>> fire;
+        fire.reserve(moveCount);
+        std::move(allCallbacks.begin(), allCallbacks.begin() + moveCount,
+                  std::back_inserter(fire));
+        allCallbacks.erase(allCallbacks.begin(),
+                           allCallbacks.begin() + moveCount);
+
+        const size_t pieces = w.plan->numSegments();
+        const auto& pathPieces = w.plan->path().inner().pieces();
+        const bool exactMapping =
+            pieces == moveCount && pieces == pathPieces.size();
+        double cumulativeLength = 0.;
+        for (size_t i = 0; i < moveCount; ++i) {
+            if (exactMapping)
+                cumulativeLength += pathPieces[i].length();
+            if (fire[i].empty())
+                continue;
+            double printTime = w.endPrintTime;
+            if (exactMapping) {
+                if (const auto rel =
+                        w.plan->timeAtArcLength(cumulativeLength))
+                    printTime = w.startPrintTime + static_cast<double>(*rel);
+            }
+            for (auto& callback : fire[i])
+                callback(printTime);
+        }
     }
 
     /// axisActive for lazy windows: per-binding excursion bounds from
@@ -737,23 +958,13 @@ private:
         seg.advance = pa.advance;
 #endif
         seg.plan = w.plan;
-        seg.eStart = w.plan->positionAt(0.)[3];
-        seg.eEnd = w.plan->positionAt(dur)[3];
+        seg.positions = w.positions;
+        seg.eStart = w.positions->positionAt(0.)[3];
+        seg.eEnd = w.positions->positionAt(dur)[3];
         seg.qE.resize(nV);
-        const auto analytical = w.plan->analyticalSource();
         for (size_t i = 0; i < nV; ++i) {
             const double t = std::min(i * dtSeg, dur);
-            Vec4 velocity{};
-            if (analytical) {
-                // The Pareto planner's analytical source evaluates the
-                // velocity vector directly (with a sequential cursor in
-                // the sampler facade). Full evaluateAt() would pay for
-                // tangent/curvature/source-reference evaluation at every
-                // sample — tens of milliseconds per window on the reactor.
-                velocity = analytical->velocity(t);
-            } else {
-                velocity = w.plan->evaluateAt(t).velocity;
-            }
+            const Vec4 velocity = w.positions->velocityAt(t);
             const double vE = velocity[3];
             const double xyMoving =
                 std::max(std::abs(velocity[0]), std::abs(velocity[1]));
@@ -803,7 +1014,16 @@ TetherMotionBackend::TetherMotionBackend(Config cfg)
     // line/arc junction trims the rational arc into a generic NURBS,
     // which measured ~40x slower to plan and ~250x slower to evaluate in
     // this Debug build while deviating up to the blend tolerance.
-    ecfg.plan.blendTolerance = 0.;
+    // Do not let the generic executor auto-emit windows from inside
+    // move(): the backend must own every flush so move-local arc metadata
+    // can be transferred atomically with the pending move list. Buffered-
+    // print-time flushing in ToolHead still bounds lookahead latency, and
+    // avoiding incidental count-triggered windows also removes needless
+    // rest-to-rest velocity breaks.
+    ecfg.maxMovesPerWindow = 0;
+    ecfg.plan.blendTolerance = cfg_.blendTolerance;
+    ecfg.plan.cornerVelocityMode = cfg_.cornerVelocityMode;
+    ecfg.plan.junctionDeviation = cfg_.junctionDeviation;
     executor_ = std::make_unique<
         tether::motion::executor::MotionExecutor<4, double>>(*sink_,
                                                              ecfg);
@@ -948,19 +1168,37 @@ void TetherMotionBackend::move(const std::vector<double>& endPos,
             "extruder stepper");
     // Buffered-motion estimate for the lazy window flush (upstream
     // lookahead addMove -> processLookahead(lazy) analogue).
-    double pathLenSq = 0.;
+    double spatialLenSq = 0.;
+    double fullLenSq = 0.;
     for (size_t i = 0; i < 4; ++i) {
         const double d = target[i] - executor_->position()[i];
-        pathLenSq += d * d;
+        fullLenSq += d * d;
+        if (i < 3)
+            spatialLenSq += d * d;
     }
+    const double spatialMm = std::sqrt(spatialLenSq);
+    const double fullMm = std::sqrt(fullLenSq);
+    const double plannerFeedMmPerMin = plannerFeedForSpatialSemantics(
+        feedMmPerMin, spatialMm, fullMm);
     const double feedMmS =
-        (feedMmPerMin > 0. ? feedMmPerMin : cfg_.defaultFeedMmPerMin) /
+        (plannerFeedMmPerMin > 0. ? plannerFeedMmPerMin
+                                  : cfg_.defaultFeedMmPerMin) /
         60.;
-    pendingEstSec_ += std::sqrt(pathLenSq) / std::max(feedMmS, 1e-6);
-    executor_->move(target, feedMmPerMin, true);
+    pendingEstSec_ += fullMm / std::max(feedMmS, 1e-6);
+    double maxDelta = 0.;
+    for (size_t i = 0; i < 4; ++i)
+        maxDelta = std::max(maxDelta,
+                            std::abs(target[i] - executor_->position()[i]));
+    const bool queuesMove = maxDelta > 1e-12;
+    const double moveEstSec = fullMm / std::max(feedMmS, 1e-6);
+    executor_->move(target, plannerFeedMmPerMin, true);
+    if (queuesMove) {
+        pendingMoveMeta_.push_back({}); // linear move: no angular resync
+        pendingMoveCallbacks_.emplace_back();
+        pendingMoveEstSec_.push_back(moveEstSec);
+    }
     if (pendingEstSec_ > cfg_.bufferTimeHighSec) {
-        pendingEstSec_ = 0.;
-        flush();
+        flushRolling();
     }
 }
 
@@ -985,18 +1223,76 @@ void TetherMotionBackend::moveArc(const std::vector<double>& endPos,
             "extruder stepper");
 
     const Vec4 start = executor_->position();
-    const double travelMm =
+    const ArcTravelMm travel =
         estimateArcTravelMm(start, target, center, plane, clockwise);
+    const double plannerFeedMmPerMin = plannerFeedForSpatialSemantics(
+        feedMmPerMin, travel.spatial, travel.full);
     const double feedMmS =
-        (feedMmPerMin > 0. ? feedMmPerMin : cfg_.defaultFeedMmPerMin) /
+        (plannerFeedMmPerMin > 0. ? plannerFeedMmPerMin
+                                  : cfg_.defaultFeedMmPerMin) /
         60.;
-    pendingEstSec_ += travelMm / std::max(feedMmS, 1e-6);
+    pendingEstSec_ += travel.full / std::max(feedMmS, 1e-6);
+    const double moveEstSec = travel.full / std::max(feedMmS, 1e-6);
     executor_->moveArc(target, center, toPlannerPlane(plane), clockwise,
-                       feedMmPerMin, true);
+                       plannerFeedMmPerMin, true);
+    pendingMoveMeta_.push_back(
+        makeArcMoveMeta(start, target, center, plane, clockwise));
+    pendingMoveCallbacks_.emplace_back();
+    pendingMoveEstSec_.push_back(moveEstSec);
     if (pendingEstSec_ > cfg_.bufferTimeHighSec) {
-        pendingEstSec_ = 0.;
-        flush();
+        flushRolling();
     }
+}
+
+void TetherMotionBackend::flushRolling()
+{
+    refreshPaCoupling();
+    if (executor_->drained())
+        return;
+
+    // Transfer the complete pending metadata list, not a predicted rolling
+    // prefix. The executor's final cut is known only after it profiles the
+    // lookahead batch; PlanSink consumes exactly the pieces in the window
+    // actually emitted, and the remaining suffix is moved back below for
+    // reoptimization. Moving (rather than copying) also preserves move-only
+    // callable state captured by output-pin timing callbacks.
+    planningMoveMeta_ = std::move(pendingMoveMeta_);
+    planningMoveCallbacks_ = std::move(pendingMoveCallbacks_);
+    pendingMoveMeta_.clear();
+    pendingMoveCallbacks_.clear();
+
+    const auto anyArc = std::any_of(
+        planningMoveMeta_.begin(), planningMoveMeta_.end(),
+        [](const TetherBackendMoveMeta& meta) { return meta.isArc; });
+    const auto anyCallbacks = std::any_of(
+        planningMoveCallbacks_.begin(), planningMoveCallbacks_.end(),
+        [](const auto& callbacks) { return !callbacks.empty(); });
+    // Conservatively keep the whole batch ExactPath if any move in it
+    // requires piece/move-index synchronization. The rolling cut is not
+    // knowable before profiling, and ExactPath is the correct fallback.
+    executor_->planConfig().blendTolerance =
+        (anyArc || anyCallbacks) ? 0. : cfg_.blendTolerance;
+
+    const size_t emitted = executor_->flushRolling();
+
+    // Whatever PlanSink did not consume belongs to the retained tail.
+    pendingMoveMeta_ = std::move(planningMoveMeta_);
+    pendingMoveCallbacks_ = std::move(planningMoveCallbacks_);
+    planningMoveMeta_.clear();
+    planningMoveCallbacks_.clear();
+
+    // Keep the retained tail in the lazy buffered-time estimate. Resetting
+    // the estimate to zero after every rolling emission would let the
+    // uncommitted lookahead grow past bufferTimeHigh whenever input arrives
+    // in small chunks.
+    const size_t consumed = std::min(emitted, pendingMoveEstSec_.size());
+    pendingMoveEstSec_.erase(pendingMoveEstSec_.begin(),
+                             pendingMoveEstSec_.begin() + consumed);
+    pendingEstSec_ = 0.;
+    for (const double est : pendingMoveEstSec_)
+        pendingEstSec_ += est;
+    if (consumed < emitted) // defensive: metadata must stay piece-aligned
+        pendingEstSec_ = 0.;
 }
 
 void TetherMotionBackend::flush()
@@ -1008,7 +1304,31 @@ void TetherMotionBackend::flush()
         dbg ? std::chrono::steady_clock::now().time_since_epoch()
                 .count() / 1e9
             : 0.;
+    const bool hasArcMove = std::any_of(
+        pendingMoveMeta_.begin(), pendingMoveMeta_.end(),
+        [](const TetherBackendMoveMeta& meta) { return meta.isArc; });
+    const bool hasMoveCallbacks = std::any_of(
+        pendingMoveCallbacks_.begin(), pendingMoveCallbacks_.end(),
+        [](const auto& callbacks) { return !callbacks.empty(); });
+    // Geometric blending can trim pieces and insert blend pieces, which
+    // intentionally breaks the ExactPath one-piece-per-input-move mapping
+    // used by exact angular arc synchronization and move-end timing
+    // callbacks. Keep those windows exact; ordinary line-only windows may
+    // use certified tolerance blending.
+    executor_->planConfig().blendTolerance =
+        (hasArcMove || hasMoveCallbacks) ? 0. : cfg_.blendTolerance;
+    planningMoveMeta_ = std::move(pendingMoveMeta_);
+    planningMoveCallbacks_ = std::move(pendingMoveCallbacks_);
+    pendingMoveMeta_.clear();
+    pendingMoveCallbacks_.clear();
+    pendingMoveEstSec_.clear();
     executor_->flush();
+    // A final flush consumes every pending move, so normally nothing is
+    // left. Restore defensively if a zero-duration plan consumed no input.
+    pendingMoveMeta_ = std::move(planningMoveMeta_);
+    pendingMoveCallbacks_ = std::move(planningMoveCallbacks_);
+    planningMoveMeta_.clear();
+    planningMoveCallbacks_.clear();
     if (dbg) {
         const double t1 =
             std::chrono::steady_clock::now().time_since_epoch()
@@ -1021,6 +1341,10 @@ void TetherMotionBackend::flush()
 void TetherMotionBackend::dwell(double seconds)
 {
     refreshPaCoupling();
+    // executor_->dwell() flushes internally; route that flush through the
+    // backend wrapper first so move-local synchronization metadata is
+    // attached to any emitted window.
+    flush();
     executor_->dwell(std::max(0., seconds));
 }
 
@@ -1031,7 +1355,15 @@ void TetherMotionBackend::setPosition(const std::vector<double>& newPos)
         pos[i] = newPos[i];
     // Index 3 (E) intentionally keeps the executor position — upstream
     // toolhead.set_position only rebases XYZ.
+    // As with dwell, executor_->setPosition() flushes internally. Use the
+    // backend flush first so metadata is attached consistently.
+    flush();
     executor_->setPosition(pos);
+    pendingMoveMeta_.clear();
+    pendingMoveCallbacks_.clear();
+    pendingMoveEstSec_.clear();
+    planningMoveMeta_.clear();
+    planningMoveCallbacks_.clear();
     if (getenv("HOMING_DEBUG"))
         std::fprintf(stderr, "[tether] setPos execT=%.3f win=%zu\n",
                      executor_->timeSec(), windows_->size());
@@ -1061,6 +1393,17 @@ void TetherMotionBackend::setPrintTimeAnchor(double printTime)
 
 void TetherMotionBackend::wipePendingMotion()
 {
+    // Drop unemitted rolling lookahead as well as already emitted but
+    // ungenerated windows. Homing/probing drip moves normally flush before
+    // their interruptible phase, but rolling buffering makes the general
+    // case possible; leaving executor moves alive here would detach them
+    // from their metadata and resurrect aborted motion later.
+    executor_->cancel();
+    pendingMoveMeta_.clear();
+    pendingMoveCallbacks_.clear();
+    pendingMoveEstSec_.clear();
+    planningMoveMeta_.clear();
+    planningMoveCallbacks_.clear();
     // Upstream wipe_trapq analogue: drop plan windows whose steps
     // were never generated. StepperKinematics state (commandedPos,
     // lastFlushTime/lastMoveTime) persists so position accounting
@@ -1085,11 +1428,45 @@ void TetherMotionBackend::wipePendingMotion()
     pendingEstSec_ = 0.;
 }
 
+void TetherMotionBackend::registerMoveCallback(
+    std::function<void(double)> callback)
+{
+    if (!callback)
+        return;
+    if (pendingMoveCallbacks_.empty()) {
+        // Upstream fires immediately with the end print-time of queued
+        // motion when the lookahead queue is empty. plannedPrintTime()
+        // is exactly the end of all already emitted executor windows.
+        callback(plannedPrintTime());
+        return;
+    }
+    pendingMoveCallbacks_.back().push_back(std::move(callback));
+}
+
+void TetherMotionBackend::setCornerVelocityConfig(
+    MotionPlanner::CornerVelocityMode mode, double junctionDeviation,
+    double blendTolerance)
+{
+    cfg_.cornerVelocityMode = mode;
+    cfg_.junctionDeviation = junctionDeviation;
+    cfg_.blendTolerance = blendTolerance;
+    if (executor_) {
+        executor_->planConfig().cornerVelocityMode = mode;
+        executor_->planConfig().junctionDeviation = junctionDeviation;
+        executor_->planConfig().blendTolerance = blendTolerance;
+    }
+}
+
 void TetherMotionBackend::reset()
 {
     executor_->cancel();
     windows_->clear();
     paSegments_.clear();
+    pendingMoveMeta_.clear();
+    pendingMoveCallbacks_.clear();
+    pendingMoveEstSec_.clear();
+    planningMoveMeta_.clear();
+    planningMoveCallbacks_.clear();
     pendingEstSec_ = 0.;
 }
 

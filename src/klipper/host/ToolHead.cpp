@@ -48,12 +48,13 @@ host::Task<void> sleepUntil(host::Reactor& reactor, double wakeTime)
 /// real work (upstream has no path-level limit; the kernel defaults
 /// would throttle diagonal motion).
 motion::TetherMotionBackend::Limits makeExecutorLimits(
-    double maxVel, double maxAccel, double eVel, double eAccel)
+    double maxVel, double maxAccel, double maxZVel, double maxZAccel,
+    double eVel, double eAccel)
 {
     using Limits = motion::TetherMotionBackend::Limits;
     Limits lim;
-    lim.axis.maxVelocity = {maxVel, maxVel, maxVel, eVel};
-    lim.axis.maxAcceleration = {maxAccel, maxAccel, maxAccel, eAccel};
+    lim.axis.maxVelocity = {maxVel, maxVel, maxZVel, eVel};
+    lim.axis.maxAcceleration = {maxAccel, maxAccel, maxZAccel, eAccel};
     // Jerk/snap stay disabled (AxisLimits flags default false) —
     // upstream trapezoids have no jerk limit either.
     const double pathScale = 4.;
@@ -63,7 +64,21 @@ motion::TetherMotionBackend::Limits makeExecutorLimits(
         pathScale * std::max({maxAccel, eAccel, 1.});
     lim.path.maxPathJerk = 1e12;
     lim.path.maxPathSnap = 1e15;
-    lim.path.maxCentripetalAcceleration = 1e12;
+    // Centripetal acceleration is a real Cartesian acceleration demand
+    // on exact arcs/corners, not a Klipper trapezoid artifact. Use the
+    // machine acceleration limit so native circular geometry does not
+    // acquire an unbounded radial acceleration merely because it is no
+    // longer chord-rasterized.
+    lim.path.maxCentripetalAcceleration = maxAccel;
+    // Klipper's max_velocity/max_accel are spatial XYZ toolhead limits,
+    // not limits in the executor's X/Y/Z/E Euclidean coordinate norm.
+    // The subspace constraint scales the scalar-path cap by the spatial
+    // tangent fraction, so extrusion can be synchronized without either
+    // slowing spatial motion or permitting sqrt(2)-times diagonal
+    // acceleration.
+    lim.subspaceAxisMask = 0x7;
+    lim.maxSubspaceVelocity = maxVel;
+    lim.maxSubspaceAcceleration = maxAccel;
     return lim;
 }
 
@@ -98,6 +113,18 @@ ToolHead::ToolHead(ConfigWrapper& config,
                                    0., std::nullopt, true);
     maxAccel_ = config.getFloat("max_accel", std::nullopt, std::nullopt,
                                 0., std::nullopt, true);
+    // Mirror the kinematics modules' max_z_* parsing. The executor has
+    // genuine per-axis acceleration constraints, so Z must be limited
+    // directly instead of relying on upstream's scalar Move::limitSpeed
+    // acceleration reduction (which the native backend cannot represent
+    // as a per-move scalar trapezoid adjustment).
+    maxZVelocity_ = config.getFloatOr(
+                        "max_z_velocity", maxVelocity_, std::nullopt,
+                        maxVelocity_, 0., std::nullopt, true)
+                        .value();
+    maxZAccel_ = config.getFloatOr("max_z_accel", maxAccel_, std::nullopt,
+                                   maxAccel_, 0., std::nullopt, true)
+                     .value();
     minCruiseRatio_ = config.getFloatOr(
                           "minimum_cruise_ratio", 0.5, std::nullopt,
                           1., 0., std::nullopt, true)
@@ -182,8 +209,44 @@ void ToolHead::initMotionBackend(
                        maxVelocity_, maxAccel_);
     motion::TetherMotionBackend::Config bcfg;
     bcfg.limits =
-        makeExecutorLimits(maxVelocity_, maxAccel_, eVel, eAccel);
+        makeExecutorLimits(maxVelocity_, maxAccel_, maxZVelocity_,
+                           maxZAccel_, eVel, eAccel);
     bcfg.bufferTimeHighSec = kBufferTimeHigh;
+    if (auto modeVal =
+            config.getOr("path_corner_mode", std::string{});
+        modeVal && !modeVal->empty()) {
+        const std::string& mode = *modeVal;
+        if (mode == "exact_stop") {
+            pathCornerMode_ = MotionPlanner::CornerVelocityMode::ExactStop;
+        } else if (mode == "junction_deviation") {
+            pathCornerMode_ =
+                MotionPlanner::CornerVelocityMode::JunctionDeviation;
+        } else if (mode == "legacy_unconstrained") {
+            pathCornerMode_ =
+                MotionPlanner::CornerVelocityMode::LegacyUnconstrained;
+        } else {
+            throw ConfigError(
+                "Invalid path_corner_mode '" + mode +
+                "' (expected exact_stop|junction_deviation|"
+                "legacy_unconstrained)");
+        }
+    }
+    if (const auto blendTol = config.getFloatOr(
+            "path_blend_tolerance", std::nullopt, 0.)) {
+        pathBlendTolerance_ = *blendTol;
+        pathBlendToleranceAuto_ = false;
+    } else {
+        // Exact geometry is the default. Certified continuous contouring
+        // is opt-in through path_blend_tolerance because it intentionally
+        // deviates from the programmed sharp corner; Klipper's
+        // junction_deviation compatibility heuristic never implies such a
+        // geometric path deviation.
+        pathBlendToleranceAuto_ = true;
+        pathBlendTolerance_ = 0.;
+    }
+    bcfg.cornerVelocityMode = pathCornerMode_;
+    bcfg.junctionDeviation = junctionDeviation_;
+    bcfg.blendTolerance = pathBlendTolerance_;
     auto backend =
         std::make_unique<motion::TetherMotionBackend>(bcfg);
     backend->bindKinematicSteppers(kin_->getSteppers());
@@ -240,16 +303,23 @@ std::tuple<double, double, double, double> ToolHead::setMaxVelocities(
     if (minCruiseRatio)
         minCruiseRatio_ = *minCruiseRatio;
     calcJunctionDeviation();
+    if (pathBlendToleranceAuto_)
+        pathBlendTolerance_ = 0.;
     if (backend_) {
         const auto [eVel, eAccel] = extruderLimits(
             extraAxes_.empty() ? nullptr : extraAxes_[0], maxVelocity_,
             maxAccel_);
         auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
             backend_.get());
-        if (tb)
+        if (tb) {
             tb->setBaseLimits(
-                makeExecutorLimits(maxVelocity_, maxAccel_, eVel,
+                makeExecutorLimits(maxVelocity_, maxAccel_,
+                                   maxZVelocity_, maxZAccel_, eVel,
                                    eAccel));
+            tb->setCornerVelocityConfig(pathCornerMode_,
+                                        junctionDeviation_,
+                                        pathBlendTolerance_);
+        }
     }
     return {maxVelocity_, maxAccel_, squareCornerVelocity_,
             minCruiseRatio_};
@@ -641,8 +711,11 @@ void ToolHead::registerLookaheadCallback(
     std::function<void(double)> callback)
 {
     if (backend_) {
-        // No lookahead moves exist; upstream fires the callback with the
-        // end print-time of queued motion once flushed — equivalent.
+        if (auto* tetherBackend =
+                dynamic_cast<motion::TetherMotionBackend*>(backend_.get())) {
+            tetherBackend->registerMoveCallback(std::move(callback));
+            return;
+        }
         backend_->flush();
         syncBackendMotion();
         callback(printTime_);
@@ -789,7 +862,8 @@ void ToolHead::setExtruder(ExtraAxisHandler* extruder, double extrudePos)
             const auto [eVel, eAccel] = extruderLimits(
                 extruder, maxVelocity_, maxAccel_);
             tb->setBaseLimits(
-                makeExecutorLimits(maxVelocity_, maxAccel_, eVel,
+                makeExecutorLimits(maxVelocity_, maxAccel_,
+                                   maxZVelocity_, maxZAccel_, eVel,
                                    eAccel));
         }
     }
