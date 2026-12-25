@@ -19,7 +19,10 @@
 // (HostInstance::Options::motionExecutor) or via the [printer]
 // "motion_executor" config key.
 
+#include <array>
+#include <cstddef>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -46,6 +49,24 @@ enum class MotionArcPlane : int {
     XY = 0,
     XZ = 1,
     YZ = 2,
+};
+
+/**
+ * @brief One application-compiled NURBS curve in executor XYZE space.
+ *
+ * This is the transform-aware geometry contract consumed by the Tether
+ * motion kernel. Control points are absolute positions in the full
+ * four-dimensional X/Y/Z/E coordinate space. The curve may contain
+ * multiple spans through its knot vector; endpoint knots are expected to
+ * be clamped. `certifiedDeviationMm` is evidence metadata from the
+ * compiler that produced the curve (zero for analytically exact curves).
+ */
+struct MotionNurbsCurveData {
+    std::vector<std::array<double, 4>> controlPoints;
+    std::vector<double> weights;
+    std::vector<double> knots;
+    size_t degree = 0;
+    double certifiedDeviationMm = 0.;
 };
 
 /**
@@ -92,6 +113,29 @@ public:
                          const std::vector<double>& center,
                          MotionArcPlane plane, bool clockwise,
                          double feedMmPerMin) = 0;
+
+    /// True when the backend can consume application-compiled NURBS
+    /// geometry directly in the motion kernel.
+    virtual bool supportsNativeNurbs() const { return false; }
+
+    /**
+     * @brief Queue a validated application-compiled NURBS curve.
+     *
+     * Only called when supportsNativeNurbs() is true. The first and last
+     * control points are the absolute start/end positions. This entry
+     * point is intentionally not a Klipper compatibility feature: it lets
+     * move transforms compile nonlinear transformed geometry into the
+     * kernel's native curve representation instead of rasterizing it into
+     * upstream compatibility chords.
+     */
+    virtual void moveNurbs(const MotionNurbsCurveData& curve,
+                           double feedMmPerMin)
+    {
+        (void)curve;
+        (void)feedMmPerMin;
+        throw std::runtime_error(
+            "active motion backend does not support native NURBS geometry");
+    }
 
     /// Plan and emit all buffered (not yet planned) motion.
     virtual void flush() = 0;

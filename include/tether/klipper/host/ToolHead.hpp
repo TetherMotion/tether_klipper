@@ -26,6 +26,7 @@ class MotionQueuing;
 class DripCompletion;
 class IMotionBackend;
 enum class MotionArcPlane : int;
+struct MotionNurbsCurveData;
 }
 
 namespace tether::klipper::host {
@@ -160,6 +161,16 @@ public:
     void moveArc(const Coord& newPos, const Coord& center,
                  motion::MotionArcPlane plane, bool clockwise,
                  double speed);
+    /**
+     * @brief Kernel-native transformed geometry extension.
+     *
+     * Validates dense motion proxies for kinematic/endstop/extrusion
+     * constraints, then queues the full-dimensional curve itself in the
+     * Tether executor. Unlike upstream move-transform rasterization, the
+     * executor plans against the actual curved XYZE geometry.
+     */
+    void moveNurbs(const motion::MotionNurbsCurveData& curve,
+                   double speed);
     /// Upstream manual_move(coord, speed) — null entries keep current pos.
     void manualMove(const std::vector<std::optional<double>>& coord,
                     double speed);

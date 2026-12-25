@@ -20,6 +20,7 @@
 
 namespace tether::klipper::motion {
 class Move;
+enum class MotionArcPlane : int;
 }
 
 namespace tether::klipper::host {
@@ -143,6 +144,39 @@ public:
     virtual void move(const Coord& newPos, double speed) = 0;
     /// Upstream transform.get_position().
     virtual Coord getPosition() const = 0;
+
+    /**
+     * @brief Native-arc capability for transform-aware CNC geometry.
+     *
+     * Klipper's transform contract only knows linear moves. Tether extends
+     * it optionally so a transform can compile circular interpolation into
+     * backend-native transformed geometry. The default is false, which
+     * preserves the upstream chord-rasterization fallback.
+     */
+    virtual bool canMoveArc(const Coord& startPos, const Coord& endPos,
+                            motion::MotionArcPlane plane) const
+    {
+        (void)startPos;
+        (void)endPos;
+        (void)plane;
+        return false;
+    }
+
+    /// Queue a native transformed arc. Only called when canMoveArc()
+    /// accepted the same logical endpoints/plane.
+    virtual void moveArc(const Coord& startPos, const Coord& endPos,
+                         const Coord& center, motion::MotionArcPlane plane,
+                         bool clockwise, double speed)
+    {
+        (void)startPos;
+        (void)endPos;
+        (void)center;
+        (void)plane;
+        (void)clockwise;
+        (void)speed;
+        throw std::runtime_error(
+            "move transform does not support native transformed arcs");
+    }
 };
 
 /// Upstream load_kinematics(toolhead, config) factory signature.

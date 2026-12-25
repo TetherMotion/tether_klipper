@@ -398,6 +398,30 @@ double plannerFeedForSpatialSemantics(double feedMmPerMin,
     return feedMmPerMin * fullMm / spatialMm;
 }
 
+/// Measure an XYZ or XYZE transform-compiled NURBS curve. The full length
+/// includes E because the executor geometry is four-dimensional; the
+/// spatial length is used only to restore Klipper's spatial feed
+/// semantics before queueing the curve.
+double transformedNurbsLength(
+    const MotionNurbsCurveData& curve, size_t dim)
+{
+    std::vector<tether::motion::RVec> cps;
+    cps.reserve(curve.controlPoints.size());
+    for (const auto& cp4 : curve.controlPoints) {
+        tether::motion::RVec cp = tether::motion::RVec::zero(dim);
+        for (size_t i = 0; i < dim; ++i)
+            cp[i] = cp4[i];
+        cps.push_back(cp);
+    }
+    std::vector<double> weights = curve.weights;
+    if (weights.empty())
+        weights.assign(curve.controlPoints.size(), 1.);
+    tether::motion::NurbsCurve measure(
+        std::move(cps), weights, curve.knots,
+        static_cast<int>(curve.degree));
+    return measure.length();
+}
+
 /// Build exact angular synchronization metadata for one queued native arc.
 TetherBackendMoveMeta makeArcMoveMeta(
     const TetherMotionBackend::Vec4& start,
@@ -1466,6 +1490,51 @@ void TetherMotionBackend::moveArc(const std::vector<double>& endPos,
     if (pendingEstSec_ > cfg_.bufferTimeHighSec) {
         flushRolling();
     }
+}
+
+void TetherMotionBackend::moveNurbs(
+    const MotionNurbsCurveData& curve, double feedMmPerMin)
+{
+    refreshPaCoupling();
+    if (curve.controlPoints.size() < 2)
+        throw host::CommandError(
+            "motion_executor=tether: NURBS move needs at least two control points");
+    if (curve.degree == 0)
+        throw host::CommandError(
+            "motion_executor=tether: NURBS move degree must be positive");
+
+    std::vector<Vec4> poles;
+    poles.reserve(curve.controlPoints.size());
+    for (const auto& cp : curve.controlPoints) {
+        Vec4 v;
+        for (size_t i = 0; i < 4; ++i)
+            v[i] = cp[i];
+        poles.push_back(v);
+    }
+    const Vec4 target = poles.back();
+    if (extruderBinding_ == SIZE_MAX &&
+        std::abs(target[3] - executor_->position()[3]) > 1e-9)
+        throw host::CommandError(
+            "motion_executor=tether: E-axis move without a bound "
+            "extruder stepper");
+
+    const double spatialMm = transformedNurbsLength(curve, 3);
+    const double fullMm = transformedNurbsLength(curve, 4);
+    const double plannerFeedMmPerMin = plannerFeedForSpatialSemantics(
+        feedMmPerMin, spatialMm, fullMm);
+    const double feedMmS =
+        (plannerFeedMmPerMin > 0. ? plannerFeedMmPerMin
+                                  : cfg_.defaultFeedMmPerMin) /
+        60.;
+    pendingEstSec_ += fullMm / std::max(feedMmS, 1e-6);
+    const double moveEstSec = fullMm / std::max(feedMmS, 1e-6);
+    executor_->moveNurbs(poles, curve.weights, curve.knots, curve.degree,
+                         plannerFeedMmPerMin, true);
+    pendingMoveMeta_.push_back({}); // kernel-native curve: exact geometry
+    pendingMoveCallbacks_.emplace_back();
+    pendingMoveEstSec_.push_back(moveEstSec);
+    if (pendingEstSec_ > cfg_.bufferTimeHighSec)
+        flushRolling();
 }
 
 void TetherMotionBackend::flushRolling()

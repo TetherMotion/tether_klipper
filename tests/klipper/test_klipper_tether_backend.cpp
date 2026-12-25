@@ -21,6 +21,9 @@
 #include "tether/klipper/config/StandardCommands.hpp"
 #include "tether/klipper/host/ConfigFile.hpp"
 #include "tether/klipper/host/ConfigWrapper.hpp"
+#include "tether/klipper/host/BedMesh.hpp"
+#include "tether/klipper/host/GcodeMove.hpp"
+#include "tether/klipper/host/GcodeArcs.hpp"
 #include "tether/klipper/host/Errors.hpp"
 #include "tether/klipper/host/Extruder.hpp"
 #include "tether/klipper/host/GcodeDispatch.hpp"
@@ -40,6 +43,7 @@
 #include "tether/klipper/motion/TetherMotionBackend.hpp"
 #include "tether/klipper/transport/LoopbackTransport.hpp"
 #include "tether/motion_planner/executor/MotionExecutor.hpp"
+#include "tether/motion_planner/geometry/NurbsCurve.hpp"
 
 using namespace tether::klipper;
 using namespace tether::klipper::host;
@@ -126,6 +130,9 @@ struct TbFixture {
         addEarlyPrinterObjectsWebhooks(*printer);
         registerMotionSupportModules(printer->moduleRegistry());
         registerHeaterModules(printer->moduleRegistry());
+        registerGcodeMoveModule(printer->moduleRegistry());
+        registerGcodeArcsModule(printer->moduleRegistry());
+        registerBedMeshModule(printer->moduleRegistry());
 
         fileconfig_ =
             ConfigFileReader::buildFileconfig(config, "test.cfg");
@@ -1668,4 +1675,634 @@ TEST(TetherBackend, PressureAdvanceRestartAfterXyzWipeConservesFilament)
     EXPECT_NEAR(commandedPos(*th, "stepper_y"), 30., 1e-6);
     EXPECT_NEAR(es->stepper()->getCommandedPosition(), 11.5,
                 0.75 * es->stepper()->getStepDist());
+}
+
+// ---------------------------------------------------------------------------
+// Exact transformed geometry (issue #75)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string bedMeshSection(const std::string& extra = {})
+{
+    return "[bed_mesh]\n"
+           "mesh_min = 0,0\n"
+           "mesh_max = 10,10\n"
+           "probe_count = 3,3\n"
+           "mesh_pps = 0,0\n" +
+           extra;
+}
+
+struct BedMeshGeometryFixture {
+    explicit BedMeshGeometryFixture(const std::string& printerExtra =
+                                        "motion_executor = tether\n",
+                                    bool withExtruder = false,
+                                    const std::string& bedMeshExtra = {})
+        : f(cartesianConfig(printerExtra) + bedMeshSection(bedMeshExtra) +
+            (withExtruder ? paExtruderSection() : std::string{}))
+    {
+        th = f.makeToolHead();
+        if (withExtruder) {
+            ext = addTestExtruder(f);
+            if (ext && ext->extruderStepper())
+                ext->extruderStepper()->handleConnect();
+        }
+        ConfigWrapper root = f.section("printer");
+        auto gcmObj = f.printer->loadObject(root, "gcode_move");
+        gcodeMove = dynamic_cast<GCodeMove*>(gcmObj.get());
+        f.printer->loadObject(root, "gcode_arcs");
+        auto obj = f.printer->loadObject(root, "bed_mesh");
+        bedMesh = dynamic_cast<BedMesh*>(obj.get());
+        if (!bedMesh)
+            throw ConfigError("bed_mesh object has unexpected type");
+        MeshParams params;
+        params.minX = 0.;
+        params.maxX = 10.;
+        params.minY = 0.;
+        params.maxY = 10.;
+        params.xCount = 3;
+        params.yCount = 3;
+        params.meshXPPs = 0;
+        params.meshYPPs = 0;
+        params.algo = "direct";
+        auto mesh = std::make_unique<ZMesh>(params, "default");
+        mesh->buildMesh({{0., 0., 0.},
+                         {0., 1., 0.},
+                         {0., 0., 0.}});
+        meshPtr = mesh.get();
+        bedMesh->setMesh(std::move(mesh));
+    }
+
+    tether::motion::NurbsCurve nurbsCurve(
+        const MotionNurbsCurveData& data) const
+    {
+        std::vector<tether::motion::RVec> cps;
+        cps.reserve(data.controlPoints.size());
+        for (const auto& cp : data.controlPoints)
+            cps.push_back({cp[0], cp[1], cp[2], cp[3]});
+        return tether::motion::NurbsCurve(
+            std::move(cps), data.weights, data.knots,
+            static_cast<int>(data.degree));
+    }
+
+    TbFixture f;
+    std::shared_ptr<ToolHead> th;
+    BedMesh* bedMesh = nullptr;
+    GCodeMove* gcodeMove = nullptr;
+    ZMesh* meshPtr = nullptr;
+    PrinterExtruder* ext = nullptr;
+};
+
+} // namespace
+
+TEST(TetherBackendTransformedGeometry, LineCompilesToExactPiecewiseQuadratic)
+{
+    BedMeshGeometryFixture fx;
+    const host::Coord startPos{1., 1., 0.2, 0.};
+    const host::Coord endPos{9., 9., 0.2, 1.};
+    const auto compiled =
+        fx.bedMesh->compileTransformedLine(startPos, endPos, 1.);
+    ASSERT_TRUE(compiled.has_value());
+    EXPECT_EQ(compiled->degree, 3u - 1u);
+    EXPECT_DOUBLE_EQ(compiled->certifiedDeviationMm, 0.);
+
+    // The diagonal crosses the X=5 and Y=5 grid lines simultaneously at
+    // lambda=1/2, producing two exact quadratic Bézier spans.
+    ASSERT_EQ(compiled->controlPoints.size(), 5u);
+    ASSERT_EQ(compiled->knots.size(), 8u);
+    EXPECT_DOUBLE_EQ(compiled->knots[0], 0.);
+    EXPECT_DOUBLE_EQ(compiled->knots[2], 0.);
+    EXPECT_DOUBLE_EQ(compiled->knots[3], 0.5);
+    EXPECT_DOUBLE_EQ(compiled->knots[4], 0.5);
+    EXPECT_DOUBLE_EQ(compiled->knots[5], 1.);
+    EXPECT_DOUBLE_EQ(compiled->knots[7], 1.);
+
+    auto curve = fx.nurbsCurve(*compiled);
+    double maxErr = 0.;
+    double maxEndpointLinearZDeviation = 0.;
+    for (int i = 0; i <= 400; ++i) {
+        const double u = static_cast<double>(i) / 400.;
+        const double x = 1. + 8. * u;
+        const double y = 1. + 8. * u;
+        const double meshZ = fx.meshPtr->calcZ(x, y);
+        const std::array<double, 4> exact{
+            x, y, 0.2 + meshZ, u};
+        const auto actual = curve.evaluate(u);
+        for (size_t axis = 0; axis < 4; ++axis)
+            maxErr = std::max(maxErr,
+                              std::abs(actual[axis] - exact[axis]));
+        const double endpointLinearZ = 0.2 +
+            (1. - u) * fx.meshPtr->calcZ(1., 1.) +
+            u * fx.meshPtr->calcZ(9., 9.);
+        maxEndpointLinearZDeviation = std::max(
+            maxEndpointLinearZDeviation,
+            std::abs(exact[2] - endpointLinearZ));
+    }
+    EXPECT_LT(maxErr, 2e-11) << "maxErr=" << maxErr;
+    EXPECT_GT(maxEndpointLinearZDeviation, 0.3)
+        << "test mesh must distinguish exact quadratic modulation from a chord";
+
+    const auto p0 = curve.evaluate(0.);
+    const auto p1 = curve.evaluate(1.);
+    EXPECT_NEAR(p0[2], 0.2 + fx.meshPtr->calcZ(1., 1.), 1e-12);
+    EXPECT_NEAR(p1[2], 0.2 + fx.meshPtr->calcZ(9., 9.), 1e-12);
+    EXPECT_NEAR(p1[3], 1., 1e-12);
+}
+
+TEST(TetherBackendTransformedGeometry, ArcIsAngleSynchronizedAndDeviationCertified)
+{
+    BedMeshGeometryFixture fx;
+    const host::Coord startPos{10., 5., 0.2, 0.};
+    const host::Coord endPos{5., 10., 0.2, 1.};
+    const host::Coord centerPos{5., 5., 0., 0.};
+    const auto compiled = fx.bedMesh->compileTransformedArc(
+        startPos, endPos, centerPos, MotionArcPlane::XY, false, 1.);
+    ASSERT_TRUE(compiled.has_value());
+    EXPECT_EQ(compiled->degree, 3u);
+    EXPECT_GT(compiled->certifiedDeviationMm, 0.);
+    EXPECT_LE(compiled->certifiedDeviationMm, 1e-4);
+    EXPECT_GT(compiled->controlPoints.size(), 4u)
+        << "adaptive refinement must subdivide the seed circle spans";
+
+    auto curve = fx.nurbsCurve(*compiled);
+    constexpr double pi = 3.14159265358979323846;
+    double maxRadiusErr = 0.;
+    double maxZErr = 0.;
+    double maxEErr = 0.;
+    double maxXyErr = 0.;
+    double maxVectorErr = 0.;
+    for (int i = 0; i <= 1000; ++i) {
+        const double u = static_cast<double>(i) / 1000.;
+        const double theta = 0.5 * pi * u;
+        const double x = 5. + 5. * std::cos(theta);
+        const double y = 5. + 5. * std::sin(theta);
+        const double exactZ = 0.2 + fx.meshPtr->calcZ(x, y);
+        const auto actual = curve.evaluate(u);
+        maxRadiusErr = std::max(
+            maxRadiusErr,
+            std::abs(std::hypot(actual[0] - 5., actual[1] - 5.) - 5.));
+        maxXyErr = std::max(
+            maxXyErr, std::hypot(actual[0] - x, actual[1] - y));
+        maxZErr = std::max(maxZErr, std::abs(actual[2] - exactZ));
+        maxEErr = std::max(maxEErr, std::abs(actual[3] - u));
+        const double dx = actual[0] - x;
+        const double dy = actual[1] - y;
+        const double dz = actual[2] - exactZ;
+        const double de = actual[3] - u;
+        maxVectorErr = std::max(
+            maxVectorErr,
+            std::sqrt(dx * dx + dy * dy + dz * dz + de * de));
+    }
+    // 1e-3 mm is one micron; the configured certificate target is ten
+    // times tighter. E is linear in normalized angle and is represented
+    // exactly by cubic Hermite interpolation.
+    EXPECT_LT(maxRadiusErr, 1e-4) << "maxRadiusErr=" << maxRadiusErr;
+    EXPECT_LT(maxXyErr, 1e-4) << "maxXyErr=" << maxXyErr;
+    EXPECT_LT(maxZErr, 1e-4) << "maxZErr=" << maxZErr;
+    EXPECT_LT(maxEErr, 1e-10) << "maxEErr=" << maxEErr;
+    EXPECT_LE(maxVectorErr,
+              compiled->certifiedDeviationMm * 1.000001 + 1e-12)
+        << "observed=" << maxVectorErr
+        << " certified=" << compiled->certifiedDeviationMm;
+
+    const auto p0 = curve.evaluate(0.);
+    const auto p1 = curve.evaluate(1.);
+    for (size_t axis = 0; axis < 4; ++axis) {
+        EXPECT_NEAR(p0[axis], startPos[axis], 1e-11);
+        EXPECT_NEAR(p1[axis], endPos[axis], 1e-11);
+    }
+}
+
+
+TEST(TetherBackendTransformedGeometry,
+     AdaptiveArcRefinementHonorsConfiguredTolerance)
+{
+    BedMeshGeometryFixture defaultFx;
+    BedMeshGeometryFixture tightFx(
+        "motion_executor = tether\n", false,
+        "transformed_geometry_tolerance = 0.000001\n");
+    const host::Coord startPos{10., 5., 0.2, 0.};
+    const host::Coord endPos{5., 10., 0.2, 1.};
+    const host::Coord centerPos{5., 5., 0., 0.};
+    const auto defaultCurve = defaultFx.bedMesh->compileTransformedArc(
+        startPos, endPos, centerPos, MotionArcPlane::XY, false, 1.);
+    const auto tightCurve = tightFx.bedMesh->compileTransformedArc(
+        startPos, endPos, centerPos, MotionArcPlane::XY, false, 1.);
+    ASSERT_TRUE(defaultCurve.has_value());
+    ASSERT_TRUE(tightCurve.has_value());
+    EXPECT_LE(defaultCurve->certifiedDeviationMm, 1e-4)
+        << "certified=" << defaultCurve->certifiedDeviationMm;
+    EXPECT_LE(tightCurve->certifiedDeviationMm, 1e-6)
+        << "certified=" << tightCurve->certifiedDeviationMm;
+    EXPECT_GT(tightCurve->controlPoints.size(),
+              defaultCurve->controlPoints.size())
+        << "defaultCp=" << defaultCurve->controlPoints.size()
+        << " tightCp=" << tightCurve->controlPoints.size()
+        << " defaultCert=" << defaultCurve->certifiedDeviationMm
+        << " tightCert=" << tightCurve->certifiedDeviationMm;
+}
+
+TEST(TetherBackendTransformedGeometry,
+     ArcCompilerInsertsMeshCellDerivativeBreakpoints)
+{
+    BedMeshGeometryFixture fx;
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double radius = 4.;
+    constexpr double startAngle = -10. * pi / 180.;
+    constexpr double endAngle = 100. * pi / 180.;
+    const host::Coord startPos{
+        5. + radius * std::cos(startAngle),
+        5. + radius * std::sin(startAngle), 0.2, 0.};
+    const host::Coord endPos{
+        5. + radius * std::cos(endAngle),
+        5. + radius * std::sin(endAngle), 0.2, 1.};
+    const host::Coord centerPos{5., 5., 0., 0.};
+    const auto compiled = fx.bedMesh->compileTransformedArc(
+        startPos, endPos, centerPos, MotionArcPlane::XY, false, 1.);
+    ASSERT_TRUE(compiled.has_value());
+    EXPECT_LE(compiled->certifiedDeviationMm, 1e-4);
+
+    // The CCW 110° arc crosses the interior Y=5 grid line at theta=0 and
+    // the interior X=5 grid line at theta=90°. Those bilinear-cell
+    // derivative discontinuities must be exact NURBS knots, not smoothed
+    // adaptive-fit artifacts.
+    const double yCrossSigma = 10. / 110.;
+    const double xCrossSigma = 100. / 110.;
+    const auto hasKnot = [&](double sigma) {
+        return std::any_of(compiled->knots.begin(), compiled->knots.end(),
+                           [&](double k) {
+                               return std::abs(k - sigma) < 1e-9;
+                           });
+    };
+    EXPECT_TRUE(hasKnot(yCrossSigma));
+    EXPECT_TRUE(hasKnot(xCrossSigma));
+
+    auto curve = fx.nurbsCurve(*compiled);
+    double maxXyErr = 0.;
+    double maxZErr = 0.;
+    for (int i = 0; i <= 600; ++i) {
+        const double u = static_cast<double>(i) / 600.;
+        const double theta = startAngle +
+            (endAngle - startAngle) * u;
+        const double x = 5. + radius * std::cos(theta);
+        const double y = 5. + radius * std::sin(theta);
+        const auto actual = curve.evaluate(u);
+        maxXyErr = std::max(maxXyErr,
+                            std::hypot(actual[0] - x, actual[1] - y));
+        maxZErr = std::max(
+            maxZErr,
+            std::abs(actual[2] - (0.2 + fx.meshPtr->calcZ(x, y))));
+    }
+    EXPECT_LT(maxXyErr, 1e-4) << "maxXyErr=" << maxXyErr;
+    EXPECT_LT(maxZErr, 2e-4) << "maxZErr=" << maxZErr;
+}
+
+TEST(TetherBackendTransformedGeometry,
+     ClockwiseArcUsesNegativeAngularSweep)
+{
+    BedMeshGeometryFixture fx;
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double radius = 4.;
+    const host::Coord startPos{9., 6., 0.2, 0.3};
+    const host::Coord endPos{5., 2., 0.2, 0.3};
+    const host::Coord centerPos{5., 6., 0., 0.};
+    const auto compiled = fx.bedMesh->compileTransformedArc(
+        startPos, endPos, centerPos, MotionArcPlane::XY, true, 1.);
+    ASSERT_TRUE(compiled.has_value());
+
+    auto curve = fx.nurbsCurve(*compiled);
+    double maxXyErr = 0.;
+    double maxEErr = 0.;
+    for (int i = 0; i <= 400; ++i) {
+        const double u = static_cast<double>(i) / 400.;
+        const double theta = -0.5 * pi * u;
+        const double x = 5. + radius * std::cos(theta);
+        const double y = 6. + radius * std::sin(theta);
+        const auto actual = curve.evaluate(u);
+        maxXyErr = std::max(maxXyErr,
+                            std::hypot(actual[0] - x, actual[1] - y));
+        maxEErr = std::max(maxEErr, std::abs(actual[3] - 0.3));
+    }
+    EXPECT_LT(maxXyErr, 1e-4) << "maxXyErr=" << maxXyErr;
+    EXPECT_LT(maxEErr, 1e-11) << "maxEErr=" << maxEErr;
+}
+
+
+TEST(TetherBackendTransformedGeometry,
+     NativeNurbsTrajectoryStaysOnCertifiedGeometry)
+{
+    BedMeshGeometryFixture fx;
+    const host::Coord startPos{10., 5., 0.2, 0.};
+    const host::Coord endPos{5., 10., 0.2, 0.};
+    const host::Coord centerPos{5., 5., 0., 0.};
+    const auto compiled = fx.bedMesh->compileTransformedArc(
+        startPos, endPos, centerPos, MotionArcPlane::XY, false, 1.);
+    ASSERT_TRUE(compiled.has_value());
+
+    TetherMotionBackend backend;
+    backend.setPrintTimeAnchor(100.);
+    backend.setPosition({startPos[0], startPos[1], startPos[2],
+                         startPos[3]});
+    backend.moveNurbs(*compiled, 600.);
+    backend.flush();
+    ASSERT_GT(backend.pendingWindows(), 0u);
+    const double endPrintTime = backend.plannedPrintTime();
+    ASSERT_GT(endPrintTime, 100.);
+
+    double maxRadiusErr = 0.;
+    double maxZErr = 0.;
+    double maxEErr = 0.;
+    for (int i = 0; i <= 300; ++i) {
+        const double printTime =
+            100. + (endPrintTime - 100.) * i / 300.;
+        const auto pos = backend.rawPositionAtPrintTime(printTime);
+        maxRadiusErr = std::max(
+            maxRadiusErr,
+            std::abs(std::hypot(pos[0] - 5., pos[1] - 5.) - 5.));
+        maxZErr = std::max(
+            maxZErr,
+            std::abs(pos[2] -
+                     (0.2 + fx.meshPtr->calcZ(pos[0], pos[1]))));
+        maxEErr = std::max(maxEErr, std::abs(pos[3]));
+    }
+    EXPECT_LT(maxRadiusErr, 1e-4) << "maxRadiusErr=" << maxRadiusErr;
+    EXPECT_LT(maxZErr, 1e-4) << "maxZErr=" << maxZErr;
+    EXPECT_LT(maxEErr, 1e-10) << "maxEErr=" << maxEErr;
+}
+
+TEST(TetherBackendTransformedGeometry,
+     FadeFactorScalesCompiledMeshOffset)
+{
+    BedMeshGeometryFixture fx;
+    const host::Coord startPos{1., 1., 0.2, 0.};
+    const host::Coord endPos{9., 9., 0.2, 0.5};
+    const auto line = fx.bedMesh->compileTransformedLine(
+        startPos, endPos, 0.5);
+    ASSERT_TRUE(line.has_value());
+    auto lineCurve = fx.nurbsCurve(*line);
+    double maxLineZErr = 0.;
+    for (int i = 0; i <= 200; ++i) {
+        const double u = static_cast<double>(i) / 200.;
+        const double x = 1. + 8. * u;
+        const double y = 1. + 8. * u;
+        const auto pos = lineCurve.evaluate(u);
+        maxLineZErr = std::max(
+            maxLineZErr,
+            std::abs(pos[2] -
+                     (0.2 + 0.5 * fx.meshPtr->calcZ(x, y))));
+    }
+    EXPECT_LT(maxLineZErr, 2e-11) << "maxLineZErr=" << maxLineZErr;
+
+    const host::Coord arcStart{1., 1., 0.2, 0.};
+    const host::Coord arcEnd{5., 5., 0.2, 0.5};
+    const auto arc = fx.bedMesh->compileTransformedArc(
+        arcStart, arcEnd, {1., 5., 0., 0.}, MotionArcPlane::XY, false,
+        0.5);
+    ASSERT_TRUE(arc.has_value());
+    auto arcCurve = fx.nurbsCurve(*arc);
+    constexpr double pi = 3.14159265358979323846;
+    double maxArcZErr = 0.;
+    for (int i = 0; i <= 200; ++i) {
+        const double u = static_cast<double>(i) / 200.;
+        const double theta = -0.5 * pi + 0.5 * pi * u;
+        const double x = 1. + 4. * std::cos(theta);
+        const double y = 5. + 4. * std::sin(theta);
+        const auto pos = arcCurve.evaluate(u);
+        maxArcZErr = std::max(
+            maxArcZErr,
+            std::abs(pos[2] -
+                     (0.2 + 0.5 * fx.meshPtr->calcZ(x, y))));
+    }
+    EXPECT_LT(maxArcZErr, 1e-4) << "maxArcZErr=" << maxArcZErr;
+}
+
+TEST(TetherBackendTransformedGeometry,
+     VaryingFadeFactorRejectsSingleNativeArc)
+{
+    BedMeshGeometryFixture fx(
+        "motion_executor = tether\n", false,
+        "fade_start = 1\nfade_end = 3\nfade_target = 0\n");
+    const host::Coord startPos{10., 5., 1.5, 0.};
+    const host::Coord endPos{5., 10., 1.5, 0.};
+
+    // canMoveArc is a current-move query: the transformed start must be
+    // continuous with the physical executor chain. At logical Z=1.5 the
+    // fade factor is 0.75; the mesh correction is zero at the (10,5)
+    // boundary point used here.
+    fx.th->setPosition({10., 5., 1.5, 0.});
+    EXPECT_TRUE(fx.bedMesh->canMoveArc(startPos, endPos,
+                                       MotionArcPlane::XY));
+    const host::Coord fadedEnd{5., 10., 2.5, 0.};
+    EXPECT_FALSE(fx.bedMesh->canMoveArc(startPos, fadedEnd,
+                                        MotionArcPlane::XY));
+    EXPECT_FALSE(fx.bedMesh->canMoveArc(startPos, endPos,
+                                        MotionArcPlane::XZ));
+}
+
+TEST(TetherBackendTransformedGeometry,
+     FadeBoundaryDiscontinuityUsesCompatibilityFallback)
+{
+    // Upstream fade semantics can make the mesh correction discontinuous
+    // when the target-Z fade factor changes at a move boundary. That jump
+    // is not representable as one continuous native curve. The transform
+    // must fall back to the upstream-compatible splitter instead of
+    // throwing the executor's start-continuity error.
+    BedMeshGeometryFixture fx(
+        "motion_executor = tether\n", false,
+        "fade_start = 1\nfade_end = 3\nfade_target = 0\n");
+    fx.f.homeAllAxes(*fx.th);
+    auto* mq = testMotionQueuing(fx.f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(fx.f.reactor.monotonic());
+
+    fx.bedMesh->getPosition();
+    ASSERT_NO_THROW(fx.bedMesh->move({1., 1., 1.5, 0.}, 60.));
+    fx.th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    fx.f.pumpSteps();
+
+    // At the endpoint the fade factor is 0.75 and the mesh correction at
+    // (1,1) is 0.04 mm, so physical Z is 1.5 + 0.03.
+    const double xyStep = 1. / 80.;
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_x"), 1., 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_y"), 1., 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_z"), 1.53, 1.5 * xyStep);
+    EXPECT_FALSE(fx.f.printer->isShutdown());
+}
+
+TEST(TetherBackendTransformedGeometry, DirectLineAndArcExecuteThroughNativeBackend)
+{
+    BedMeshGeometryFixture fx("motion_executor = tether\n", true);
+    ASSERT_NE(fx.ext, nullptr);
+    ASSERT_NE(fx.ext->extruderStepper(), nullptr);
+    fx.f.homeAllAxes(*fx.th);
+    auto* mq = testMotionQueuing(fx.f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(fx.f.reactor.monotonic());
+
+    // Origin is on a zero mesh corner, so the first transformed line is
+    // continuous with the untransformed homing position. The line carries
+    // extrusion; the following quarter-circle arc carries more extrusion.
+    fx.bedMesh->getPosition(); // synchronize the transform's logical state
+    fx.bedMesh->move({1., 1., 0.2, 0.25}, 60.);
+    fx.bedMesh->moveArc(
+        {1., 1., 0.2, 0.25}, {1.5, 1.5, 0.2, 0.75},
+        {1., 1.5, 0., 0.}, MotionArcPlane::XY, false, 60.);
+
+    fx.th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    fx.f.pumpSteps();
+
+    const double expectedZ =
+        0.2 + fx.meshPtr->calcZ(1.5, 1.5);
+    const double xyStep = 1. / 80.; // rotation 40mm, 16 microsteps, 200 full steps
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_x"), 1.5, 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_y"), 1.5, 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_z"), expectedZ, 0.75 * xyStep);
+    EXPECT_NEAR(fx.ext->extruderStepper()->stepper()->getCommandedPosition(),
+                0.75, 0.75 * fx.ext->extruderStepper()->stepper()->getStepDist());
+    EXPECT_FALSE(fx.f.printer->isShutdown());
+}
+
+TEST(TetherBackendTransformedGeometry,
+     DirectLineAndArcWithoutExtrusionExecuteThroughNativeBackend)
+{
+    // Transform on × line/arc × extrusion off. E remains exactly constant,
+    // so the native curve must be accepted even when no extruder object is
+    // present in the printer config.
+    BedMeshGeometryFixture fx("motion_executor = tether\n", false);
+    fx.f.homeAllAxes(*fx.th);
+    auto* mq = testMotionQueuing(fx.f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(fx.f.reactor.monotonic());
+
+    fx.bedMesh->getPosition();
+    fx.bedMesh->move({1., 1., 0.2, 0.}, 60.);
+    fx.bedMesh->moveArc(
+        {1., 1., 0.2, 0.}, {1.5, 1.5, 0.2, 0.},
+        {1., 1.5, 0., 0.}, MotionArcPlane::XY, false, 60.);
+
+    fx.th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    fx.f.pumpSteps();
+
+    const double expectedZ = 0.2 + fx.meshPtr->calcZ(1.5, 1.5);
+    const double xyStep = 1. / 80.;
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_x"), 1.5, 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_y"), 1.5, 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_z"), expectedZ,
+                0.75 * xyStep);
+    EXPECT_FALSE(fx.f.printer->isShutdown());
+}
+
+TEST(TetherBackendTransformedGeometry,
+     UntransformedLineAndArcWithExtrusionExecuteThroughNativeBackend)
+{
+    // Transform off × line/arc × extrusion on: the same backend execution
+    // matrix leg without a move transform, using the native rational arc.
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection());
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    ASSERT_NE(ext->extruderStepper(), nullptr);
+    ext->extruderStepper()->handleConnect();
+    f.homeAllAxes(*th);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+
+    th->move({1., 1., 0.2, 0.25}, 60.);
+    th->moveArc({1.5, 1.5, 0.2, 0.75}, {1., 1.5, 0., 0.},
+                MotionArcPlane::XY, false, 60.);
+
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+
+    const double xyStep = 1. / 80.;
+    EXPECT_NEAR(commandedPos(*th, "stepper_x"), 1.5, 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*th, "stepper_y"), 1.5, 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*th, "stepper_z"), 0.2, 0.75 * xyStep);
+    EXPECT_NEAR(ext->extruderStepper()->stepper()->getCommandedPosition(),
+                0.75,
+                0.75 * ext->extruderStepper()->stepper()->getStepDist());
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackendTransformedGeometry,
+     UntransformedLineAndArcWithoutExtrusionExecuteThroughNativeBackend)
+{
+    // Transform off × line/arc × extrusion off.
+    TbFixture f(cartesianConfig("motion_executor = tether\n"));
+    auto th = f.makeToolHead();
+    f.homeAllAxes(*th);
+    auto* mq = testMotionQueuing(f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(f.reactor.monotonic());
+
+    th->move({1., 1., 0.2, 0.}, 60.);
+    th->moveArc({1.5, 1.5, 0.2, 0.}, {1., 1.5, 0., 0.},
+                MotionArcPlane::XY, false, 60.);
+
+    th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    f.pumpSteps();
+
+    const double xyStep = 1. / 80.;
+    EXPECT_NEAR(commandedPos(*th, "stepper_x"), 1.5, 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*th, "stepper_y"), 1.5, 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*th, "stepper_z"), 0.2, 0.75 * xyStep);
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackendTransformedGeometry, GcodeArcUsesNativeTransformedPath)
+{
+    BedMeshGeometryFixture fx("motion_executor = tether\n", true);
+    ASSERT_NE(fx.ext, nullptr);
+    ASSERT_NE(fx.ext->extruderStepper(), nullptr);
+    fx.f.homeAllAxes(*fx.th);
+    auto* mq = testMotionQueuing(fx.f);
+    ASSERT_NE(mq, nullptr);
+    mq->stats(fx.f.reactor.monotonic());
+    auto* dispatch = dynamic_cast<GcodeDispatch*>(
+        fx.f.printer->lookupObject("gcode", nullptr).get());
+    ASSERT_NE(dispatch, nullptr);
+    fx.f.printer->sendEvent("klippy:ready");
+
+    ASSERT_NO_THROW(dispatch->processCommands(
+        {"G1 X1 Y1 Z0.2 E0.25 F600"}, false));
+    ASSERT_TRUE(fx.gcodeMove->moveTransform() != nullptr);
+    ASSERT_TRUE(fx.gcodeMove->moveTransform()->canMoveArc(
+        fx.gcodeMove->lastPosition(), {1.5, 1.5, 0.2, 0.75},
+        MotionArcPlane::XY));
+    ASSERT_NO_THROW(dispatch->processCommands(
+        {"G3 X1.5 Y1.5 I0 J0.5 E0.75 F600"}, false));
+
+    fx.th->flushStepGeneration();
+    ASSERT_NO_THROW(mq->flushAllStepsSync());
+    fx.f.pumpSteps();
+
+    const double expectedZ =
+        0.2 + fx.meshPtr->calcZ(1.5, 1.5);
+    const double xyStep = 1. / 80.;
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_x"), 1.5, 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_y"), 1.5, 0.75 * xyStep);
+    EXPECT_NEAR(commandedPos(*fx.th, "stepper_z"), expectedZ, 0.75 * xyStep);
+    EXPECT_NEAR(fx.ext->extruderStepper()->stepper()->getCommandedPosition(),
+                0.75, 0.75 * fx.ext->extruderStepper()->stepper()->getStepDist());
+    EXPECT_FALSE(fx.f.printer->isShutdown());
+}
+
+TEST(TetherBackendTransformedGeometry, TrapqBackendKeepsCompatibilityFallback)
+{
+    // Without motion_executor=tether the transform must remain on the
+    // upstream MoveSplitter compatibility path rather than failing.
+    BedMeshGeometryFixture fx("", false);
+    fx.f.homeAllAxes(*fx.th);
+    fx.bedMesh->getPosition();
+    ASSERT_NO_THROW(fx.bedMesh->move({1., 1., 0.2, 0.}, 60.));
+    EXPECT_FALSE(fx.bedMesh->canMoveArc(
+        {1., 1., 0.2, 0.}, {1.5, 1.5, 0.2, 0.},
+        MotionArcPlane::XY));
 }

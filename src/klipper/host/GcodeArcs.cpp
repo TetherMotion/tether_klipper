@@ -196,8 +196,8 @@ void GCodeArcs::planArc(const std::array<double, 4>& currentPos,
     // Native continuous arcs: the Tether motion backend consumes circular
     // interpolation geometrically instead of upstream-compatible chord
     // rasterization. Fall back to the exact upstream path when no native
-    // backend is active, a move transform (bed mesh etc.) is installed,
-    // or the endpoint is not radially consistent with the requested
+    // backend is active, the installed move transform cannot compile the
+    // arc natively, or the endpoint is not radially consistent with the requested
     // center (upstream tolerates that by forcing the final chord point).
     const double radius = std::hypot(r_P, r_Q);
     const double end_radius = std::hypot(rt_Alpha, rt_Beta);
@@ -212,8 +212,29 @@ void GCodeArcs::planArc(const std::array<double, 4>& currentPos,
     else
         nativePlanesKnown = false;
 
+    const std::optional<double> asE =
+        gcmd.params().find("E") ? std::optional<double>(gcmd.getFloat("E"))
+                                : std::nullopt;
+
+    bool transformCanUseNative = gcodeMove_->moveTransform() == nullptr;
+    if (!transformCanUseNative) {
+        Coord logicalStart(currentPos.begin(), currentPos.end());
+        Coord logicalEnd(4, 0.);
+        for (size_t i = 0; i < 3; ++i)
+            logicalEnd[i] = targetPos[i];
+        logicalEnd[3] = currentPos[3];
+        if (asE) {
+            logicalEnd[3] = absoluteExtrude
+                ? *asE
+                : currentPos[3] + *asE;
+        }
+        transformCanUseNative =
+            gcodeMove_->moveTransform()->canMoveArc(
+                logicalStart, logicalEnd, nativePlane);
+    }
+
     if (nativePlanesKnown && std::abs(end_radius - radius) <= 1e-6 &&
-        gcodeMove_->moveTransform() == nullptr) {
+        transformCanUseNative) {
         if (auto thObj = printer_->lookupObject("toolhead", nullptr)) {
             if (auto th = std::dynamic_pointer_cast<ToolHead>(thObj)) {
                 if (auto* backend = th->motionBackend();
@@ -240,9 +261,6 @@ void GCodeArcs::planArc(const std::array<double, 4>& currentPos,
     const double theta_per_segment = angular_travel / segments;
     const double linear_per_segment = linear_travel / segments;
 
-    const std::optional<double> asE =
-        gcmd.params().find("E") ? std::optional<double>(gcmd.getFloat("E"))
-                                : std::nullopt;
     const std::optional<double> asF =
         gcmd.params().find("F") ? std::optional<double>(gcmd.getFloat("F"))
                                 : std::nullopt;

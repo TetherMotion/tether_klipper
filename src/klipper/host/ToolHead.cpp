@@ -21,6 +21,7 @@
 #include "tether/klipper/motion/MotionBackend.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
 #include "tether/klipper/motion/TetherMotionBackend.hpp"
+#include "tether/motion_planner/geometry/NurbsCurve.hpp"
 
 namespace tether::klipper::host {
 
@@ -660,6 +661,92 @@ void ToolHead::moveArc(const Coord& newPos, const Coord& center,
     backend_->moveArc(newPos, center, plane, clockwise, feedMmPerMin);
     if (auto* pe = dynamic_cast<PrinterExtruder*>(getExtruder()))
         pe->setLastPosition(newPos.size() > 3 ? newPos[3]
+                                              : commandedPos_[3]);
+    syncBackendMotion();
+    if (printTime_ > needCheckPause_)
+        checkPause();
+}
+
+void ToolHead::moveNurbs(const motion::MotionNurbsCurveData& curve,
+                         double speed)
+{
+    if (!backend_ || !backend_->supportsNativeNurbs())
+        throw CommandError(
+            "Active motion backend does not support native NURBS geometry");
+    if (curve.controlPoints.size() < 2 || curve.degree == 0)
+        throw CommandError("Invalid native NURBS move geometry");
+
+    std::vector<tether::motion::RVec> cps;
+    cps.reserve(curve.controlPoints.size());
+    for (const auto& cp4 : curve.controlPoints) {
+        tether::motion::RVec cp = tether::motion::RVec::zero(4);
+        for (size_t i = 0; i < 4; ++i)
+            cp[i] = cp4[i];
+        cps.push_back(cp);
+    }
+    std::vector<double> weights = curve.weights;
+    if (weights.empty())
+        weights.assign(curve.controlPoints.size(), 1.);
+    tether::motion::NurbsCurve measure(
+        cps, weights, curve.knots, static_cast<int>(curve.degree));
+
+    Coord endPos(commandedPos_.size(), 0.);
+    if (endPos.size() < 4)
+        endPos.resize(4, 0.);
+    for (size_t i = 0; i < 4; ++i)
+        endPos[i] = curve.controlPoints.back()[i];
+
+    // Validate dense invisible proxies, mirroring moveArc(). The queued
+    // geometry remains the continuous NURBS curve itself; the proxies only
+    // preserve the upstream checkMove contract along nonlinear transformed
+    // paths whose excursions need not lie on the endpoint chord.
+    const double lengthMm = measure.length();
+    const int validationSegments = static_cast<int>(std::clamp(
+        std::ceil(lengthMm / 0.5), 8., 256.));
+    Coord prev = commandedPos_;
+    double maxCruiseV2 = std::numeric_limits<double>::infinity();
+    for (int i = 1; i <= validationSegments; ++i) {
+        const double frac = static_cast<double>(i) / validationSegments;
+        // Sample uniformly in distance rather than NURBS parameter. The
+        // transformed-arc parameter is angular progress, whose spatial
+        // speed is intentionally nonuniform under mesh modulation.
+        const auto pos = measure.evaluate(
+            measure.invertLength(frac * lengthMm));
+        Coord cur = commandedPos_;
+        if (cur.size() < 4)
+            cur.resize(4, 0.);
+        for (size_t axis = 0; axis < 4; ++axis)
+            cur[axis] = pos[axis];
+        if (i == validationSegments)
+            cur = endPos;
+
+        motion::Move proxy(moveContext(), prev, cur, speed);
+        if (proxy.moveD != 0.) {
+            if (proxy.isKinematicMove)
+                kin_->checkMove(proxy);
+            for (size_t e = 0; e < extraAxes_.size(); ++e) {
+                if (e + 3 < proxy.axesD.size() && proxy.axesD[e + 3] != 0.)
+                    extraAxes_[e]->checkMove(proxy, e + 3);
+            }
+            maxCruiseV2 = std::min(maxCruiseV2, proxy.maxCruiseV2);
+        }
+        prev = cur;
+    }
+    if (!std::isfinite(maxCruiseV2))
+        maxCruiseV2 = speed * speed;
+
+    commandedPos_ = endPos;
+    if (!specialQueuingState_.empty()) {
+        specialQueuingState_.clear();
+        needCheckPause_ = -1.;
+        calcPrintTime();
+        backend_->setPrintTimeAnchor(printTime_);
+    }
+    const double feedMmPerMin =
+        60. * std::sqrt(std::max(0., maxCruiseV2));
+    backend_->moveNurbs(curve, feedMmPerMin);
+    if (auto* pe = dynamic_cast<PrinterExtruder*>(getExtruder()))
+        pe->setLastPosition(endPos.size() > 3 ? endPos[3]
                                               : commandedPos_[3]);
     syncBackendMotion();
     if (printTime_ > needCheckPause_)

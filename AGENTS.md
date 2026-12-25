@@ -320,6 +320,42 @@ bounding is future work. The LPV controllers (OverlapAdd/ARX/state-
 space) are not yet integrated — they need a pressure/flow observer
 story that does not exist yet.
 
+## Native transformed geometry in the Tether executor (issue #75)
+
+With `motion_executor = tether`, bed-mesh moves no longer rasterize the
+transformed path into upstream compatibility chords. `BedMesh` compiles
+the full XYZE transform directly into kernel NURBS and `ToolHead` queues
+it through `MotionBackend::moveNurbs` / `MotionExecutor::moveNurbs`:
+
+- Straight lines are analytically exact piecewise-quadratic non-rational
+  NURBS. Inside one bilinear mesh cell z(x,y) is quadratic along the
+  line; mesh-cell crossings are full-multiplicity knots because the
+  bilinear surface is only C0 there.
+- Arcs are adaptive cubic Hermite NURBS in normalized angular progress.
+  Mesh-cell circle/grid intersections are exact derivative breakpoints.
+  Logical Z and E remain exactly linear in circular angle; mesh Z is
+  fitted adaptively. The certificate is the scalar cubic-Hermite
+  remainder `max|f^(4)| h^4/384`, using the exact trigonometric
+  coefficients of bilinear mesh height composed with the circle. Thus
+  the bound covers every parameter value rather than being a dense-sample
+  maximum. Configure it with `[bed_mesh] transformed_geometry_tolerance`
+  (default `0.0001` mm; must be > 0).
+- Native transformed arcs are XY-plane only and require a constant
+  bed-mesh fade factor over the move. Native geometry is used only when
+  the transformed start is continuous with the physical executor chain;
+  upstream fade transitions can be discontinuous at move boundaries and
+  deliberately remain on the compatibility path. Otherwise the
+  compatibility path is used/rejected exactly as upstream. Non-native
+  backends keep the upstream MoveSplitter/chord fallbacks.
+- `ToolHead::moveNurbs` keeps the upstream `checkMove` contract by
+  validating dense invisible proxy moves, but queues only the continuous
+  curve. Feed conversion preserves Klipper spatial XYZ feed semantics
+  while the executor geometry remains full-dimensional XYZE.
+- `TetherMotionBackend::rawPositionAtPrintTime` is public diagnostic
+  access to the nominal continuous trajectory (before MCU step
+  quantization); regression tests use it to prove planned transformed
+  arcs stay on the certified circle/mesh geometry.
+
 ## Klipper↔Modbus bridge
 
 `include/tether/modbus/klp/ModbusObjects.hpp` exposes klippy printer objects

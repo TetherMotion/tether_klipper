@@ -43,6 +43,11 @@
 #include "tether/klipper/host/ReactorTask.hpp"
 #include "tether/klipper/host/StatusTypes.hpp"
 
+namespace tether::klipper::motion {
+struct MotionNurbsCurveData;
+enum class MotionArcPlane : int;
+}
+
 namespace tether::klipper::host {
 
 class ConfigWrapper;
@@ -107,6 +112,22 @@ public:
 
     /// Upstream calc_z.
     double calcZ(double x, double y) const;
+    /**
+     * @brief Bilinear value plus exact cell-interior partial derivatives.
+     *
+     * Outside the mesh the upstream clamped lookup is directionally
+     * constant, so the corresponding partial derivative is exactly zero.
+     * At cell boundaries the derivative is inherently one-sided; callers
+     * that need a side-specific derivative should evaluate infinitesimally
+     * inside that side.
+     * @return {z, dz/dx, dz/dy}
+     */
+    std::array<double, 3> calcZAndGradient(double x, double y) const;
+    /// Interpolated mesh-grid dimensions/coordinates in mesh coordinates.
+    int meshXCount() const { return meshXCount_; }
+    int meshYCount() const { return meshYCount_; }
+    double xGridCoordinate(int index) const { return getXCoordinate(index); }
+    double yGridCoordinate(int index) const { return getYCoordinate(index); }
     /// Upstream get_z_range / get_z_average (average rounded half-even
     /// to 2 decimals like Python round()).
     std::pair<double, double> getZRange() const;
@@ -422,7 +443,54 @@ public:
     // -- MoveTransform ------------------------------------------------------
     void move(const Coord& newPos, double speed) override;
     Coord getPosition() const override;
+    bool canMoveArc(const Coord& startPos, const Coord& endPos,
+                    motion::MotionArcPlane plane) const override;
+    void moveArc(const Coord& startPos, const Coord& endPos,
+                 const Coord& center, motion::MotionArcPlane plane,
+                 bool clockwise, double speed) override;
 
+    /**
+     * @brief Compile the exact bilinear-mesh transform of one straight
+     * logical move as a degree-2 piecewise polynomial NURBS in XYZE.
+     *
+     * Within each interpolated mesh cell z(x,y) is bilinear; substituting
+     * the straight X/Y interpolation makes the transformed Z exactly
+     * quadratic in the logical line parameter. The returned curve is
+     * therefore analytic, not fitted, with certifiedDeviationMm == 0.
+     */
+    std::optional<motion::MotionNurbsCurveData> compileTransformedLine(
+        const Coord& prevPos, const Coord& nextPos, double factor) const;
+
+    /**
+     * @brief Compile a mesh-transformed XY-plane circular/helical arc as
+     * an adaptive cubic Hermite NURBS in XYZE.
+     *
+     * The exact transformed curve is transcendental and therefore not a
+     * finite rational NURBS. This compiler preserves exact endpoint and
+     * derivative data at every adaptive knot and certifies the interior
+     * deviation with the analytic cubic-Hermite remainder bound; the
+     * certificate is stored in the returned curve. Mesh-cell derivative
+     * discontinuities are inserted as exact
+     * breakpoints whenever the circular X/Y path crosses a grid line.
+     */
+    std::optional<motion::MotionNurbsCurveData> compileTransformedArc(
+        const Coord& prevPos, const Coord& nextPos, const Coord& center,
+        motion::MotionArcPlane plane, bool clockwise, double factor) const;
+
+private:
+    /**
+     * True when the transformed start position is continuous with the
+     * physical position currently chained in the toolhead/executor. Fade
+     * transitions can make upstream bed-mesh correction discontinuous at a
+     * move boundary; those transitions intentionally remain on the
+     * compatibility splitter because a continuous native curve cannot
+     * represent an instantaneous correction jump.
+     */
+    bool nativeStartContinuous(const ToolHead& toolhead,
+                               const Coord& logicalStart,
+                               double factor) const;
+
+public:
     // -- Upstream API used by calibrate/profile code ------------------------
     void setMesh(std::unique_ptr<ZMesh> mesh);
     ZMesh* getMesh() const { return zMesh_.get(); }
@@ -461,6 +529,8 @@ private:
     mutable std::vector<double> lastPosition_ = {0., 0., 0., 0.};
 
     double horizontalMoveZ_ = 5.;
+    /// Certified-deviation target for transcendental transformed curves (mm).
+    double transformedGeometryTolerance_ = 1e-4;
     double fadeStart_ = 1., fadeEnd_ = 0., fadeDist_ = 0.;
     static constexpr double kFadeDisable = 0x7FFFFFFF;
     bool logFadeComplete_ = false;

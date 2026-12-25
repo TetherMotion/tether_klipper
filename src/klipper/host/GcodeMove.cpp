@@ -344,13 +344,10 @@ void GCodeMove::cmdArc(GcodeCommand& gcmd,
                        const std::array<double, 2>& offset,
                        motion::MotionArcPlane plane, bool clockwise)
 {
-    if (moveTransform_ != nullptr)
-        throw CommandError(
-            "Native G2/G3 arcs are unavailable while a move transform is active");
-
     const Coord startPos = lastPosition_;
     consumeMoveParams(gcmd);
     const Coord targetPos = lastPosition_;
+    const bool transformArc = moveTransform_ != nullptr;
 
     int alphaAxis = 0, betaAxis = 1;
     switch (plane) {
@@ -367,6 +364,15 @@ void GCodeMove::cmdArc(GcodeCommand& gcmd,
         center.resize(4, 0.);
     center[alphaAxis] = startPos.at(alphaAxis) + offset[0];
     center[betaAxis] = startPos.at(betaAxis) + offset[1];
+
+    if (transformArc) {
+        if (!moveTransform_->canMoveArc(startPos, targetPos, plane))
+            throw CommandError(
+                "Native G2/G3 arcs are unavailable for this move transform");
+        moveTransform_->moveArc(startPos, targetPos, center, plane,
+                                clockwise, speed_);
+        return;
+    }
 
     ToolHead& toolhead = lookupToolHead(*printer_);
     toolhead.moveArc(targetPos, center, plane, clockwise, speed_);

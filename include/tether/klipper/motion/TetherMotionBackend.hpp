@@ -210,6 +210,9 @@ public:
                  const std::vector<double>& center,
                  MotionArcPlane plane, bool clockwise,
                  double feedMmPerMin) override;
+    bool supportsNativeNurbs() const override { return true; }
+    void moveNurbs(const MotionNurbsCurveData& curve,
+                   double feedMmPerMin) override;
     void flush() override;
     void dwell(double seconds) override;
     void setPosition(const std::vector<double>& newPos) override;
@@ -264,6 +267,14 @@ public:
 
     // -- Inspection ----------------------------------------------------
 
+    /// Raw (unshaped) Cartesian+extruder position over absolute print
+    /// time, evaluated across the committed window queue. Positions
+    /// outside the committed range clamp to the nearest boundary, which
+    /// is exact whenever the machine is at rest there. This is a
+    /// diagnostic/introspection view of the nominal continuous trajectory;
+    /// MCU step quantization is intentionally downstream of it.
+    MotionPlanner::Vec<4, double> rawPositionAtPrintTime(double t) const;
+
     /// Number of plan windows currently queued for step generation.
     size_t pendingWindows() const;
     /// Number of retained cross-window PA profile segments.
@@ -306,12 +317,6 @@ private:
     ShaperPulses shaperPulses_[3];
     double shaperPreActive_ = 0.;  ///< max positive pulse time over axes
     double shaperPostActive_ = 0.;///< max negative pulse extent over axes
-
-    /// Raw (unshaped) Cartesian+extruder position over absolute print
-    /// time, evaluated across the committed window queue. Positions
-    /// outside the committed range clamp to the nearest boundary, which
-    /// is exact whenever the machine is at rest there.
-    MotionPlanner::Vec<4, double> rawPositionAtPrintTime(double t) const;
 
     /// Metadata parallel to the executor's pending-move list. Moves are
     /// transferred to planningMoveMeta_ only for the synchronous duration

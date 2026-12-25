@@ -23,6 +23,7 @@
 #include "tether/klipper/host/PythonLiteral.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
 #include "tether/klipper/host/Webhooks.hpp"
+#include "tether/klipper/motion/MotionBackend.hpp"
 #include "tether/klipper/klippy/JsonValue.hpp"
 
 namespace tether::klipper::host {
@@ -518,6 +519,50 @@ double ZMesh::calcZ(double x, double y) const
                              tbl[static_cast<size_t>(yidx + 1)]
                                  [static_cast<size_t>(xidx + 1)]);
     return pyLerp(ty, z0, z1);
+}
+
+std::array<double, 3> ZMesh::calcZAndGradient(double x, double y) const
+{
+    if (!meshMatrix_)
+        return {0., 0., 0.};
+    const auto& tbl = *meshMatrix_;
+    const double xg = x + meshOffsets_[0];
+    const double yg = y + meshOffsets_[1];
+
+    const auto indexFor = [](double coord, double meshMin, double meshDist,
+                             int meshCnt) {
+        const double meshMax = meshMin + meshDist * (meshCnt - 1);
+        int idx = static_cast<int>(
+            std::floor((coord - meshMin) / meshDist));
+        idx = static_cast<int>(pyConstrain(idx, 0, meshCnt - 2));
+        const double c = meshMin + meshDist * idx;
+        double t = (coord - c) / meshDist;
+        t = pyConstrain(t, 0., 1.);
+        const bool inside = coord >= meshMin && coord <= meshMax;
+        return std::tuple<double, int, bool>{t, idx, inside};
+    };
+    const auto [tx, xidx, xInside] =
+        indexFor(xg, meshXMin_, meshXDist_, meshXCount_);
+    const auto [ty, yidx, yInside] =
+        indexFor(yg, meshYMin_, meshYDist_, meshYCount_);
+
+    const double z00 = tbl[static_cast<size_t>(yidx)]
+                          [static_cast<size_t>(xidx)];
+    const double z10 = tbl[static_cast<size_t>(yidx)]
+                          [static_cast<size_t>(xidx + 1)];
+    const double z01 = tbl[static_cast<size_t>(yidx + 1)]
+                          [static_cast<size_t>(xidx)];
+    const double z11 = tbl[static_cast<size_t>(yidx + 1)]
+                          [static_cast<size_t>(xidx + 1)];
+    const double z = z00 * (1. - tx) * (1. - ty) +
+                     z10 * tx * (1. - ty) +
+                     z01 * (1. - tx) * ty + z11 * tx * ty;
+    const double dzdtX =
+        (z10 - z00) * (1. - ty) + (z11 - z01) * ty;
+    const double dzdtY =
+        (z01 - z00) * (1. - tx) + (z11 - z10) * tx;
+    return {z, xInside ? dzdtX / meshXDist_ : 0.,
+            yInside ? dzdtY / meshYDist_ : 0.};
 }
 
 std::pair<double, double> ZMesh::getZRange() const
@@ -2520,6 +2565,10 @@ BedMesh::BedMesh(ConfigWrapper& config)
 
     horizontalMoveZ_ =
         config.getFloatOr("horizontal_move_z", 5.).value_or(5.);
+    transformedGeometryTolerance_ = config
+        .getFloatOr("transformed_geometry_tolerance", 1e-4,
+                    std::nullopt, std::nullopt, 0.)
+        .value_or(1e-4);
     fadeStart_ = config.getFloatOr("fade_start", 1.).value_or(1.);
     fadeEnd_ = config.getFloatOr("fade_end", 0.).value_or(0.);
     fadeDist_ = fadeEnd_ - fadeStart_;
@@ -2630,6 +2679,503 @@ void BedMesh::setMesh(std::unique_ptr<ZMesh> mesh)
     updateStatus();
 }
 
+bool BedMesh::nativeStartContinuous(const ToolHead& toolhead,
+                                      const Coord& logicalStart,
+                                      double factor) const
+{
+    if (!zMesh_ || logicalStart.size() < 4)
+        return false;
+    std::array<double, 4> expected{};
+    for (size_t i = 0; i < 4; ++i)
+        expected[i] = logicalStart[i];
+    const double meshZ = zMesh_->calcZ(expected[0], expected[1]);
+    expected[2] += factor * (meshZ - fadeTarget_) + fadeTarget_;
+
+    const Coord physical = toolhead.getPosition();
+    if (physical.size() < 4)
+        return false;
+    for (size_t i = 0; i < 4; ++i) {
+        if (std::abs(expected[i] - physical[i]) > 1e-8)
+            return false;
+    }
+    return true;
+}
+
+bool BedMesh::canMoveArc(const Coord& startPos, const Coord& endPos,
+                         motion::MotionArcPlane plane) const
+{
+    ToolHead* th = toolhead_ ? toolhead_ : lookupToolHead(*printer_);
+    if (!zMesh_ || plane != motion::MotionArcPlane::XY || !th)
+        return false;
+    auto* backend = th->motionBackend();
+    if (!backend || !backend->supportsNativeNurbs())
+        return false;
+    const double z0 = startPos.size() > 2 ? startPos[2] : 0.;
+    const double z1 = endPos.size() > 2 ? endPos[2] : 0.;
+    // Upstream bed-mesh segmentation evaluates the fade factor per linear
+    // submove. A single continuous curve can represent that semantics only
+    // while the factor is constant over the helical Z travel; varying fade
+    // correctly remains on the compatibility rasterization path.
+    if (std::abs(getZFactor(z0) - getZFactor(z1)) > 1e-12)
+        return false;
+    return nativeStartContinuous(*th, startPos, getZFactor(z0));
+}
+
+void BedMesh::moveArc(const Coord& startPos, const Coord& endPos,
+                      const Coord& center, motion::MotionArcPlane plane,
+                      bool clockwise, double speed)
+{
+    if (!canMoveArc(startPos, endPos, plane))
+        throw CommandError(
+            "bed_mesh: native transformed arcs are unavailable for this move");
+    const double z1 = endPos.size() > 2 ? endPos[2] : 0.;
+    const double factor = getZFactor(z1);
+    auto curve = compileTransformedArc(startPos, endPos, center, plane,
+                                       clockwise, factor);
+    if (!curve)
+        throw CommandError(
+            "bed_mesh: unable to certify transformed arc geometry");
+    ToolHead* th = toolhead_ ? toolhead_ : lookupToolHead(*printer_);
+    if (!th)
+        throw CommandError("bed_mesh: toolhead object not available");
+    th->moveNurbs(*curve, speed);
+    lastPosition_ = endPos;
+}
+
+std::optional<motion::MotionNurbsCurveData>
+BedMesh::compileTransformedLine(const Coord& prevPos, const Coord& nextPos,
+                                double factor) const
+{
+    if (!zMesh_ || prevPos.size() < 4 || nextPos.size() < 4)
+        return std::nullopt;
+
+    std::array<double, 4> a{}, b{};
+    for (size_t i = 0; i < 4; ++i) {
+        a[i] = prevPos[i];
+        b[i] = nextPos[i];
+    }
+
+    auto logicalAt = [&](double lambda) {
+        std::array<double, 4> p{};
+        for (size_t i = 0; i < 4; ++i)
+            p[i] = a[i] + lambda * (b[i] - a[i]);
+        return p;
+    };
+    auto physicalAt = [&](double lambda) {
+        auto p = logicalAt(lambda);
+        const double meshZ = zMesh_->calcZ(p[0], p[1]);
+        p[2] += factor * (meshZ - fadeTarget_) + fadeTarget_;
+        return p;
+    };
+
+    // Cell-boundary crossings in the machine coordinate frame. calc_z adds
+    // meshOffsets before lookup, so the machine-frame line coordinate is
+    // gridCoordinate - offset.
+    std::vector<double> br{0., 1.};
+    const double dx = b[0] - a[0];
+    const double dy = b[1] - a[1];
+    const auto addCrossings = [&](double start, double delta, int count,
+                                  bool xAxis) {
+        if (std::abs(delta) <= 1e-13)
+            return;
+        for (int i = 0; i < count; ++i) {
+            const double grid = xAxis ? zMesh_->xGridCoordinate(i)
+                                      : zMesh_->yGridCoordinate(i);
+            const double machineGrid =
+                grid - zMesh_->meshOffsets()[xAxis ? 0 : 1];
+            const double lambda = (machineGrid - start) / delta;
+            if (lambda > 1e-11 && lambda < 1. - 1e-11)
+                br.push_back(lambda);
+        }
+    };
+    addCrossings(a[0], dx, zMesh_->meshXCount(), true);
+    addCrossings(a[1], dy, zMesh_->meshYCount(), false);
+    std::sort(br.begin(), br.end());
+    std::vector<double> knots1d;
+    for (double v : br) {
+        if (knots1d.empty() || v - knots1d.back() > 1e-10)
+            knots1d.push_back(v);
+    }
+    if (knots1d.size() < 2 || knots1d.front() != 0. || knots1d.back() != 1.)
+        return std::nullopt;
+
+    motion::MotionNurbsCurveData out;
+    out.degree = 2;
+    out.certifiedDeviationMm = 0.;
+    out.controlPoints.reserve(2 * (knots1d.size() - 1) + 1);
+    out.weights.reserve(out.controlPoints.capacity());
+
+    for (size_t span = 0; span + 1 < knots1d.size(); ++span) {
+        const double l0 = knots1d[span];
+        const double l1 = knots1d[span + 1];
+        const double lm = 0.5 * (l0 + l1);
+        const auto p0 = physicalAt(l0);
+        const auto pm = physicalAt(lm);
+        const auto p1 = physicalAt(l1);
+        std::array<double, 4> pc{};
+        for (size_t axis = 0; axis < 4; ++axis) {
+            // Quadratic Bézier interpolation of an exactly quadratic
+            // coordinate: B(1/2)=P0/4+P1control/2+P2/4.
+            pc[axis] = 2. * pm[axis] - 0.5 * (p0[axis] + p1[axis]);
+        }
+        if (span == 0) {
+            out.controlPoints.push_back(p0);
+            out.weights.push_back(1.);
+        }
+        out.controlPoints.push_back(pc);
+        out.weights.push_back(1.);
+        out.controlPoints.push_back(p1);
+        out.weights.push_back(1.);
+    }
+
+    out.knots = {0., 0., 0.};
+    for (size_t i = 1; i + 1 < knots1d.size(); ++i) {
+        out.knots.push_back(knots1d[i]);
+        out.knots.push_back(knots1d[i]);
+    }
+    out.knots.insert(out.knots.end(), {1., 1., 1.});
+    if (out.knots.size() != out.controlPoints.size() + out.degree + 1)
+        return std::nullopt;
+    return out;
+}
+
+std::optional<motion::MotionNurbsCurveData>
+BedMesh::compileTransformedArc(const Coord& prevPos, const Coord& nextPos,
+                               const Coord& centerPos,
+                               motion::MotionArcPlane plane, bool clockwise,
+                               double factor) const
+{
+    if (!zMesh_ || plane != motion::MotionArcPlane::XY ||
+        prevPos.size() < 4 || nextPos.size() < 4 || centerPos.size() < 2)
+        return std::nullopt;
+
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double twoPi = 2. * pi;
+    std::array<double, 4> a{}, b{};
+    for (size_t i = 0; i < 4; ++i) {
+        a[i] = prevPos[i];
+        b[i] = nextPos[i];
+    }
+    const double cx = centerPos[0];
+    const double cy = centerPos[1];
+    const double sx = a[0] - cx;
+    const double sy = a[1] - cy;
+    const double ex = b[0] - cx;
+    const double ey = b[1] - cy;
+    const double radius = std::hypot(sx, sy);
+    const double endRadius = std::hypot(ex, ey);
+    if (!(radius > 1e-12) || std::abs(endRadius - radius) > 1e-6)
+        return std::nullopt;
+
+    const double startAngle = std::atan2(sy, sx);
+    double sweep = std::atan2(sx * ey - sy * ex,
+                              sx * ex + sy * ey);
+    if (sweep < 0.)
+        sweep += twoPi;
+    if (clockwise)
+        sweep -= twoPi;
+    if (sweep == 0. && a[0] == b[0] && a[1] == b[1])
+        sweep = clockwise ? -twoPi : twoPi;
+    if (std::abs(sweep) <= 1e-12)
+        return std::nullopt;
+
+    struct State {
+        std::array<double, 4> pos{};
+        std::array<double, 4> deriv{}; // d/d normalized angular progress sigma
+    };
+    const auto exactState = [&](double sigma, int derivativeSide) {
+        State st;
+        const double theta = startAngle + sweep * sigma;
+        const double ct = std::cos(theta);
+        const double snt = std::sin(theta);
+        st.pos[0] = cx + radius * ct;
+        st.pos[1] = cy + radius * snt;
+        st.pos[2] = a[2] + sigma * (b[2] - a[2]);
+        st.pos[3] = a[3] + sigma * (b[3] - a[3]);
+
+        st.deriv[0] = -radius * snt * sweep;
+        st.deriv[1] = radius * ct * sweep;
+        st.deriv[2] = b[2] - a[2];
+        st.deriv[3] = b[3] - a[3];
+
+        double gx = 0., gy = 0., meshZ = 0.;
+        if (derivativeSide != 0) {
+            // At a mesh-cell boundary use the one-sided cell interior. The
+            // nudge is only for selecting/evaluating the bilinear cell; the
+            // exact circular derivatives remain those at sigma itself.
+            const double eps = 1e-8 * derivativeSide;
+            const double thetaN = theta + sweep * eps;
+            const auto zg = zMesh_->calcZAndGradient(
+                cx + radius * std::cos(thetaN),
+                cy + radius * std::sin(thetaN));
+            meshZ = zMesh_->calcZ(st.pos[0], st.pos[1]);
+            gx = zg[1];
+            gy = zg[2];
+        } else {
+            const auto zg =
+                zMesh_->calcZAndGradient(st.pos[0], st.pos[1]);
+            meshZ = zg[0];
+            gx = zg[1];
+            gy = zg[2];
+        }
+        st.pos[2] += factor * (meshZ - fadeTarget_) + fadeTarget_;
+        st.deriv[2] += factor * (gx * st.deriv[0] + gy * st.deriv[1]);
+        return st;
+    };
+
+    // Uniform angular seed spans keep the base circle approximation far
+    // below the certificate target before adaptive mesh refinement.
+    std::vector<double> br{0., 1.};
+    const int uniformSpans = std::max(
+        1, static_cast<int>(std::ceil(std::abs(sweep) / (pi / 12.))));
+    for (int i = 1; i < uniformSpans; ++i)
+        br.push_back(static_cast<double>(i) / uniformSpans);
+
+    const auto sigmaForTheta = [&](double theta) -> std::optional<double> {
+        const double raw = theta - startAngle;
+        double delta = std::fmod(raw, twoPi);
+        if (sweep > 0.) {
+            if (delta < 0.)
+                delta += twoPi;
+        } else {
+            if (delta > 0.)
+                delta -= twoPi;
+        }
+        const double sigma = delta / sweep;
+        if (sigma > 1e-10 && sigma < 1. - 1e-10)
+            return sigma;
+        return std::nullopt;
+    };
+    const auto addCircleGridCrossings = [&](bool vertical, double machineGrid) {
+        std::vector<double> solutions;
+        if (vertical) {
+            const double q = (machineGrid - cx) / radius;
+            if (q < -1. - 1e-12 || q > 1. + 1e-12)
+                return;
+            const double alpha = std::acos(std::clamp(q, -1., 1.));
+            solutions = {alpha, -alpha};
+        } else {
+            const double q = (machineGrid - cy) / radius;
+            if (q < -1. - 1e-12 || q > 1. + 1e-12)
+                return;
+            const double alpha = std::asin(std::clamp(q, -1., 1.));
+            solutions = {alpha, pi - alpha};
+        }
+        for (const double base : solutions) {
+            for (int k = -1; k <= 1; ++k) {
+                if (const auto sigma = sigmaForTheta(base + k * twoPi))
+                    br.push_back(*sigma);
+            }
+        }
+    };
+    for (int i = 0; i < zMesh_->meshXCount(); ++i)
+        addCircleGridCrossings(
+            true, zMesh_->xGridCoordinate(i) - zMesh_->meshOffsets()[0]);
+    for (int i = 0; i < zMesh_->meshYCount(); ++i)
+        addCircleGridCrossings(
+            false, zMesh_->yGridCoordinate(i) - zMesh_->meshOffsets()[1]);
+
+    std::sort(br.begin(), br.end());
+    std::vector<double> seed;
+    for (double v : br) {
+        if (seed.empty() || v - seed.back() > 1e-9)
+            seed.push_back(v);
+    }
+    if (seed.size() < 2 || seed.front() != 0. || seed.back() != 1.)
+        return std::nullopt;
+
+    struct Span {
+        double a = 0., b = 0.;
+        std::array<std::array<double, 4>, 4> cp{};
+    };
+    const auto makeSpan = [&](double sa, double sb) {
+        Span span;
+        span.a = sa;
+        span.b = sb;
+        const double h = sb - sa;
+        const State s0 = exactState(sa, +1);
+        const State s1 = exactState(sb, -1);
+        for (size_t axis = 0; axis < 4; ++axis) {
+            span.cp[0][axis] = s0.pos[axis];
+            span.cp[3][axis] = s1.pos[axis];
+            span.cp[1][axis] = s0.pos[axis] + h * s0.deriv[axis] / 3.;
+            span.cp[2][axis] = s1.pos[axis] - h * s1.deriv[axis] / 3.;
+        }
+        return span;
+    };
+    const auto evalSpan = [](const Span& span, double u) {
+        const double v = 1. - u;
+        std::array<double, 4> p{};
+        for (size_t axis = 0; axis < 4; ++axis)
+            p[axis] = v * v * v * span.cp[0][axis] +
+                      3. * v * v * u * span.cp[1][axis] +
+                      3. * v * u * u * span.cp[2][axis] +
+                      u * u * u * span.cp[3][axis];
+        return p;
+    };
+    struct MeshTrigCoefficients {
+        double harmonic1Cos = 0.; ///< coefficient of cos(theta)
+        double harmonic1Sin = 0.; ///< coefficient of sin(theta)
+        double harmonic2SinCos = 0.; ///< coefficient of sin(theta)cos(theta)
+    };
+
+    /// Exact trigonometric coefficients of the bilinear mesh height along
+    /// the circular XY projection inside one arrangement region. With
+    /// tx=qx+px*cos(theta), ty=qy+py*sin(theta) and
+    /// z=z00+ax*tx+ay*ty+axy*tx*ty, substitution gives
+    /// z=const+A*cos+B*sin+C*sin*cos. Outside the mesh the clamped
+    /// coordinate is constant (p=0), so the same formula covers the
+    /// exterior regions exactly within each region.
+    const auto meshTrigCoefficientsAt = [&](double midX, double midY) {
+        MeshTrigCoefficients out;
+        const auto& matrixOpt = zMesh_->meshMatrix();
+        if (!matrixOpt || zMesh_->meshXCount() < 2 ||
+            zMesh_->meshYCount() < 2)
+            return out;
+        const auto& tbl = *matrixOpt;
+        const auto axisTrig = [&](bool xAxis, double machineCenter,
+                                  double machineMid) {
+            struct AxisTrig {
+                double q = 0.;
+                double p = 0.;
+                int idx = 0;
+            } r;
+            const int count =
+                xAxis ? zMesh_->meshXCount() : zMesh_->meshYCount();
+            const double grid0 = xAxis ? zMesh_->xGridCoordinate(0)
+                                       : zMesh_->yGridCoordinate(0);
+            const double grid1 = xAxis ? zMesh_->xGridCoordinate(1)
+                                       : zMesh_->yGridCoordinate(1);
+            const double spacing = grid1 - grid0;
+            if (!(spacing > 0.))
+                return r;
+            const double gridLast =
+                (xAxis ? zMesh_->xGridCoordinate(count - 1)
+                       : zMesh_->yGridCoordinate(count - 1));
+            const double offset = zMesh_->meshOffsets()[xAxis ? 0 : 1];
+            const double midGrid = machineMid + offset;
+            if (midGrid < grid0) {
+                r.idx = 0;
+                r.q = 0.;
+                r.p = 0.;
+                return r;
+            }
+            if (midGrid > gridLast) {
+                r.idx = count - 2;
+                r.q = 1.;
+                r.p = 0.;
+                return r;
+            }
+            int idx = static_cast<int>(
+                std::floor((midGrid - grid0) / spacing));
+            idx = static_cast<int>(pyConstrain(idx, 0, count - 2));
+            const double cellOrigin =
+                (xAxis ? zMesh_->xGridCoordinate(idx)
+                       : zMesh_->yGridCoordinate(idx));
+            r.idx = idx;
+            r.q = (machineCenter + offset - cellOrigin) / spacing;
+            r.p = radius / spacing;
+            return r;
+        };
+        const auto xt = axisTrig(true, cx, midX);
+        const auto yt = axisTrig(false, cy, midY);
+        const double z00 = tbl[static_cast<size_t>(yt.idx)]
+                              [static_cast<size_t>(xt.idx)];
+        const double z10 = tbl[static_cast<size_t>(yt.idx)]
+                              [static_cast<size_t>(xt.idx + 1)];
+        const double z01 = tbl[static_cast<size_t>(yt.idx + 1)]
+                              [static_cast<size_t>(xt.idx)];
+        const double z11 = tbl[static_cast<size_t>(yt.idx + 1)]
+                              [static_cast<size_t>(xt.idx + 1)];
+        const double ax = z10 - z00;
+        const double ay = z01 - z00;
+        const double axy = z11 - z10 - z01 + z00;
+        out.harmonic1Cos = xt.p * (ax + axy * yt.q);
+        out.harmonic1Sin = yt.p * (ay + axy * xt.q);
+        out.harmonic2SinCos = axy * xt.p * yt.p;
+        return out;
+    };
+
+    /// Rigorous cubic-Hermite certificate. Inside one mesh-arrangement
+    /// region every coordinate is smooth in normalized angular progress
+    /// sigma: x/y are first-order trigonometric, logical Z/E are linear
+    /// (zero interpolation error), and mesh Z is the trigonometric
+    /// polynomial above. For scalar cubic Hermite interpolation,
+    /// |f-H| <= max|f''''| h^4/384. The mesh component has
+    /// z''''=sweep^4*(A cos+B sin+16C sin cos); a conservative amplitude
+    /// is |A|+|B|+8|C| because |sin cos|<=1/2. Component-wise x/y bounds
+    /// are combined as a Euclidean upper bound. The remainder formula
+    /// covers every sigma, so no sampling-gap closure is needed.
+    const auto certifySpan = [&](const Span& span) {
+        const double h = span.b - span.a;
+        const double midSigma = 0.5 * (span.a + span.b);
+        const auto mid = exactState(midSigma, 0).pos;
+        const auto mesh = meshTrigCoefficientsAt(mid[0], mid[1]);
+        const double meshAmp =
+            std::abs(mesh.harmonic1Cos) + std::abs(mesh.harmonic1Sin) +
+            8. * std::abs(mesh.harmonic2SinCos);
+        const double scale =
+            std::pow(std::abs(sweep) * h, 4.) / 384.;
+        const double xyBound = scale * radius;
+        const double zBound = scale * std::abs(factor) * meshAmp;
+        return std::sqrt(2. * xyBound * xyBound + zBound * zBound);
+    };
+
+    std::vector<Span> spans;
+    bool certificationFailed = false;
+    std::function<void(double, double, int)> fitRecursive =
+        [&](double sa, double sb, int depth) {
+            Span span = makeSpan(sa, sb);
+            const double err = certifySpan(span);
+            if (err <= transformedGeometryTolerance_) {
+                spans.push_back(span);
+                return;
+            }
+            if (depth >= 12) {
+                certificationFailed = true;
+                return;
+            }
+            const double sm = 0.5 * (sa + sb);
+            fitRecursive(sa, sm, depth + 1);
+            fitRecursive(sm, sb, depth + 1);
+        };
+    for (size_t i = 0; i + 1 < seed.size(); ++i)
+        fitRecursive(seed[i], seed[i + 1], 0);
+    if (spans.empty() || certificationFailed)
+        return std::nullopt;
+    std::sort(spans.begin(), spans.end(),
+              [](const Span& a, const Span& b) { return a.a < b.a; });
+
+    double certified = 0.;
+    for (const auto& span : spans)
+        certified = std::max(certified, certifySpan(span));
+    if (certified > transformedGeometryTolerance_ * 1.000001)
+        return std::nullopt;
+
+    motion::MotionNurbsCurveData out;
+    out.degree = 3;
+    out.certifiedDeviationMm = certified;
+    out.controlPoints.reserve(3 * spans.size() + 1);
+    out.weights.reserve(out.controlPoints.capacity());
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const auto& span = spans[i];
+        const size_t first = i == 0 ? 0 : 1;
+        for (size_t j = first; j < 4; ++j) {
+            out.controlPoints.push_back(span.cp[j]);
+            out.weights.push_back(1.);
+        }
+    }
+    out.knots = {0., 0., 0., 0.};
+    for (size_t i = 0; i + 1 < spans.size(); ++i) {
+        out.knots.insert(out.knots.end(),
+                         {spans[i].b, spans[i].b, spans[i].b});
+    }
+    out.knots.insert(out.knots.end(), {1., 1., 1., 1.});
+    if (out.knots.size() != out.controlPoints.size() + out.degree + 1)
+        return std::nullopt;
+    return out;
+}
+
 double BedMesh::getZFactor(double zPos) const
 {
     zPos += toolOffset_;
@@ -2705,16 +3251,31 @@ void BedMesh::move(const Coord& newPos, double speed)
         if (toolhead_)
             toolhead_->move(Coord(pos.begin(), pos.end()), speed);
     } else {
-        splitter_.buildMove(lastPosition_, newPos, factor);
-        while (!splitter_.traverseComplete()) {
-            const auto splitMove = splitter_.split();
-            if (splitMove) {
-                if (toolhead_)
-                    toolhead_->move(Coord(splitMove->begin(),
-                                          splitMove->end()),
-                                    speed);
-            } else {
-                throw CommandError("Mesh Leveling: Error splitting move ");
+        bool emittedNative = false;
+        ToolHead* th = toolhead_ ? toolhead_ : lookupToolHead(*printer_);
+        if (th) {
+            if (auto* backend = th->motionBackend();
+                backend != nullptr && backend->supportsNativeNurbs()) {
+                if (auto curve =
+                        compileTransformedLine(lastPosition_, newPos, factor);
+                    curve && nativeStartContinuous(*th, lastPosition_, factor)) {
+                    th->moveNurbs(*curve, speed);
+                    emittedNative = true;
+                }
+            }
+        }
+        if (!emittedNative) {
+            splitter_.buildMove(lastPosition_, newPos, factor);
+            while (!splitter_.traverseComplete()) {
+                const auto splitMove = splitter_.split();
+                if (splitMove) {
+                    if (th)
+                        th->move(Coord(splitMove->begin(),
+                                       splitMove->end()),
+                                 speed);
+                } else {
+                    throw CommandError("Mesh Leveling: Error splitting move ");
+                }
             }
         }
     }
