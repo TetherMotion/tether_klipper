@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 
 #include <memory>
@@ -2294,6 +2295,194 @@ TEST(TetherBackendTransformedGeometry, GcodeArcUsesNativeTransformedPath)
     EXPECT_FALSE(fx.f.printer->isShutdown());
 }
 
+
+namespace {
+
+/// Probe result for the #76 mesh-crossing corner contract tests: planned
+/// duration of a single compiled curve plus the minimum interior speed
+/// (endpoints excluded — both modes are at rest there).
+struct CornerContractProbe {
+    double duration = 0.;
+    double minInteriorSpeed = 0.;
+};
+
+/// Execute one compiled NURBS curve on a fresh direct backend and measure
+/// the continuous planned speed profile. The toolhead print-time raster is
+/// too coarse for differential timing; rawPositionAtPrintTime reproduces
+/// the exact piecewise polynomial the stepper output is quantized from.
+CornerContractProbe probeCornerContract(
+    const motion::MotionNurbsCurveData& curve,
+    const std::array<double, 4>& physicalStart,
+    bool junctionMode)
+{
+    TetherMotionBackend backend;
+    if (junctionMode)
+        backend.setCornerVelocityConfig(
+            MotionPlanner::CornerVelocityMode::JunctionDeviation,
+            0.02, 0.);
+    backend.setPrintTimeAnchor(100.);
+    backend.setPosition({physicalStart[0], physicalStart[1],
+                         physicalStart[2], physicalStart[3]});
+    backend.moveNurbs(curve, 6000.);
+    backend.flush();
+    const double dur = backend.plannedPrintTime() - 100.;
+    CornerContractProbe result;
+    result.duration = dur;
+    result.minInteriorSpeed = 1e9;
+    const int n = 600;
+    for (int i = 1; i < n - 2; ++i) {
+        const double ta = 100. + dur * i / n;
+        const double tn = 100. + dur * (i + 1) / n;
+        if (ta - 100. < 0.05 || 100. + dur - tn < 0.05)
+            continue;
+        const auto xa = backend.rawPositionAtPrintTime(ta);
+        const auto xb = backend.rawPositionAtPrintTime(tn);
+        double d = 0.;
+        for (int k = 0; k < 3; ++k)
+            d += (xb[k] - xa[k]) * (xb[k] - xa[k]);
+        result.minInteriorSpeed =
+            std::min(result.minInteriorSpeed, std::sqrt(d) / (tn - ta));
+    }
+    return result;
+}
+
+BedMeshGeometryFixture* cornerContractMeshFixture(
+    BedMeshGeometryFixture& fx, double bump, ZMesh*& meshRawOut)
+{
+    MeshParams params;
+    params.minX = 0.;
+    params.maxX = 10.;
+    params.minY = 0.;
+    params.maxY = 10.;
+    params.xCount = 3;
+    params.yCount = 3;
+    params.meshXPPs = 0;
+    params.meshYPPs = 0;
+    params.algo = "direct";
+    auto mesh = std::make_unique<ZMesh>(params, "default");
+    mesh->buildMesh({{0., 0., 0.},
+                     {0., bump, 0.},
+                     {0., 0., 0.}});
+    meshRawOut = mesh.get();
+    fx.bedMesh->setMesh(std::move(mesh));
+    return &fx;
+}
+
+} // namespace
+
+TEST(TetherBackendTransformedGeometry, MeshCrossingCornerContractEndToEnd)
+{
+    // Issue #76 end-to-end for lines: the bilinear bed mesh is genuinely
+    // tangent-discontinuous at cell boundaries, so exact transformed
+    // geometry has hard corners there. A gentle 0.02 mm center bump makes
+    // every interior grid-line crossing a real micro corner while keeping
+    // z-axis limits irrelevant. exact_stop must brake those corners to
+    // rest; junction_deviation (0.02 mm) passes the micro-corners at
+    // essentially unrestricted speed. A flat mesh has no discontinuity at
+    // all and must cost the same in both modes.
+    BedMeshGeometryFixture fx;
+    ZMesh* meshRaw = nullptr;
+
+    const auto runLine = [&](double bump, bool junctionMode) {
+        cornerContractMeshFixture(fx, bump, meshRaw);
+        const host::Coord a{1., 1., 0.2, 0.};
+        const host::Coord b{9., 8., 0.2, 0.};
+        const auto compiled =
+            fx.bedMesh->compileTransformedLine(a, b, 1.);
+        EXPECT_TRUE(compiled.has_value());
+        if (!compiled)
+            return CornerContractProbe{};
+        return probeCornerContract(
+            *compiled,
+            {a[0], a[1], a[2] + meshRaw->calcZ(a[0], a[1]), a[3]},
+            junctionMode);
+    };
+
+    const CornerContractProbe exactBumpy = runLine(0.02, false);
+    const CornerContractProbe junctionBumpy = runLine(0.02, true);
+    const CornerContractProbe exactFlat = runLine(0.0, false);
+    const CornerContractProbe junctionFlat = runLine(0.0, true);
+
+    // Bumpy mesh: exact_stop brakes at the interior crossings (visible as
+    // near-zero interior speed) and takes substantially longer.
+    EXPECT_GT(exactBumpy.duration, junctionBumpy.duration * 1.1)
+        << "exact=" << exactBumpy.duration
+        << " junction=" << junctionBumpy.duration;
+    // junction deviation brakes the corners to the formula-limited speed
+    // but never stops: the interior minimum stays strictly positive while
+    // exact_stop reaches rest. (Upstream Klipper semantics: at 0.02 mm
+    // junction deviation these small-but-real slope breaks still limit
+    // corner speed well below cruise — the contract difference is
+    // stop-vs-pass, visible in both the speed floor and the duration.)
+    EXPECT_LT(exactBumpy.minInteriorSpeed, 0.05)
+        << "exact minInteriorSpeed=" << exactBumpy.minInteriorSpeed;
+    EXPECT_GT(junctionBumpy.minInteriorSpeed, 0.1)
+        << "junction minInteriorSpeed=" << junctionBumpy.minInteriorSpeed;
+    EXPECT_GT(junctionBumpy.minInteriorSpeed,
+              3. * exactBumpy.minInteriorSpeed)
+        << "exact=" << exactBumpy.minInteriorSpeed
+        << " junction=" << junctionBumpy.minInteriorSpeed;
+    // Flat mesh: no corners exist, both modes must agree.
+    EXPECT_NEAR(exactFlat.duration, junctionFlat.duration,
+                0.02 * exactFlat.duration)
+        << "exactFlat=" << exactFlat.duration
+        << " junctionFlat=" << junctionFlat.duration;
+    // The penalty is a mesh effect, not a mode effect: exact_stop on flat
+    // mesh is fast.
+    EXPECT_LT(exactFlat.duration, exactBumpy.duration)
+        << "exactFlat=" << exactFlat.duration
+        << " exactBumpy=" << exactBumpy.duration;
+}
+
+TEST(TetherBackendTransformedGeometry, MeshCrossingArcCornerContractEndToEnd)
+{
+    // Arc companion to MeshCrossingCornerContractEndToEnd. The semicircle
+    // crosses the y=5 grid line twice and the x=5 grid line once; the
+    // gentle bump makes every crossing a genuine micro hard corner
+    // (compiled-curve knot inspection: sin half-angles 1.2e-3..2.8e-3).
+    BedMeshGeometryFixture fx;
+    ZMesh* meshRaw = nullptr;
+
+    const auto runArc = [&](double bump, bool junctionMode) {
+        cornerContractMeshFixture(fx, bump, meshRaw);
+        const host::Coord a{1., 2.5, 0.2, 0.};
+        const host::Coord b{9., 2.5, 0.2, 0.};
+        const host::Coord center{5., 2.5, 0., 0.};
+        const auto compiled = fx.bedMesh->compileTransformedArc(
+            a, b, center, motion::MotionArcPlane::XY, true, 1.);
+        EXPECT_TRUE(compiled.has_value());
+        if (!compiled)
+            return CornerContractProbe{};
+        return probeCornerContract(
+            *compiled,
+            {a[0], a[1], a[2] + meshRaw->calcZ(a[0], a[1]), a[3]},
+            junctionMode);
+    };
+
+    const CornerContractProbe exactBumpy = runArc(0.02, false);
+    const CornerContractProbe junctionBumpy = runArc(0.02, true);
+    const CornerContractProbe exactFlat = runArc(0.0, false);
+    const CornerContractProbe junctionFlat = runArc(0.0, true);
+
+    EXPECT_LT(exactBumpy.minInteriorSpeed, 0.05)
+        << "exact minInteriorSpeed=" << exactBumpy.minInteriorSpeed;
+    EXPECT_GT(exactBumpy.duration, junctionBumpy.duration * 1.1)
+        << "exact=" << exactBumpy.duration
+        << " junction=" << junctionBumpy.duration;
+    // junction deviation brakes but never stops (see the line variant for
+    // the upstream-semantics rationale).
+    EXPECT_GT(junctionBumpy.minInteriorSpeed, 0.1)
+        << "junction minInteriorSpeed=" << junctionBumpy.minInteriorSpeed;
+    EXPECT_GT(junctionBumpy.minInteriorSpeed,
+              3. * exactBumpy.minInteriorSpeed)
+        << "exact=" << exactBumpy.minInteriorSpeed
+        << " junction=" << junctionBumpy.minInteriorSpeed;
+    EXPECT_NEAR(exactFlat.duration, junctionFlat.duration,
+                0.02 * exactFlat.duration)
+        << "exactFlat=" << exactFlat.duration
+        << " junctionFlat=" << junctionFlat.duration;
+}
+
 TEST(TetherBackendTransformedGeometry, TrapqBackendKeepsCompatibilityFallback)
 {
     // Without motion_executor=tether the transform must remain on the
@@ -2306,3 +2495,4 @@ TEST(TetherBackendTransformedGeometry, TrapqBackendKeepsCompatibilityFallback)
         {1., 1., 0.2, 0.}, {1.5, 1.5, 0.2, 0.},
         MotionArcPlane::XY));
 }
+

@@ -356,6 +356,35 @@ it through `MotionBackend::moveNurbs` / `MotionExecutor::moveNurbs`:
   quantization); regression tests use it to prove planned transformed
   arcs stay on the certified circle/mesh geometry.
 
+## Corner dynamics at interior C0 knots (issue #76)
+
+The bilinear bed mesh is genuinely tangent-discontinuous at cell
+boundaries, so exact transformed geometry has hard interior corners.
+The planner canonicalizes every multi-span NURBS input piece by
+splitting it at interior tangent discontinuities (exact Bézier
+control-net surgery in `NurbsCurve::splitAtTangentDiscontinuities` —
+no fitting, no approximation; genuinely C1 multi-span curves such as
+circular arcs pass through bitwise unchanged). The corner contract at
+the resulting junctions is then uniform for piece boundaries and
+interior knots alike:
+
+- `exact_stop` (default): zero vector velocity at every genuine tangent
+  discontinuity, including mesh-cell crossings. CNC-correct: any
+  nonzero corner speed would be an instantaneous velocity-vector jump.
+  This can be slow over steep meshes — that is the honest cost of exact
+  geometry, not a bug.
+- `junction_deviation`: the geometric Klipper model
+  v² = a·δ·sin(θ/2)/(1−sin(θ/2)) with θ the INTERIOR angle (π straight,
+  π/2 quarter turn, 0 reversal). Shallow corners admit large-radius
+  blends within the deviation, so bed-mesh micro-corners pass at nearly
+  unrestricted speed while true geometric corners slow appropriately and
+  reversals stop. (The pre-#76 implementation used the complementary
+  angle — micro-corners crawled at ~1 mm/s while near-reversals passed
+  at full speed. Fixed; the executor regression suite pins both ends.)
+- `path_blend_tolerance` > 0: corners are rounded geometrically within
+  the certified tolerance — the defined escape from exact-stop cost for
+  users who accept a bounded path deviation.
+
 ## Klipper↔Modbus bridge
 
 `include/tether/modbus/klp/ModbusObjects.hpp` exposes klippy printer objects
