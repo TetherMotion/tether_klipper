@@ -298,12 +298,27 @@ See `docs/extrusion/DeconvolutionControllers.md` and
 
 ### Klipper integration
 
-Not yet ported to master. The facade-era integration
-(`KlippyInstance::ltiDeconvolver()` etc., `[extruder]` `deconvolution_*`
-keys, `SET_DECONVOLUTION_CONTROLLER`, `deconvolution` status object) was
-removed with `KlippyInstance`; the controllers themselves live in Tether
-`include/tether/control/extrusion/`. Re-integration should target a master
-extruder module — see issue tracker for parity work.
+`pressure_advance_model = lti_deconv` (with `deconv_dt`,
+`deconv_impulse_response`, `deconv_lambda` in `[extruder]`) runs the
+LTI frequency-domain deconvolver in the tether executor's extrusion
+path: the Tikhonov-regularized inverse filter is computed once at
+config time, normalized to unit DC gain (exact rest-to-rest filament
+conservation), and applied as a continuous position convolution over
+the committed trajectory — structurally the input-shaping machinery on
+the E axis, with the same generation-frontier discipline (starved
+regions regenerate once input commits; scan margins carry the kernel
+reach). The compensation model selector makes deconvolution mutually
+exclusive with classic PA by construction — exactly one algorithm is
+active at a time. Runtime `SET_PRESSURE_ADVANCE MODEL=lti_deconv`
+requires the impulse response in the configuration (identification
+data is not runtime-supplied) and fails loudly otherwise. Known
+limitation: deconvolution is not planner-coupled in this slice — its
+demand amplification is time-domain pre-actuation, not a velocity-
+dependent position offset, so neither the scalar coefficient nor the
+feedforward-law algebra models it; conservative planner-side demand
+bounding is future work. The LPV controllers (OverlapAdd/ARX/state-
+space) are not yet integrated — they need a pressure/flow observer
+story that does not exist yet.
 
 ## Klipper↔Modbus bridge
 

@@ -658,6 +658,135 @@ TEST(TetherBackend, JerkLimitedProfileRespectsAccelContinuity)
     EXPECT_LT(maxJerkObserved, 200.);
 }
 
+TEST(TetherBackend, DeconvTapsNormalizeAndPreactuate)
+{
+    // Unit-level validation of the inverse-filter tap computation: a
+    // first-order pressure impulse response (exponential decay, dt 1 ms,
+    // time constant ~10 ms) must invert to a kernel whose weights sum
+    // exactly to one — the conservation invariant — and which contains
+    // positive-time (pre-actuation) taps, since causal inversion of a
+    // low-pass response requires lookahead.
+    motion::PressureAdvanceConfig pa;
+    pa.enabled = true;
+    pa.model = motion::ExtrusionCompensationModel::LTIDeconv;
+    pa.deconvDt = 0.001;
+    pa.deconvLambda = 1e-5;
+    constexpr double r = 0.905;
+    double v = 1., sum = 0.;
+    std::vector<double> h;
+    for (int i = 0; i < 60; ++i) {
+        h.push_back(v);
+        sum += v;
+        v *= r;
+    }
+    for (double& c : h)
+        c /= sum; // DC-gain 1 impulse response
+    pa.deconvImpulseResponse = h;
+
+    ASSERT_TRUE(motion::computeDeconvTaps(pa));
+    ASSERT_FALSE(pa.deconvTaps.empty());
+    double tapSum = 0., posTime = 0.;
+    for (const auto& [a, t] : pa.deconvTaps) {
+        tapSum += a;
+        if (t > 0.)
+            posTime += std::fabs(a);
+    }
+    EXPECT_NEAR(tapSum, 1., 1e-9);
+    EXPECT_GT(posTime, 0.)
+        << "inverse of a low-pass response must pre-actuate";
+    // Tap times must be multiples of dt.
+    for (const auto& [a, t] : pa.deconvTaps)
+        EXPECT_NEAR(t / pa.deconvDt, std::round(t / pa.deconvDt), 1e-9);
+}
+
+TEST(TetherBackend, DeconvConfigValidation)
+{
+    // Missing impulse response / dt / degenerate response must fail
+    // loudly when the extruder module loads; a valid section must
+    // parse with the inverse-filter taps computed.
+    const std::string base =
+        cartesianConfig("motion_executor = tether\n");
+    auto expectConfigError = [&](const std::string& extra) {
+        TbFixture f(base + paExtruderSection(extra));
+        f.makeToolHead();
+        EXPECT_THROW(addTestExtruder(f), host::ConfigError);
+    };
+    expectConfigError("pressure_advance_model = lti_deconv\n"
+                      "deconv_dt = 0.001\n");
+    expectConfigError("pressure_advance_model = lti_deconv\n"
+                      "deconv_impulse_response = 0.5,0.5\n");
+    expectConfigError("pressure_advance_model = lti_deconv\n"
+                      "deconv_dt = 0.001\n"
+                      "deconv_impulse_response = 0.0,0.0\n");
+
+    TbFixture ok(base + paExtruderSection(
+                     "pressure_advance_model = lti_deconv\n"
+                     "deconv_dt = 0.001\n"
+                     "deconv_lambda = 1e-5\n"
+                     "deconv_impulse_response = 0.3,0.25,0.2,0.15,0.1\n"));
+    ok.makeToolHead();
+    PrinterExtruder* ext = nullptr;
+    EXPECT_NO_THROW(ext = addTestExtruder(ok));
+    ASSERT_NE(ext, nullptr);
+    ASSERT_NO_THROW(ext->extruderStepper()->handleConnect());
+    const auto& pa = ext->extruderStepper()->pressureAdvanceConfig();
+    EXPECT_EQ(pa.model, ExtrusionCompensationModel::LTIDeconv);
+    EXPECT_FALSE(pa.deconvTaps.empty());
+}
+
+TEST(TetherBackend, DeconvConservesFilamentAndExtendsTail)
+{
+    // Integration through the real host config path: extrusion with
+    // deconvolution active must conserve filament exactly at rest-to-
+    // rest (weights sum to one) — within step quantization — and the
+    // convolution must visibly extend generation past the raw window
+    // end (the post-active tail), proving the kernel is applied during
+    // generation rather than the path degenerating to nominal.
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection(
+                    "pressure_advance_model = lti_deconv\n"
+                    "deconv_dt = 0.001\n"
+                    "deconv_lambda = 1e-5\n"
+                    "deconv_impulse_response = "
+                    "0.095,0.086,0.078,0.070,0.064,0.058,0.052,"
+                    "0.047,0.043,0.039,0.035,0.032,0.029,0.026,"
+                    "0.023,0.021,0.019,0.017,0.016,0.014,0.013,"
+                    "0.012,0.010,0.009,0.009,0.008,0.007,0.006,"
+                    "0.006,0.005\n"));
+    auto th = f.makeToolHead();
+    PrinterExtruder* ext = addTestExtruder(f);
+    ASSERT_NE(ext, nullptr);
+    auto* es = ext->extruderStepper();
+    ASSERT_NE(es, nullptr);
+    ASSERT_NE(es->stepper(), nullptr);
+    ASSERT_NO_THROW(es->handleConnect());
+
+    const auto& pa = es->pressureAdvanceConfig();
+    ASSERT_EQ(pa.model, ExtrusionCompensationModel::LTIDeconv);
+    ASSERT_FALSE(pa.deconvTaps.empty());
+
+    f.homeAllAxes(*th);
+    th->move({40., 0., 0., 5.}, 30.);
+    const double tEnd = th->printTime();
+    th->flushStepGeneration();
+    testMotionQueuing(f)->flushAllStepsSync();
+    f.pumpSteps();
+    testMotionQueuing(f)->flushAllStepsSync();
+
+    // Endpoint conservation: rotation_distance=1.538, 32 microsteps,
+    // 200 full steps -> step quantum ~0.00024 mm.
+    const double stepQuantum = 1.538 / (200. * 32.);
+    const double ePos = es->stepper()->mcuToCommandedPosition(
+        es->stepper()->getMcuPosition());
+    EXPECT_NEAR(ePos, 5., stepQuantum * 1.5);
+
+    // The kernel spans 30 ms of impulse response; the post-active tail
+    // must extend generation beyond the nominal window end.
+    const double lastMove =
+        es->stepper()->getStepperKinematics()->lastMoveTime;
+    EXPECT_GT(lastMove, tEnd + 0.005);
+}
+
 TEST(TetherBackend, InputShapingKeepsEndpointExact)
 {
     // Symmetric two-pulse smoothing convolution: physically crude but

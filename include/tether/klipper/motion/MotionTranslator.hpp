@@ -35,6 +35,7 @@
 
 #if TETHER_ENABLE_PRESSURE_ADVANCE
 #include "tether/control/extrusion/ExtrusionPressureModels.hpp"
+#include "tether/control/extrusion/LTIFrequencyDomainDeconvolver.hpp"
 #include "tether/control/extrusion/PressureFlowLut.hpp"
 #include "tether/motion_planner/analytical/extrusion/AnalyticalExtrusionTypes.hpp"
 #include "tether/motion_planner/analytical/extrusion/AnalyticalLinearPressureAdvance.hpp"
@@ -67,7 +68,12 @@ struct AxisConfig {
 enum class ExtrusionCompensationModel {
     Linear, /**< Classic Newtonian PA: δe = PA · v_e (default) */
     PowerLaw, /**< Power-law: δe = K_base · (v_e·A_f)^n */
-    CrossWlf /**< Cross-WLF LUT: δe = (βV_m/A_f) · P_LUT(Q, T) */
+    CrossWlf, /**< Cross-WLF LUT: δe = (βV_m/A_f) · P_LUT(Q, T) */
+    LTIDeconv /**< LTI inverse-filter deconvolution: E_cmd is the
+                   continuous convolution of the nominal extrusion
+                   position with the regularized inverse of the measured
+                   nozzle-pressure impulse response. Mutually exclusive
+                   with the PA models by construction of this selector. */
 };
 
 /**
@@ -125,7 +131,38 @@ struct PressureAdvanceConfig {
     double nozzleDiameterMm = 0.4;
     /**@brief Nozzle/melt-zone length [mm] for the LUT build. */
     double nozzleLengthMm = 10.0;
+    // --- LTIDeconv model parameters ---
+    /**@brief Sample period of the impulse-response coefficients [s]. */
+    double deconvDt = 0.0;
+    /**@brief Measured nozzle-pressure impulse response h[n], DC-gain 1. */
+    std::vector<double> deconvImpulseResponse;
+    /**@brief Tikhonov regularization λ for the inverse filter. */
+    double deconvLambda = 1e-6;
+    /**
+     * @brief Regularized inverse-filter taps in convolution form:
+     *        (weight, time-offset) pairs relative to the evaluation
+     *        instant, normalized to sum to one so rest-to-rest extrusion
+     *        volume is conserved exactly. Computed once from the impulse
+     *        response by computeDeconvTaps(); empty when the model is not
+     *        LTIDeconv.
+     */
+    std::vector<std::pair<double, double>> deconvTaps;
+
 };
+
+/**
+ * @brief Build the normalized inverse-filter convolution taps for the
+ *        LTIDeconv compensation model.
+ *
+ * Uses the Tikhonov/Wiener-regularized spectral inverse of the measured
+ * impulse response (Tether LTIFrequencyDomainDeconvolver), causally
+ * aligned by the group delay, then normalizes the tap weights to sum to
+ * one. The normalization enforces exact filament conservation at rest-
+ * to-rest boundaries; for a DC-gain-1 impulse response the correction
+ * is small. Returns false when the impulse response is empty or
+ * degenerate (all-zero), or dt is non-positive.
+ */
+bool computeDeconvTaps(PressureAdvanceConfig& pa);
 
 /**
  * @brief Build the planner-side feedforward law for a PA configuration.
@@ -296,6 +333,73 @@ inline bool feedforwardCouplingActive(const PressureAdvanceConfig& pa) {
  *
  * @param pa Configuration to complete in-place.
  */
+inline bool computeDeconvTaps(PressureAdvanceConfig& pa)
+{
+    pa.deconvTaps.clear();
+    if (pa.model != ExtrusionCompensationModel::LTIDeconv)
+        return true;
+    if (pa.deconvDt <= 0. || pa.deconvImpulseResponse.empty())
+        return false;
+    double hSum = 0., hPeak = 0.;
+    for (const double v : pa.deconvImpulseResponse) {
+        hSum += v;
+        hPeak = std::max(hPeak, std::fabs(v));
+    }
+    if (hSum <= 0. || hPeak <= 0.)
+        return false;
+
+    control::extrusion::LTIDeconvolutionParams params;
+    params.lambda = pa.deconvLambda;
+    control::extrusion::LTIFrequencyDomainDeconvolver deconv(params);
+    deconv.setImpulseResponse(pa.deconvImpulseResponse);
+    deconv.precomputeInverseFilter();
+    const std::vector<double>& hInv = deconv.inverseFilter();
+    if (hInv.empty())
+        return false;
+    const int gd = deconv.groupDelay();
+
+    // The inverse filter is the length-N FFT output; its meaningful
+    // support is the decaying kernel around index 0 (circularly). Drop
+    // taps below a relative threshold — they are regularization noise —
+    // then unfold the circular layout: indices past N/2 are negative
+    // time offsets wrapped around the FFT ring.
+    double invPeak = 0.;
+    for (const double v : hInv)
+        invPeak = std::max(invPeak, std::fabs(v));
+    if (invPeak <= 0.)
+        return false;
+    const double thresh = invPeak * 1e-4;
+    const int n = static_cast<int>(hInv.size());
+    std::vector<std::pair<double, double>> taps;
+    for (int i = 0; i < n; ++i) {
+        if (std::fabs(hInv[i]) < thresh)
+            continue;
+        // x_req[n] = sum_i hInv[i] * y[n + gd - i]; continuous time
+        // offset of tap i is therefore (gd - i) * dt, with indices past
+        // N/2 interpreted as negative-index (wrapped) kernel entries.
+        int idx = i;
+        if (idx > n / 2)
+            idx -= n;
+        const double tOff = static_cast<double>(gd - idx) * pa.deconvDt;
+        taps.emplace_back(hInv[i], tOff);
+    }
+    if (taps.empty())
+        return false;
+
+    // Normalize to unit DC gain: rest-to-rest extrusion volume is then
+    // conserved exactly, and constant-velocity regions map to the
+    // nominally correct rate up to the regularization error.
+    double tapSum = 0.;
+    for (const auto& [a, t] : taps)
+        tapSum += a;
+    if (std::fabs(tapSum) < 1e-12)
+        return false;
+    for (auto& [a, t] : taps)
+        a /= tapSum;
+    pa.deconvTaps = std::move(taps);
+    return true;
+}
+
 inline void ensurePressureAdvanceLut(PressureAdvanceConfig& pa) {
     if (pa.enabled &&
         pa.model == ExtrusionCompensationModel::CrossWlf &&
@@ -354,7 +458,10 @@ inline bool samePressureAdvanceConfig(const PressureAdvanceConfig& a,
            ar.wlfC1 == br.wlfC1 && ar.wlfC2 == br.wlfC2 &&
            ar.refTempC == br.refTempC &&
            a.nozzleDiameterMm == b.nozzleDiameterMm &&
-           a.nozzleLengthMm == b.nozzleLengthMm;
+           a.nozzleLengthMm == b.nozzleLengthMm &&
+           a.deconvDt == b.deconvDt &&
+           a.deconvLambda == b.deconvLambda &&
+           a.deconvImpulseResponse == b.deconvImpulseResponse;
 }
 #endif
 

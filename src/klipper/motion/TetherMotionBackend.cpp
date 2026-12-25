@@ -96,20 +96,40 @@ using PaSegments = std::deque<TetherMotionBackend::PaSegment>;
 bool backendPaActive(const PressureAdvanceConfig& pa,
                      const MotionPlanner::FeedforwardLawPtr& law)
 {
-    if (!pa.enabled || pa.smoothTime <= 0.)
+    if (!pa.enabled)
         return false;
     switch (pa.model) {
     case ExtrusionCompensationModel::Linear:
-        return pa.pressureAdvance > 0.;
+        return pa.smoothTime > 0. && pa.pressureAdvance > 0.;
     case ExtrusionCompensationModel::PowerLaw:
-        return pa.powerLawBaseGain > 0. && pa.flowIndex > 0. &&
-               pa.maxCompensation > 0.;
+        return pa.smoothTime > 0. && pa.powerLawBaseGain > 0. &&
+               pa.flowIndex > 0. && pa.maxCompensation > 0.;
     case ExtrusionCompensationModel::CrossWlf:
-        return pa.crossWlfCompressibilityOverArea > 0. &&
+        return pa.smoothTime > 0. &&
+               pa.crossWlfCompressibilityOverArea > 0. &&
                pa.maxCompensation > 0. && pa.lut && !pa.lut->empty() &&
                law != nullptr;
+    case ExtrusionCompensationModel::LTIDeconv:
+        // The inverse-filter kernel carries its own time support;
+        // smoothTime is a PA-kernel concept and does not apply.
+        return !pa.deconvTaps.empty();
     }
     return false;
+}
+
+/// Convolution reach of the active compensation model: the smoothing
+/// half-window for the PA kernels, the maximum absolute tap time for
+/// LTI deconvolution. Used symmetrically for scan margins and tail
+/// extension; conservative but exact for correctness.
+double backendPaReach(const PressureAdvanceConfig& pa)
+{
+    if (pa.model == ExtrusionCompensationModel::LTIDeconv) {
+        double reach = 0.;
+        for (const auto& [a, t] : pa.deconvTaps)
+            reach = std::max(reach, std::fabs(t));
+        return reach;
+    }
+    return pa.smoothTime * 0.5;
 }
 
 /// Continuous pressure lookup used when no spline law is available. LUT
@@ -285,12 +305,27 @@ struct PaGlobalPosCtx {
     const PaSegments* segs;
     double hst;
     double dtK;
+    const std::vector<std::pair<double, double>>* deconvTaps = nullptr;
 };
 
 /// Absolute-print-time extruder position under pressure advance.
 double paGlobalPosFn(const void* ctx, double t)
 {
     const auto* c = static_cast<const PaGlobalPosCtx*>(ctx);
+    if (c->deconvTaps) {
+        // LTI deconvolution (ticket #74): the commanded position is the
+        // continuous convolution of the nominal position with the
+        // normalized inverse-filter kernel. Tap weights sum to one, so
+        // constant-position regions evaluate exactly and rest-to-rest
+        // extrusion volume is conserved; out-of-range reads clamp to
+        // boundary positions, which is exact wherever the machine rests
+        // — the generation frontier discipline below guarantees every
+        // read satisfies that.
+        double acc = 0.;
+        for (const auto& [a, tOff] : *c->deconvTaps)
+            acc += a * paNominalEAt(*c->segs, t + tOff);
+        return acc;
+    }
     return paNominalEAt(*c->segs, t) +
            paSmoothedCorrection(*c->segs, t, c->hst, c->dtK);
 }
@@ -815,18 +850,39 @@ private:
                             double genStepsTime)
     {
         const double lastFlushTime = sk.lastFlushTime;
-        sk.lastFlushTime = genStepsTime;
+        const bool deconv =
+            owner_->lastPa_.model ==
+                ExtrusionCompensationModel::LTIDeconv &&
+            !owner_->lastPa_.deconvTaps.empty();
 
         const double hst = owner_->lastPa_.smoothTime * 0.5;
+        const double reach = backendPaReach(owner_->lastPa_);
         const double dtK =
             std::clamp(hst / 32., 5e-5, 1e-3);
         const double coverEnd =
             owner_->paSegments_.back().endPrintTime;
-        const double activeEnd = coverEnd + hst;
-        const double end = std::min(genStepsTime, activeEnd);
+        const double activeEnd = coverEnd + reach;
+        double end = std::min(genStepsTime, activeEnd);
+        if (deconv && !owner_->executor_->drained())
+            // The inverse-filter kernel reads nominal positions up to
+            // `reach` into the future. While the executor still holds
+            // unflushed input those positions are uncommitted — clamping
+            // them would bake a wrong correction into already-emitted
+            // steps. Hold the frontier behind the committed end; the
+            // starved region is generated once more input commits.
+            end = std::min(end, coverEnd - reach);
         int32_t ret = 0;
         if (end > lastFlushTime) {
-            PaGlobalPosCtx ctx{&owner_->paSegments_, hst, dtK};
+            // Advance only over what generation actually covers: in
+            // the deconv starvation case end < genStepsTime and the
+            // region in between will contain committed motion later —
+            // jumping past it would skip those steps permanently. For
+            // the PA kernels end == genStepsTime whenever motion is
+            // active, so both cases reduce to the same assignment.
+            sk.lastFlushTime = end;
+            PaGlobalPosCtx ctx{&owner_->paSegments_, hst, dtK,
+                               deconv ? &owner_->lastPa_.deconvTaps
+                                      : nullptr};
             if (std::getenv("HOMING_DEBUG")) {
                 std::fprintf(stderr,
                              "[tether] genSteps PA aS=%.3f aE=%.3f"
@@ -854,7 +910,7 @@ private:
         // can reach that segment again.
         while (!owner_->paSegments_.empty()) {
             const auto& front = owner_->paSegments_.front();
-            if (front.endPrintTime + hst > sk.lastFlushTime)
+            if (front.endPrintTime + reach > sk.lastFlushTime)
                 break;
             owner_->paSegments_.pop_front();
         }
@@ -1276,11 +1332,19 @@ void TetherMotionBackend::refreshPaCoupling(bool force)
     // pressure curve through (0,0), unlike a raw positive-flow LUT whose
     // low-end clamping would introduce a position jump at flow onset.
     MotionPlanner::FeedforwardLawPtr nonlinearLaw;
-    if (pa.model != ExtrusionCompensationModel::Linear)
+    if (pa.model != ExtrusionCompensationModel::Linear &&
+        pa.model != ExtrusionCompensationModel::LTIDeconv)
         nonlinearLaw = buildFeedforwardLaw(pa);
     lastPaLaw_ = nonlinearLaw;
 
-    if (backendPaActive(pa, nonlinearLaw) &&
+    // LTI deconvolution is deliberately not planner-coupled in this
+    // slice: its demand amplification is a time-domain pre-actuation,
+    // not a velocity-dependent position offset, so neither the scalar
+    // coefficient nor the feedforward-law algebra models it. The
+    // application-side convolution itself is exact; conservative
+    // planner-side demand bounding is future work.
+    if (pa.model != ExtrusionCompensationModel::LTIDeconv &&
+        backendPaActive(pa, nonlinearLaw) &&
         extruderBinding_ != SIZE_MAX) {
         gate[3] = true;
         if (pa.model == ExtrusionCompensationModel::Linear) {
@@ -1290,6 +1354,24 @@ void TetherMotionBackend::refreshPaCoupling(bool force)
         }
     }
     executor_->setKinematicLimits(limits_);
+
+    // Surface the convolution reach on the extruder's scan-window
+    // margins. The PA kernels carry theirs through the trapq smooth
+    // time even with a zero coefficient, but deconvolution has no
+    // smooth time — without this the generation machinery would not
+    // wake early enough for the kernel's pre-active reach.
+    if (extruderBinding_ != SIZE_MAX) {
+        const double reach = backendPaActive(pa, nonlinearLaw)
+                                 ? backendPaReach(pa)
+                                 : 0.;
+        auto* sk = bindings_[extruderBinding_]->sk;
+        if (sk && reach > 0.) {
+            sk->genStepsPreActive =
+                std::max(sk->genStepsPreActive, reach);
+            sk->genStepsPostActive =
+                std::max(sk->genStepsPostActive, reach);
+        }
+    }
 #else
     (void)force;
 #endif

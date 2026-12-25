@@ -11,6 +11,7 @@
 #include <format>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -73,8 +74,11 @@ motion::ExtrusionCompensationModel parseCompensationModel(
         return ExtrusionCompensationModel::PowerLaw;
     if (model == "cross_wlf")
         return ExtrusionCompensationModel::CrossWlf;
-    throw ConfigError("Invalid pressure_advance_model '" + value +
-                      "' (expected linear|power_law|cross_wlf)");
+    if (model == "lti_deconv")
+        return ExtrusionCompensationModel::LTIDeconv;
+    throw ConfigError(
+        "Invalid pressure_advance_model '" + value +
+        "' (expected linear|power_law|cross_wlf|lti_deconv)");
 }
 
 const char* compensationModelName(motion::ExtrusionCompensationModel model)
@@ -87,6 +91,8 @@ const char* compensationModelName(motion::ExtrusionCompensationModel model)
         return "power_law";
     case ExtrusionCompensationModel::CrossWlf:
         return "cross_wlf";
+    case ExtrusionCompensationModel::LTIDeconv:
+        return "lti_deconv";
     }
     return "linear";
 }
@@ -165,6 +171,52 @@ motion::PressureAdvanceConfig parsePressureAdvanceConfig(
         config.getFloatOr("cross_wlf_melt_temp", pa.meltTempC)
             .value_or(pa.meltTempC);
 
+    // --- LTI deconvolution parameters (ticket #74) ---
+    // The model selector itself enforces mutual exclusion with the PA
+    // models: exactly one compensation algorithm is active at a time.
+    if (pa.model == motion::ExtrusionCompensationModel::LTIDeconv) {
+        pa.deconvDt =
+            config.getFloatOr("deconv_dt", std::nullopt,
+                              std::nullopt, std::nullopt, 0.)
+                .value_or(0.);
+        pa.deconvLambda =
+            config.getFloatOr("deconv_lambda", 1e-6, 0.)
+                .value_or(1e-6);
+        const std::string irSpec =
+            config.getOr("deconv_impulse_response",
+                         std::optional<std::string>{""})
+                .value_or("");
+        if (pa.deconvDt <= 0.)
+            throw ConfigError(
+                "deconv_dt must be positive when "
+                "pressure_advance_model=lti_deconv in section '" +
+                config.getName() + "'");
+        if (irSpec.empty())
+            throw ConfigError(
+                "deconv_impulse_response is required when "
+                "pressure_advance_model=lti_deconv in section '" +
+                config.getName() + "'");
+        // Comma/whitespace-separated coefficient list.
+        std::string spec = irSpec;
+        for (char& c : spec)
+            if (c == ',')
+                c = ' ';
+        std::istringstream iss(spec);
+        double coeff = 0.;
+        while (iss >> coeff)
+            pa.deconvImpulseResponse.push_back(coeff);
+        if (pa.deconvImpulseResponse.empty())
+            throw ConfigError(
+                "deconv_impulse_response has no coefficients in "
+                "section '" +
+                config.getName() + "'");
+        if (!motion::computeDeconvTaps(pa))
+            throw ConfigError(
+                "deconv_impulse_response is degenerate (zero DC gain "
+                "or empty inverse filter) in section '" +
+                config.getName() + "'");
+    }
+
     const std::string lutPath =
         config.getOr("cross_wlf_lut_path", std::optional<std::string>{""})
             .value_or("");
@@ -191,6 +243,8 @@ bool compensationTimingActive(const motion::PressureAdvanceConfig& pa)
     case ExtrusionCompensationModel::CrossWlf:
         return pa.crossWlfCompressibilityOverArea > 0. &&
                pa.maxCompensation > 0.;
+    case ExtrusionCompensationModel::LTIDeconv:
+        return !pa.deconvTaps.empty();
     }
     return false;
 }
@@ -342,6 +396,17 @@ void ExtruderStepper::setPressureAdvanceConfig(
         throw CommandError(
             "Non-linear pressure advance requires motion_executor=tether");
     }
+    // Deconvolution coefficients are machine-identification data, not
+    // runtime-tunable scalars: they exist only when configured. Never
+    // silently accept a model request whose compensation would be
+    // inert.
+    if (next.enabled &&
+        next.model == motion::ExtrusionCompensationModel::LTIDeconv &&
+        next.deconvTaps.empty())
+        throw CommandError(
+            "pressure_advance_model=lti_deconv requires "
+            "deconv_impulse_response and deconv_dt in the extruder "
+            "configuration");
 
     const double oldSmoothTime =
         compensationTimingActive(paConfig_) ? paConfig_.smoothTime : 0.;
