@@ -296,6 +296,7 @@ double paGlobalPosFn(const void* ctx, double t)
 }
 
 
+
 MotionPlanner::ArcPlane toPlannerPlane(MotionArcPlane plane)
 {
     switch (plane) {
@@ -565,6 +566,8 @@ public:
     {
         if (useGlobalPa())
             return generatePaSteps(sk, sc, genStepsTime);
+        if (useShaping())
+            return generateShapedSteps(sk, sc, genStepsTime);
 
         const double lastFlushTime = sk.lastFlushTime;
         sk.lastFlushTime = genStepsTime;
@@ -652,6 +655,137 @@ private:
                owner_->lastPa_.active() &&
                !owner_->paSegments_.empty();
 #endif
+    }
+
+    // ------------------------------------------------------------------
+    // Trajectory-domain input shaping
+    //
+    // shaped_cart(axis, t) = sum_i a_i * raw_cart(axis, t + t_i) over the
+    // continuous committed position function — the exact analogue of
+    // upstream's trapq-list convolution. Positions outside the committed
+    // range clamp to the boundary, which is exact at rest; the generation
+    // frontier discipline below ensures the clamped region is never read
+    // while motion could still continue there.
+    // ------------------------------------------------------------------
+
+    bool useShaping() const
+    {
+        return !geom_.isExtruder && owner_ &&
+               owner_->inputShapingActive();
+    }
+
+    /// Convolution-shaped absolute-print-time stepper position.
+    /// Cartesian axes are convolved independently before projection —
+    /// matching upstream's pre-kinematics Cartesian convolution.
+    double evalShapedPosition(double t) const
+    {
+        MotionPlanner::Vec<4, double> shaped{};
+        for (int axis = 0; axis < 3; ++axis) {
+            const ShaperPulses& sp = owner_->shaperPulses_[axis];
+            if (!sp.numPulses) {
+                shaped[axis] = owner_->rawPositionAtPrintTime(t)[axis];
+                continue;
+            }
+            double sum = 0.;
+            for (int i = 0; i < sp.numPulses; ++i)
+                sum += sp.pulses[i].a *
+                       owner_->rawPositionAtPrintTime(t + sp.pulses[i].t)
+                           [axis];
+            shaped[axis] = sum;
+        }
+        shaped[3] = owner_->rawPositionAtPrintTime(t)[3];
+        return projectStepperPos(geom_, shaped[0], shaped[1], shaped[2],
+                                 shaped[3]);
+    }
+
+    static double shapedPosFn(const void* ctx, double t)
+    {
+        return static_cast<const AxisStepSource*>(ctx)
+            ->evalShapedPosition(t);
+    }
+
+    /// Cursor advancement with the shaping retention margin: a window is
+    /// fully consumed for a shaped source only when generation has passed
+    /// its end plus the convolution's backward reach. This keeps raw
+    /// positions evaluable for the settling tail and — because expiry is
+    /// the minimum over all source cursors — retains windows for every
+    /// other shaped axis as well.
+    void advanceShapedCursor(double flushTime)
+    {
+        if (!queue_)
+            return;
+        const double postActive = owner_->shaperPostActive_;
+        size_t idx = queue_->cursor(srcId_);
+        while (idx < queue_->size()) {
+            const PlanWindow* w = queue_->at(idx);
+            if (!w || w->endPrintTime + postActive > flushTime)
+                break;
+            ++idx;
+        }
+        queue_->setCursor(srcId_, idx);
+        queue_->expire();
+    }
+
+    /// Generate shaped steps continuously over absolute print time.
+    /// The generation frontier never enters the region where the
+    /// convolution would have to read uncommitted motion: while the
+    /// executor holds unflushed input, generation stays shaperPreActive
+    /// behind the committed window end; once fully drained, positions
+    /// beyond the end are exactly rest and the settling tail generates
+    /// completely.
+    int32_t generateShapedSteps(StepperKinematics& sk, StepCompress& sc,
+                                double genStepsTime)
+    {
+        const double lastFlushTime = sk.lastFlushTime;
+        if (!queue_ || queue_->size() == 0) {
+            sk.lastFlushTime = genStepsTime;
+            return 0;
+        }
+
+        double coverEnd = 0.;
+        for (size_t i = 0; i < queue_->size(); ++i) {
+            const PlanWindow* w = queue_->at(i);
+            if (w)
+                coverEnd = std::max(coverEnd, w->endPrintTime);
+        }
+        const bool drained = owner_->executor_->drained();
+        const double limit =
+            drained ? coverEnd + owner_->shaperPostActive_
+                    : coverEnd - owner_->shaperPreActive_;
+        const double end = std::min(genStepsTime, limit);
+        // Unlike the other generation paths the not-drained limit is
+        // temporary starvation, not consumed output: lastFlushTime must
+        // only advance when generation actually ran, or the starved
+        // region would be skipped permanently once more input commits.
+        if (end <= lastFlushTime)
+            return 0;
+        // Advance only over what generation actually covered: in the
+        // starved case end < genStepsTime and the region in between is
+        // not yet safe to convolve-read but WILL contain committed
+        // motion once more input flushes — jumping lastFlushTime past
+        // it would skip those steps permanently.
+        sk.lastFlushTime = end;
+        int32_t ret = 0;
+        {
+            if (std::getenv("HOMING_DEBUG"))
+                std::fprintf(stderr,
+                             "[tether] genSteps shaped aS=%.3f aE=%.3f"
+                             " p(aS)=%.5f p(aE)=%.5f cmdPos=%.5f\n",
+                             lastFlushTime, end,
+                             evalShapedPosition(lastFlushTime),
+                             evalShapedPosition(end), sk.commandedPos);
+            // movePrintTime=0 makes the solver's move-local time equal
+            // absolute print time; the position function is global.
+            ret = itersolveGenStepsRange(sk, sc, 0., end, lastFlushTime,
+                                         end, shapedPosFn, this);
+            if (ret) {
+                advanceShapedCursor(end);
+                return ret;
+            }
+            sk.lastMoveTime = std::max(sk.lastMoveTime, end);
+        }
+        advanceShapedCursor(end);
+        return 0;
     }
 
     /// Advance this source's window cursor after continuous PA
@@ -1089,6 +1223,14 @@ void TetherMotionBackend::addBinding(host::MCUStepper* stepper, bool isExtruder)
     binding->se = stepper->syncemitter();
     binding->sk = stepper->getStepperKinematics();
     binding->isExtruder = isExtruder;
+    // Carry the shaper generation margins onto late-bound steppers —
+    // config-time shaping usually precedes MCU-connect binding.
+    if (!isExtruder && inputShapingActive()) {
+        binding->sk->genStepsPreActive =
+            std::max(binding->sk->genStepsPreActive, shaperPreActive_);
+        binding->sk->genStepsPostActive =
+            std::max(binding->sk->genStepsPostActive, shaperPostActive_);
+    }
     std::memcpy(binding->cartProj, binding->sk->cartProj,
                 sizeof(binding->cartProj));
     const size_t srcId = windows_->registerSource();
@@ -1455,6 +1597,83 @@ void TetherMotionBackend::setCornerVelocityConfig(
         executor_->planConfig().junctionDeviation = junctionDeviation;
         executor_->planConfig().blendTolerance = blendTolerance;
     }
+}
+
+bool TetherMotionBackend::setInputShaperParams(char axis, int n,
+                                               const double* a,
+                                               const double* t)
+{
+    const int axisInd = axis - 'x';
+    if (axisInd < 0 || axisInd >= 3)
+        return false;
+    ShaperPulses sp;
+    if (inputShaperInitPulses(n, a, t, sp) != 0)
+        return false;
+    shaperPulses_[axisInd] = sp;
+
+    // Recompute the convolution time extents over enabled axes, matching
+    // upstream noteGenerationTime()'s preActive/postActive derivation:
+    // pulses are centroid-shifted, so the positive tail is the last
+    // pulse's time and the negative reach is the first pulse's negation.
+    shaperPreActive_ = 0.;
+    shaperPostActive_ = 0.;
+    for (const auto& pulses : shaperPulses_) {
+        if (!pulses.numPulses)
+            continue;
+        const double pre = pulses.pulses[pulses.numPulses - 1].t;
+        const double post = -pulses.pulses[0].t;
+        shaperPreActive_ = std::max(shaperPreActive_, pre);
+        shaperPostActive_ = std::max(shaperPostActive_, post);
+    }
+
+    // Surface the generation margins on the bound steppers' kinematics
+    // so scan-window bookkeeping accounts for the convolution reach
+    // (the wrappers upstream would carry these never exist on this path).
+    for (auto& binding : bindings_) {
+        if (binding->isExtruder || !binding->sk)
+            continue;
+        binding->sk->genStepsPreActive =
+            std::max(binding->sk->genStepsPreActive, shaperPreActive_);
+        binding->sk->genStepsPostActive =
+            std::max(binding->sk->genStepsPostActive, shaperPostActive_);
+    }
+    return true;
+}
+
+bool TetherMotionBackend::inputShapingActive() const
+{
+    for (const auto& pulses : shaperPulses_)
+        if (pulses.numPulses)
+            return true;
+    return false;
+}
+
+TetherMotionBackend::Vec4
+TetherMotionBackend::rawPositionAtPrintTime(double t) const
+{
+    // Positions are continuous across committed windows, so times in
+    // gaps or outside the committed range clamp to the nearest boundary
+    // — exact whenever the machine is at rest there, which the shaped
+    // generation frontier guarantees for every read.
+    const size_t n = windows_->size();
+    if (n == 0)
+        return executor_->position();
+    for (size_t i = 0; i < n; ++i) {
+        const PlanWindow* w = windows_->at(i);
+        if (!w || !w->positions)
+            continue;
+        if (t <= w->startPrintTime)
+            return w->positions->positionAt(0.);
+        if (t < w->endPrintTime)
+            return w->positions->positionAt(t - w->startPrintTime);
+    }
+    for (size_t i = n; i-- > 0;) {
+        const PlanWindow* w = windows_->at(i);
+        if (!w || !w->positions)
+            continue;
+        return w->positions->positionAt(w->duration);
+    }
+    return executor_->position();
 }
 
 void TetherMotionBackend::reset()

@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "tether/klipper/host/MCUStepper.hpp"
+#include "tether/klipper/motion/InputShaperKinematics.hpp"
 #include "tether/klipper/motion/MotionBackend.hpp"
 #include "tether/klipper/motion/MotionTranslator.hpp"
 #include "tether/klipper/motion/StepperSync.hpp"
@@ -235,6 +236,32 @@ public:
         MotionPlanner::CornerVelocityMode mode, double junctionDeviation,
         double blendTolerance);
 
+    /**
+     * @brief Install input-shaper convolution pulses for a Cartesian axis.
+     *
+     * Trajectory-domain equivalent of upstream input_shaper_set_shaper_params:
+     * the backend convolves the continuous Cartesian position function
+     * shaped(t) = sum_i a_i * raw(t + t_i) before kinematic projection,
+     * instead of wrapping stepper kinematics with a trapq-list convolution
+     * the executor cannot populate. Parameters are the upstream raw
+     * (unreversed, time-increasing) arrays; invalid data returns false.
+     *
+     * Like upstream, callers must flush step generation before retiming:
+     * already-compressed steps keep the previous convolution.
+     */
+    bool setInputShaperParams(char axis, int n, const double* a,
+                              const double* t);
+
+    /// True when any Cartesian axis has enabled shaper pulses.
+    bool inputShapingActive() const;
+
+    /// Positive-time pulse extent — how far the convolution reads into
+    /// the future of the raw trajectory.
+    double shaperPreActive() const { return shaperPreActive_; }
+    /// Negative-time pulse extent — how far the convolution reads into
+    /// the past (settling tail length after motion end).
+    double shaperPostActive() const { return shaperPostActive_; }
+
     // -- Inspection ----------------------------------------------------
 
     /// Number of plan windows currently queued for step generation.
@@ -272,6 +299,19 @@ private:
     double pendingEstSec_ = 0.;///< buffered-motion estimate for lazy flush
 
     std::deque<PaSegment> paSegments_; ///< cross-window PA profile
+
+    /// Cartesian input-shaper pulses in internal convolution form
+    /// (reversed, normalized, centroid-shifted — same transformation as
+    /// upstream init_shaper). numPulses == 0 disables the axis.
+    ShaperPulses shaperPulses_[3];
+    double shaperPreActive_ = 0.;  ///< max positive pulse time over axes
+    double shaperPostActive_ = 0.;///< max negative pulse extent over axes
+
+    /// Raw (unshaped) Cartesian+extruder position over absolute print
+    /// time, evaluated across the committed window queue. Positions
+    /// outside the committed range clamp to the nearest boundary, which
+    /// is exact whenever the machine is at rest there.
+    MotionPlanner::Vec<4, double> rawPositionAtPrintTime(double t) const;
 
     /// Metadata parallel to the executor's pending-move list. Moves are
     /// transferred to planningMoveMeta_ only for the synchronous duration

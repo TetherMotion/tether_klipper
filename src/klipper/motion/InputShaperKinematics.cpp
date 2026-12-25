@@ -337,4 +337,10 @@ int inputShaperSetShaperParams(StepperKinematics* sk, char axis, int n,
     return status;
 }
 
+int inputShaperInitPulses(int n, const double* a, const double* t,
+                          ShaperPulses& sp)
+{
+    return initShaper(n, a, t, sp);
+}
+
 } // namespace tether::klipper::motion

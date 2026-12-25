@@ -658,6 +658,128 @@ TEST(TetherBackend, JerkLimitedProfileRespectsAccelContinuity)
     EXPECT_LT(maxJerkObserved, 200.);
 }
 
+TEST(TetherBackend, InputShapingKeepsEndpointExact)
+{
+    // Symmetric two-pulse smoothing convolution: physically crude but
+    // exercises the full trajectory-domain shaping path. Because the
+    // weights sum to one and the machine settles at rest, the final
+    // stepper position must be the exact target — any sign/weight error
+    // in the convolution breaks endpoint exactness.
+    TbFixture f(cartesianConfig("motion_executor = tether\n"));
+    auto th = f.makeToolHead();
+    auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
+        th->motionBackend());
+    ASSERT_NE(tb, nullptr);
+    const double a[2] = {0.5, 0.5};
+    const double t[2] = {-0.010, 0.010};
+    ASSERT_TRUE(tb->setInputShaperParams('x', 2, a, t));
+    EXPECT_TRUE(tb->inputShapingActive());
+    EXPECT_GT(tb->shaperPreActive(), 0.);
+    EXPECT_GT(tb->shaperPostActive(), 0.);
+
+    f.homeAllAxes(*th);
+    th->move({0.01, 0., 0., 0.}, 6000.);
+    th->flushStepGeneration();
+    testMotionQueuing(f)->flushAllStepsSync();
+    th->move({20.01, 5., 2., 0.}, 6000.);
+    th->flushStepGeneration();
+    testMotionQueuing(f)->flushAllStepsSync();
+    // Drive the flush handler forward in wall time so the post-active
+    // settling tail fully generates (same mechanism as PA tails).
+    f.pumpSteps();
+    testMotionQueuing(f)->flushAllStepsSync();
+
+    // rotation_distance=40 with 200x16 microsteps quantizes positions to
+    // multiples of 0.0125 mm; the continuous convolution endpoint is
+    // exact, the physical stepper rests at the nearest quantized step.
+    EXPECT_NEAR(commandedPos(*th, "stepper_x"), 20.01, 0.5 * 0.0125 + 1e-9);
+    EXPECT_NEAR(commandedPos(*th, "stepper_y"), 5., 1e-6);
+    EXPECT_NEAR(commandedPos(*th, "stepper_z"), 2., 1e-6);
+}
+
+TEST(TetherBackend, InputShapingChangesMidMotionPositions)
+{
+    // The convolution's post-active reach makes shaped motion settle
+    // after the raw window end: lastMoveTime must extend beyond the
+    // unshaped move end by roughly the post-active extent. Combined
+    // with InputShapingKeepsEndpointExact (which fails on any weight
+    // or sign error in the convolution) this pins both the existence
+    // and the exactness of the shaped output.
+    auto runMove = [](bool shaped) {
+        TbFixture f(cartesianConfig("motion_executor = tether\n"));
+        auto th = f.makeToolHead();
+        auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
+            th->motionBackend());
+        if (shaped) {
+            const double a[2] = {0.5, 0.5};
+            const double t[2] = {-0.030, 0.030};
+            EXPECT_TRUE(tb->setInputShaperParams('x', 2, a, t));
+        }
+        f.homeAllAxes(*th);
+        th->move({20.01, 0., 0., 0.}, 6000.);
+        const double tEnd = th->printTime();
+        th->flushStepGeneration();
+        testMotionQueuing(f)->flushAllStepsSync();
+        f.pumpSteps();
+        testMotionQueuing(f)->flushAllStepsSync();
+        MCUStepper* sx = nullptr;
+        for (auto* st : th->getKinematics()->getSteppers())
+            if (st->getName() == "stepper_x")
+                sx = st;
+        EXPECT_NE(sx, nullptr);
+        return std::pair{tEnd, sx->getStepperKinematics()->lastMoveTime};
+    };
+    const auto [rawEnd, rawLastMove] = runMove(false);
+    (void)rawEnd;
+    const auto [shapedEnd, shapedLastMove] = runMove(true);
+    (void)shapedEnd;
+
+    // Generation coverage extends to the move end plus policy margins;
+    // the shaped run must reach beyond the raw one by roughly the
+    // post-active tail extent (~30 ms for the symmetric pulses) since
+    // the convolution keeps motion alive past the raw end.
+    EXPECT_GT(shapedLastMove - rawLastMove, 0.015);
+    EXPECT_LT(shapedLastMove - rawLastMove, 0.060);
+}
+
+TEST(TetherBackend, InputShaperRejectsInvalidPulseData)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n"));
+    auto th = f.makeToolHead();
+    auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
+        th->motionBackend());
+    ASSERT_NE(tb, nullptr);
+    // Non-increasing pulse times are invalid upstream (init_shaper -1).
+    const double a[2] = {0.5, 0.5};
+    const double t[2] = {0.010, 0.010};
+    EXPECT_FALSE(tb->setInputShaperParams('x', 2, a, t));
+    EXPECT_FALSE(tb->inputShapingActive());
+    // Axis letters outside x/y/z are rejected.
+    const double a1[1] = {1.0};
+    const double t1[1] = {0.0};
+    EXPECT_FALSE(tb->setInputShaperParams('e', 1, a1, t1));
+}
+
+TEST(TetherBackend, InputShaperPulseExtentsMatchUpstreamShift)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n"));
+    auto th = f.makeToolHead();
+    auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
+        th->motionBackend());
+    ASSERT_NE(tb, nullptr);
+    // Asymmetric pulses: after reversal/centroid-shift the extents must
+    // bracket zero — preActive and postActive both positive.
+    const double a[2] = {0.75, 0.25};
+    const double t[2] = {-0.020, 0.005};
+    ASSERT_TRUE(tb->setInputShaperParams('y', 2, a, t));
+    EXPECT_GT(tb->shaperPreActive(), 0.);
+    EXPECT_GT(tb->shaperPostActive(), 0.);
+    // Total span is preserved by the centroid shift: the outer pulse
+    // times are 25 ms apart.
+    EXPECT_NEAR(tb->shaperPreActive() + tb->shaperPostActive(), 0.025,
+                1e-9);
+}
+
 TEST(TetherBackend, ExtrudingArcSynchronizesEWithCircularAngle)
 {
     using ::MotionPlanner::ArcPlane;

@@ -66,4 +66,14 @@ void inputShaperUpdateSk(StepperKinematics* sk);
 int inputShaperSetShaperParams(StepperKinematics* sk, char axis, int n,
                                const double* a, const double* t);
 
+/**
+ * @brief Pulse normalization/reversal/shift shared with stepper wrapping.
+ * Converts upstream raw (n, a, t) pulse parameters — unreversed, in
+ * increasing time order — into the internal convolution form. Returns 0
+ * on success, -1 on invalid pulse data. The Tether executor backend uses
+ * this to run the identical convolution in the trajectory domain.
+ */
+int inputShaperInitPulses(int n, const double* a, const double* t,
+                          ShaperPulses& sp);
+
 } // namespace tether::klipper::motion

@@ -22,6 +22,7 @@
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
 #include "tether/klipper/motion/MotionBackend.hpp"
+#include "tether/klipper/motion/TetherMotionBackend.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
 
 namespace tether::klipper::host {
@@ -46,6 +47,14 @@ bool tetherBackendActive(const ToolHead* th)
     return th && th->motionBackend() &&
            th->motionBackend()->kind() ==
                motion::MotionBackendKind::TetherKernel;
+}
+
+motion::TetherMotionBackend* tetherBackendOf(const ToolHead* th)
+{
+    if (!tetherBackendActive(th))
+        return nullptr;
+    return dynamic_cast<motion::TetherMotionBackend*>(
+        th->motionBackend());
 }
 
 std::string asStatusString(const StatusValue& v)
@@ -285,19 +294,6 @@ void InputShaper::connect()
     if (!th)
         throw ConfigError("toolhead object has unexpected type");
     toolhead_ = th;
-    // The shaper implementation is a convolution over the legacy trapq
-    // move list. On the executor backend there is no such move list;
-    // wrapping the steppers therefore silently bypasses shaping instead
-    // of shaping the actual trajectory. Fail loudly until a
-    // trajectory-domain implementation exists.
-    if (tetherBackendActive(th)) {
-        for (const auto& shaper : shapers_) {
-            if (shaper.isEnabled())
-                throw ConfigError(
-                    "[input_shaper] is not supported with "
-                    "motion_executor=tether");
-        }
-    }
     // Upstream lookup_object('dual_carriage', None): dual_carriage
     // exists in master (IDEXModes/GenericCartesianKinematics), so this
     // check is live — any enabled shaper section is a config error.
@@ -341,6 +337,10 @@ void InputShaper::updateKinematics()
         // Klipper initialization is not yet completed
         return;
     toolhead_->flushStepGeneration();
+    if (tetherBackendOf(toolhead_))
+        // The executor backend convolves the continuous trajectory
+        // itself; stepper kinematics keep their native projection.
+        return;
     Kinematics* kin = toolhead_->getKinematics();
     for (MCUStepper* s : kin->getSteppers()) {
         if (!s->getTrapq())
@@ -365,8 +365,41 @@ void InputShaper::updateInputShaping(bool throwCommandError)
     if (!toolhead_)
         throw ConfigError("input_shaper is not connected to a toolhead");
     toolhead_->flushStepGeneration();
-    Kinematics* kin = toolhead_->getKinematics();
     std::vector<AxisInputShaper*> failedShapers;
+    if (auto* tb = tetherBackendOf(toolhead_)) {
+        static constexpr char kAxes[3] = {'x', 'y', 'z'};
+        for (size_t i = 0; i < shapers_.size(); ++i) {
+            auto& shaper = shapers_[i];
+            auto [n, A, T] = shaper.getShaper();
+            if (!tb->setInputShaperParams(kAxes[i], n, A.data(),
+                                          T.data()) &&
+                std::find(failedShapers.begin(), failedShapers.end(),
+                          &shaper) == failedShapers.end())
+                failedShapers.push_back(&shaper);
+        }
+        if (auto mq = printer_->lookupObject("motion_queuing", nullptr))
+            if (auto* motionQueuing =
+                    dynamic_cast<motion::MotionQueuing*>(mq.get()))
+                motionQueuing->checkStepGenerationScanWindows();
+        if (!failedShapers.empty()) {
+            std::string names;
+            bool first = true;
+            for (const auto* sf : failedShapers) {
+                if (!first)
+                    names += ", ";
+                first = false;
+                names += sf->getName();
+            }
+            const std::string msg =
+                "Failed to configure shaper(s) " + names +
+                " with given parameters";
+            if (throwCommandError)
+                throw CommandError(msg);
+            throw ConfigError(msg);
+        }
+        return;
+    }
+    Kinematics* kin = toolhead_->getKinematics();
     for (MCUStepper* s : kin->getSteppers()) {
         if (!s->getTrapq())
             continue;
@@ -422,10 +455,6 @@ void InputShaper::enableShaping()
 void InputShaper::cmdSetInputShaper(GcodeCommand& gcmd)
 {
     if (!gcmd.params().empty()) {
-        if (tetherBackendActive(toolhead_))
-            gcmdError(gcmd,
-                      "input shaping is not supported with "
-                      "motion_executor=tether");
         for (auto& shaper : shapers_)
             shaper.update(gcmd);
         updateInputShaping(/*throwCommandError=*/true);

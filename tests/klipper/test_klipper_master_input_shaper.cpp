@@ -436,7 +436,7 @@ TEST(InputShaperMaster, CommandErrors)
                  CommandError);
 }
 
-TEST(InputShaperMaster, TetherExecutorRejectsEnabledShaper)
+TEST(InputShaperMaster, TetherExecutorAcceptsEnabledShaper)
 {
     std::string cfg = baseConfig(
         "[input_shaper]\n"
@@ -451,10 +451,10 @@ TEST(InputShaperMaster, TetherExecutorRejectsEnabledShaper)
     cfg.insert(pos + needle.size(), "motion_executor = tether\n");
 
     IsFixture f(cfg);
-    EXPECT_THROW(f.connect(), ConfigError);
+    EXPECT_NO_THROW(f.connect());
 }
 
-TEST(InputShaperMaster, TetherExecutorRejectsRuntimeShaperActivation)
+TEST(InputShaperMaster, TetherExecutorAcceptsRuntimeShaperActivation)
 {
     std::string cfg = baseConfig("[input_shaper]\n");
     const std::string needle = "kinematics = cartesian\n";
@@ -464,9 +464,39 @@ TEST(InputShaperMaster, TetherExecutorRejectsRuntimeShaperActivation)
 
     IsFixture f(cfg);
     ASSERT_NO_THROW(f.connect());
-    EXPECT_THROW(f.gcodeDispatch()->processCommands(
-                     {"SET_INPUT_SHAPER SHAPER_FREQ_X=50"}, false),
-                 CommandError);
+    EXPECT_NO_THROW(f.gcodeDispatch()->processCommands(
+        {"SET_INPUT_SHAPER SHAPER_FREQ_X=50"}, false));
+}
+
+TEST(InputShaperMaster, TetherExecutorDoesNotWrapSteppers)
+{
+    // The backend convolves the continuous trajectory itself; wrapping
+    // the steppers in trapq-list convolution kinematics would shadow
+    // the executor-native projection for no benefit.
+    std::string cfg = baseConfig(
+        "[input_shaper]\n"
+        "shaper_type = mzv\n"
+        "shaper_freq_x = 50\n"
+        "shaper_freq_y = 50\n");
+    const std::string needle = "kinematics = cartesian\n";
+    const auto pos = cfg.find(needle);
+    ASSERT_NE(pos, std::string::npos);
+    cfg.insert(pos + needle.size(), "motion_executor = tether\n");
+
+    IsFixture f(cfg);
+    std::vector<StepperKinematics*> orig;
+    for (MCUStepper* s : f.toolheadSteppers())
+        orig.push_back(s->getStepperKinematics());
+    ASSERT_EQ(orig.size(), 3u);
+
+    ASSERT_NO_THROW(f.connect());
+
+    int idx = 0;
+    for (MCUStepper* s : f.toolheadSteppers()) {
+        // Unchanged pointer: no InputShaperKinematics wrapper installed.
+        EXPECT_EQ(s->getStepperKinematics(), orig[idx]);
+        ++idx;
+    }
 }
 
 } // namespace
