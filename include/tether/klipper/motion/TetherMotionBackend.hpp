@@ -196,6 +196,10 @@ public:
     /// PA coupling is re-applied on top.
     void setBaseLimits(const Limits& limits);
 
+    /// Caller-supplied base limits before PA coupling — test/diagnostic
+    /// visibility into the executor configuration.
+    const Limits& baseLimits() const { return baseLimits_; }
+
     // -- IMotionBackend -----------------------------------------------
     MotionBackendKind kind() const override { return MotionBackendKind::TetherKernel; }
     void move(const std::vector<double>& endPos,

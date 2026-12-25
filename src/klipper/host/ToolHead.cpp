@@ -49,21 +49,44 @@ host::Task<void> sleepUntil(host::Reactor& reactor, double wakeTime)
 /// would throttle diagonal motion).
 motion::TetherMotionBackend::Limits makeExecutorLimits(
     double maxVel, double maxAccel, double maxZVel, double maxZAccel,
-    double eVel, double eAccel)
+    double eVel, double eAccel, double maxJerk = 0.,
+    double maxZJerk = 0., double maxSnap = 0.)
 {
     using Limits = motion::TetherMotionBackend::Limits;
     Limits lim;
     lim.axis.maxVelocity = {maxVel, maxVel, maxZVel, eVel};
     lim.axis.maxAcceleration = {maxAccel, maxAccel, maxZAccel, eAccel};
-    // Jerk/snap stay disabled (AxisLimits flags default false) —
-    // upstream trapezoids have no jerk limit either.
     const double pathScale = 4.;
     lim.path.maxPathVelocity =
         pathScale * std::max({maxVel, eVel, 1.});
     lim.path.maxPathAcceleration =
         pathScale * std::max({maxAccel, eAccel, 1.});
-    lim.path.maxPathJerk = 1e12;
-    lim.path.maxPathSnap = 1e15;
+    if (maxJerk > 0.) {
+        // max_jerk is a spatial resultant limit, exactly like
+        // max_accel. For straight moves the path-tangential jerk IS the
+        // spatial resultant jerk, so the path-level cap enforces the
+        // spatial semantics exactly; per-axis caps additionally bound
+        // each actuator's torque-ramp demand. E is physically a motor
+        // axis and couples into the spatial motion through pressure
+        // advance, so it shares the machine jerk limit. Disabled by
+        // default: upstream trapezoids have no jerk limit, and enabling
+        // changes accel continuity (an intentional deviation).
+        lim.axis.maxJerk = {maxJerk, maxJerk,
+                            maxZJerk > 0. ? maxZJerk : maxJerk, maxJerk};
+        lim.axis.jerkLimitEnabled = true;
+        lim.path.maxPathJerk = maxJerk;
+        lim.path.jerkLimitEnabled = true;
+    } else {
+        lim.path.maxPathJerk = 1e12;
+    }
+    if (maxSnap > 0. && maxJerk > 0.) {
+        lim.axis.maxSnap = {maxSnap, maxSnap, maxSnap, maxSnap};
+        lim.axis.snapLimitEnabled = true;
+        lim.path.maxPathSnap = maxSnap;
+        lim.path.snapLimitEnabled = true;
+    } else {
+        lim.path.maxPathSnap = 1e15;
+    }
     // Centripetal acceleration is a real Cartesian acceleration demand
     // on exact arcs/corners, not a Klipper trapezoid artifact. Use the
     // machine acceleration limit so native circular geometry does not
@@ -125,6 +148,20 @@ ToolHead::ToolHead(ConfigWrapper& config,
     maxZAccel_ = config.getFloatOr("max_z_accel", maxAccel_, std::nullopt,
                                    maxAccel_, 0., std::nullopt, true)
                      .value();
+    // Smooth-dynamics extension keys (no upstream equivalent — upstream
+    // trapezoids have no jerk concept). Zero/unset keeps legacy
+    // piecewise-constant-acceleration behavior bit-exactly.
+    maxJerk_ = config.getFloatOr("max_jerk", 0., 0., std::nullopt,
+                                 std::nullopt, std::nullopt, true)
+                   .value();
+    maxZJerk_ = config.getFloatOr("max_z_jerk", maxJerk_, 0., std::nullopt,
+                                  std::nullopt, std::nullopt, true)
+                    .value();
+    maxSnap_ = config.getFloatOr("max_snap", 0., 0., std::nullopt,
+                                 std::nullopt, std::nullopt, true)
+                   .value();
+    if (maxSnap_ > 0. && maxJerk_ <= 0.)
+        throw ConfigError("max_snap requires max_jerk");
     minCruiseRatio_ = config.getFloatOr(
                           "minimum_cruise_ratio", 0.5, std::nullopt,
                           1., 0., std::nullopt, true)
@@ -210,7 +247,8 @@ void ToolHead::initMotionBackend(
     motion::TetherMotionBackend::Config bcfg;
     bcfg.limits =
         makeExecutorLimits(maxVelocity_, maxAccel_, maxZVelocity_,
-                           maxZAccel_, eVel, eAccel);
+                           maxZAccel_, eVel, eAccel, maxJerk_,
+                           maxZJerk_, maxSnap_);
     bcfg.bufferTimeHighSec = kBufferTimeHigh;
     if (auto modeVal =
             config.getOr("path_corner_mode", std::string{});
@@ -315,7 +353,8 @@ std::tuple<double, double, double, double> ToolHead::setMaxVelocities(
             tb->setBaseLimits(
                 makeExecutorLimits(maxVelocity_, maxAccel_,
                                    maxZVelocity_, maxZAccel_, eVel,
-                                   eAccel));
+                                   eAccel, maxJerk_, maxZJerk_,
+                                   maxSnap_));
             tb->setCornerVelocityConfig(pathCornerMode_,
                                         junctionDeviation_,
                                         pathBlendTolerance_);
@@ -864,7 +903,8 @@ void ToolHead::setExtruder(ExtraAxisHandler* extruder, double extrudePos)
             tb->setBaseLimits(
                 makeExecutorLimits(maxVelocity_, maxAccel_,
                                    maxZVelocity_, maxZAccel_, eVel,
-                                   eAccel));
+                                   eAccel, maxJerk_, maxZJerk_,
+                                   maxSnap_));
         }
     }
     // XXX - upstream notes this should use add_extra_axis

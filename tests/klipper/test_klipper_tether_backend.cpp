@@ -556,6 +556,108 @@ TEST(TetherBackend, ZAxisAccelerationLimitIsEnforcedByExecutor)
     EXPECT_GT(dur, 1.15);
 }
 
+TEST(TetherBackend, JerkLimitWiresIntoExecutorLimits)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\nmax_jerk = 50\nmax_z_jerk = 25\n"));
+    auto th = f.makeToolHead();
+    auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
+        th->motionBackend());
+    ASSERT_NE(tb, nullptr);
+    const auto& lim = tb->baseLimits();
+    EXPECT_TRUE(lim.axis.jerkLimitEnabled);
+    EXPECT_TRUE(lim.path.jerkLimitEnabled);
+    EXPECT_DOUBLE_EQ(lim.axis.maxJerk[0], 50.);
+    EXPECT_DOUBLE_EQ(lim.axis.maxJerk[2], 25.);
+    EXPECT_DOUBLE_EQ(lim.path.maxPathJerk, 50.);
+}
+
+TEST(TetherBackend, NoJerkLimitByDefault)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n"));
+    auto th = f.makeToolHead();
+    auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
+        th->motionBackend());
+    ASSERT_NE(tb, nullptr);
+    EXPECT_FALSE(tb->baseLimits().axis.jerkLimitEnabled);
+    EXPECT_FALSE(tb->baseLimits().path.jerkLimitEnabled);
+}
+
+TEST(TetherBackend, SnapLimitWiresIntoExecutorLimits)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\nmax_jerk = 200\nmax_snap = 2000\n"));
+    auto th = f.makeToolHead();
+    auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
+        th->motionBackend());
+    ASSERT_NE(tb, nullptr);
+    EXPECT_TRUE(tb->baseLimits().axis.snapLimitEnabled);
+    EXPECT_DOUBLE_EQ(tb->baseLimits().axis.maxSnap[0], 2000.);
+    EXPECT_DOUBLE_EQ(tb->baseLimits().path.maxPathSnap, 2000.);
+}
+
+TEST(TetherBackend, MaxSnapRequiresMaxJerk)
+{
+    TbFixture f(cartesianConfig("max_snap = 500\n"));
+    EXPECT_THROW(f.makeToolHead(), ConfigError);
+}
+
+TEST(TetherBackend, SnapLimitAcceptedWithJerk)
+{
+    TbFixture f(cartesianConfig("max_jerk = 200\nmax_snap = 2000\n"));
+    EXPECT_NO_THROW(f.makeToolHead());
+}
+
+TEST(TetherBackend, JerkLimitedProfileRespectsAccelContinuity)
+{
+    using ::MotionPlanner::Vec;
+    using tether::motion::executor::IPlanSink;
+    using tether::motion::executor::MotionExecutor;
+
+    struct CaptureSink final : IPlanSink<4, double> {
+        std::vector<MotionPlanner::MotionPlan<4, double>> plans;
+        void onPlan(MotionPlanner::MotionPlan<4, double> plan,
+                    double) override
+        {
+            plans.push_back(std::move(plan));
+        }
+    };
+
+    CaptureSink sink;
+    MotionExecutor<4, double> executor(sink);
+    auto lim = executor.limits();
+    lim.axis.maxVelocity = {100., 100., 10., 100.};
+    lim.axis.maxAcceleration = {1000., 1000., 100., 1000.};
+    lim.axis.maxJerk = {50., 50., 50., 50.};
+    lim.axis.jerkLimitEnabled = true;
+    lim.path.maxPathJerk = 50.;
+    lim.path.jerkLimitEnabled = true;
+    lim.path.maxPathSnap = 1e15;
+    executor.setKinematicLimits(lim);
+    executor.setPosition({0., 0., 0., 0.});
+    executor.move({10., 0., 0., 0.}, 6000.);
+    executor.flush();
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto& plan = sink.plans.front();
+    const double dur = static_cast<double>(plan.totalDuration());
+    ASSERT_GT(dur, 0.);
+    // Acceleration must be continuous: sample the profile and verify the
+    // finite-difference jerk never grossly exceeds the configured limit.
+    double maxJerkObserved = 0.;
+    double prevA = plan.evaluateAt(0.).pathAcceleration;
+    const int steps = 2000;
+    for (int i = 1; i <= steps; ++i) {
+        const double t = dur * i / steps;
+        const auto state = plan.evaluateAt(t);
+        const double jerk =
+            std::abs(state.pathAcceleration - prevA) / (dur / steps);
+        maxJerkObserved = std::max(maxJerkObserved, jerk);
+        prevA = state.pathAcceleration;
+    }
+    // Finite differences over-estimate true jerk near zero-crossings of
+    // acceleration slope changes; allow generous tolerance but require
+    // the same order of magnitude as the configured 50 mm/s^3.
+    EXPECT_LT(maxJerkObserved, 200.);
+}
+
 TEST(TetherBackend, ExtrudingArcSynchronizesEWithCircularAngle)
 {
     using ::MotionPlanner::ArcPlane;

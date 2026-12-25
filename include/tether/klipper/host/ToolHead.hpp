@@ -291,6 +291,7 @@ private:
 
     double maxVelocity_ = 0., maxAccel_ = 0.;
     double maxZVelocity_ = 0., maxZAccel_ = 0.;
+    double maxJerk_ = 0., maxZJerk_ = 0., maxSnap_ = 0.;
     MotionPlanner::CornerVelocityMode pathCornerMode_ =
         MotionPlanner::CornerVelocityMode::ExactStop;
     double pathBlendTolerance_ = 0.;
