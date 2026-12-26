@@ -28,7 +28,7 @@ struct PlanWindow {
     double duration = 0.;
     double endPrintTime = 0.;
     std::vector<uint8_t> axisActive;
-    std::shared_ptr<MotionPlanner::MotionPlan<4, double>> plan;
+    std::shared_ptr<MotionPlanner::MotionPlan<TetherMotionBackendAxes::kCeiling, double>> plan;
     std::shared_ptr<TetherBackendSyncedPlan> positions;
     bool paMode = false; ///< contributes to the cross-window PA profile
 };
@@ -765,7 +765,7 @@ private:
     /// matching upstream's pre-kinematics Cartesian convolution.
     double evalShapedPosition(double t) const
     {
-        MotionPlanner::Vec<4, double> shaped{};
+        MotionPlanner::Vec<TetherMotionBackendAxes::kCeiling, double> shaped{};
         for (int axis = 0; axis < 3; ++axis) {
             const ShaperPulses& sp = owner_->shaperPulses_[axis];
             if (!sp.numPulses) {
@@ -992,11 +992,11 @@ struct TetherMotionBackend::AxisBinding {
 // ---------------------------------------------------------------------------
 
 class TetherMotionBackend::PlanSink final
-    : public tether::motion::executor::IPlanSink<4, double> {
+    : public tether::motion::executor::IPlanSink<TetherMotionBackendAxes::kCeiling, double> {
 public:
     explicit PlanSink(TetherMotionBackend& owner) : owner_(owner) {}
 
-    void onPlan(MotionPlanner::MotionPlan<4, double> plan,
+    void onPlan(MotionPlanner::MotionPlan<TetherMotionBackendAxes::kCeiling, double> plan,
                 double startTimeSec) override
     {
         const bool dbg = std::getenv("HOMING_DEBUG") != nullptr;
@@ -1011,7 +1011,7 @@ public:
         // The plan is always kept: positions are evaluated lazily in
         // the step solver. Shared ownership lets the PA profile retain
         // exact nominal positions after the FIFO window itself expires.
-        w.plan = std::make_shared<MotionPlanner::MotionPlan<4, double>>(
+        w.plan = std::make_shared<MotionPlanner::MotionPlan<TetherMotionBackendAxes::kCeiling, double>>(
             std::move(plan));
 
         // Attach exactly the input moves represented by this emitted
@@ -1251,8 +1251,27 @@ TetherMotionBackend::TetherMotionBackend(Config cfg)
 
     // PA coupling needs the Pareto analytical planner (path-level
     // profilers ignore per-axis feedforward constraints).
-    tether::motion::executor::MotionExecutorConfig<4, double> ecfg;
+    tether::motion::executor::MotionExecutorConfig<TetherMotionBackendAxes::kCeiling, double> ecfg;
+    // Phase C1: machine dimension stays the fixed XYZE space; ceiling
+    // capacity compresses away at runtime (#71).
+    ecfg.machineDim = TetherMotionBackendAxes::kMachineDimXYZE;
+    // Ceiling-instantiation guard: axis slots at or above machineDim never
+    // carry motion, but compile-time-wide algebra in the planner can still
+    // read their limits. Zero there is a poison pill — constraint division
+    // clamps the whole plan to a crawl (measured: 10 mm moves regressed to
+    // 0.775 mm generated per pump window). Fill any zeroed phantom slot
+    // with the first axis's value so it is inert even if touched.
     ecfg.limits = limits_;
+    for (size_t a = ecfg.machineDim; a < TetherMotionBackendAxes::kCeiling; ++a) {
+        if (ecfg.limits.axis.maxVelocity[a] <= 0.)
+            ecfg.limits.axis.maxVelocity[a] = ecfg.limits.axis.maxVelocity[0];
+        if (ecfg.limits.axis.maxAcceleration[a] <= 0.)
+            ecfg.limits.axis.maxAcceleration[a] = ecfg.limits.axis.maxAcceleration[0];
+        if (ecfg.limits.axis.maxJerk[a] <= 0.)
+            ecfg.limits.axis.maxJerk[a] = ecfg.limits.axis.maxJerk[0];
+        if (ecfg.limits.axis.maxSnap[a] <= 0.)
+            ecfg.limits.axis.maxSnap[a] = ecfg.limits.axis.maxSnap[0];
+    }
     ecfg.profiler = MotionPlanner::ProfilerType::ParetoTimeEnergy;
     ecfg.maxMovesPerWindow = 0; // flush-driven windows only
     ecfg.maxWindowPathLengthMm = 0.;
@@ -1274,7 +1293,7 @@ TetherMotionBackend::TetherMotionBackend(Config cfg)
     ecfg.plan.cornerVelocityMode = cfg_.cornerVelocityMode;
     ecfg.plan.junctionDeviation = cfg_.junctionDeviation;
     executor_ = std::make_unique<
-        tether::motion::executor::MotionExecutor<4, double>>(*sink_,
+        tether::motion::executor::MotionExecutor<TetherMotionBackendAxes::kCeiling, double>>(*sink_,
                                                              ecfg);
 
     refreshPaCoupling(true);

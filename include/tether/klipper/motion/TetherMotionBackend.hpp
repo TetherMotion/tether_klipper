@@ -4,7 +4,7 @@
 // TetherKernel motion backend for ToolHead.
 //
 // Moves arrive as validated (endPos, feed) pairs from ToolHead::move.
-// They are buffered in a tether::motion::executor::MotionExecutor<4>
+// They are buffered in a ceiling-instantiated tether::motion::executor::MotionExecutor
 // (windowed MotionPlanBuilder + VelocityProfiler). Each finished
 // MotionPlan window is kept in compact form and positions are evaluated
 // lazily through itersolveGenStepsRange — the same secant/bisection step
@@ -51,6 +51,17 @@
 
 namespace tether::klipper::motion {
 
+/// Axis-space constants for the tether executor backend. The executor is
+/// instantiated at a fixed capacity ceiling; the machine's runtime axis
+/// count (machineDim) compresses geometry embedding and constraint
+/// evaluation so standard machines pay nothing for the headroom (#71).
+/// Phase C1: the machine dimension is still the fixed XYZE space — extra
+/// axis slots are wired in later phases.
+namespace TetherMotionBackendAxes {
+inline constexpr std::size_t kCeiling = 12;
+inline constexpr std::size_t kMachineDimXYZE = 4;
+} // namespace TetherMotionBackendAxes
+
 /// Move-local arc synchronization metadata. The generic NURBS backend
 /// geometry cannot represent a true circular helix (or angle-linear E
 /// extrusion) as a finite rational curve. The executor therefore plans
@@ -60,9 +71,9 @@ namespace tether::klipper::motion {
 /// angle. In ExactPath executor windows piece index == input move index.
 struct TetherBackendMoveMeta {
     bool isArc = false;
-    MotionPlanner::Vec<4, double> start{};
-    MotionPlanner::Vec<4, double> end{};
-    MotionPlanner::Vec<4, double> center{};
+    MotionPlanner::Vec<TetherMotionBackendAxes::kCeiling, double> start{};
+    MotionPlanner::Vec<TetherMotionBackendAxes::kCeiling, double> end{};
+    MotionPlanner::Vec<TetherMotionBackendAxes::kCeiling, double> center{};
     size_t axis1 = 0;
     size_t axis2 = 1;
     double radius = 0.;
@@ -76,8 +87,8 @@ struct TetherBackendMoveMeta {
 /// circular angle (and derivatives thereof for velocity).
 class TetherBackendSyncedPlan {
 public:
-    using Plan = MotionPlanner::MotionPlan<4, double>;
-    using Vec4 = MotionPlanner::Vec<4, double>;
+    using Plan = MotionPlanner::MotionPlan<TetherMotionBackendAxes::kCeiling, double>;
+    using Vec4 = MotionPlanner::Vec<TetherMotionBackendAxes::kCeiling, double>;
 
     TetherBackendSyncedPlan(std::shared_ptr<Plan> plan,
                             std::vector<TetherBackendMoveMeta> moves);
@@ -99,9 +110,9 @@ private:
 
 class TetherMotionBackend final : public IMotionBackend {
 public:
-    using Plan = MotionPlanner::MotionPlan<4, double>;
-    using Vec4 = MotionPlanner::Vec<4, double>;
-    using Limits = MotionPlanner::KinematicLimits<4, double>;
+    using Plan = MotionPlanner::MotionPlan<TetherMotionBackendAxes::kCeiling, double>;
+    using Vec4 = MotionPlanner::Vec<TetherMotionBackendAxes::kCeiling, double>;
+    using Limits = MotionPlanner::KinematicLimits<TetherMotionBackendAxes::kCeiling, double>;
 
 #if TETHER_ENABLE_PRESSURE_ADVANCE
     /// Live pressure-advance/extrusion-compensation snapshot.
@@ -290,7 +301,7 @@ public:
     /// is exact whenever the machine is at rest there. This is a
     /// diagnostic/introspection view of the nominal continuous trajectory;
     /// MCU step quantization is intentionally downstream of it.
-    MotionPlanner::Vec<4, double> rawPositionAtPrintTime(double t) const;
+    MotionPlanner::Vec<TetherMotionBackendAxes::kCeiling, double> rawPositionAtPrintTime(double t) const;
 
     /// Number of plan windows currently queued for step generation.
     size_t pendingWindows() const;
@@ -317,7 +328,7 @@ private:
     std::unique_ptr<WindowQueue> windows_;
     std::unique_ptr<PlanSink> sink_;
     std::unique_ptr<
-        tether::motion::executor::MotionExecutor<4, double>>
+        tether::motion::executor::MotionExecutor<TetherMotionBackendAxes::kCeiling, double>>
         executor_;
 
     std::vector<std::unique_ptr<AxisBinding>> bindings_;

@@ -473,6 +473,22 @@ misconfiguration model is a nonzero SET_PRESSURE_ADVANCE surviving in
 the stream — the certified artifact defends itself with ADVANCE=0 in
 its header, so the test bypasses that line explicitly.
 
+## Multi-axis ceiling instantiation (#71)
+
+`TetherMotionBackend` instantiates `MotionExecutor<12>` (capacity ceiling)
+with `machineDim = 4` — runtime compression makes planning cost identical
+to a native dim4 instantiation (measured parity in Tether's
+`machineprobe`); positions/limits vectors are ceiling-wide but only the
+machine axes carry meaning. GOTCHA: axis-limit arrays are aggregate
+`std::array<double, 12>` — a 4-element initializer leaves zeros in slots
+4+, and zero limits there are a poison pill: compile-time-wide planner
+algebra reads them and the whole plan clamps to a crawl (moves generate
+only fractions of a mm per pump window). `makeExecutorLimits` fills
+phantom slots with spatial values and the backend constructor guards
+zeroed phantom slots; do not remove either. The extruder remains axis
+index 3 with upstream Klipper feed semantics (spatial XYZ speed, E
+slaved); extra-axis slots are wired in later #71 phases.
+
 ## Upstream parity
 
 `tools/klipper_parity/` holds the parity tooling; `docs/KlipperParityMatrix.md`

@@ -925,9 +925,10 @@ TEST(TetherBackend, ExtrudingArcSynchronizesEWithCircularAngle)
     using tether::motion::executor::IPlanSink;
     using tether::motion::executor::MotionExecutor;
 
-    struct CaptureSink final : IPlanSink<4, double> {
-        std::vector<MotionPlan<4, double>> plans;
-        void onPlan(MotionPlan<4, double> plan,
+    constexpr size_t kDim = motion::TetherMotionBackendAxes::kCeiling;
+    struct CaptureSink final : IPlanSink<kDim, double> {
+        std::vector<MotionPlan<kDim, double>> plans;
+        void onPlan(MotionPlan<kDim, double> plan,
                     double /*startTimeSec*/) override
         {
             plans.push_back(std::move(plan));
@@ -935,15 +936,15 @@ TEST(TetherBackend, ExtrudingArcSynchronizesEWithCircularAngle)
     };
 
     CaptureSink sink;
-    MotionExecutor<4, double> executor(sink);
-    const Vec<4, double> start{60., 30., 0., 0.};
-    const Vec<4, double> end{0., 30., 1., 5.};
-    const Vec<4, double> center{30., 30., 0., 0.};
+    MotionExecutor<kDim, double> executor(sink);
+    const Vec<kDim, double> start{60., 30., 0., 0.};
+    const Vec<kDim, double> end{0., 30., 1., 5.};
+    const Vec<kDim, double> center{30., 30., 0., 0.};
     executor.setPosition(start);
     executor.moveArc(end, center, ArcPlane::XY, false, 1800.);
     executor.flush();
     ASSERT_EQ(sink.plans.size(), 1u);
-    auto rawPlan = std::make_shared<MotionPlan<4, double>>(
+    auto rawPlan = std::make_shared<MotionPlan<TetherMotionBackendAxes::kCeiling, double>>(
         std::move(sink.plans.front()));
 
     constexpr double pi = 3.14159265358979323846;
@@ -1029,7 +1030,7 @@ TEST(TetherBackend, RollingLazyFlushKeepsTailPendingAndCallbacksAligned)
     TetherMotionBackend::Config cfg;
     cfg.bufferTimeHighSec = 2.9;
     cfg.blendTolerance = 0.;
-    cfg.limits.axis = MotionPlanner::AxisLimits<4>(300., 3000.);
+    cfg.limits.axis = MotionPlanner::AxisLimits<TetherMotionBackendAxes::kCeiling>(300., 3000.);
     cfg.limits.path = MotionPlanner::PathLimits<double>{300., 3000.};
     TetherMotionBackend backend(cfg);
     backend.setPrintTimeAnchor(100.);
@@ -1067,7 +1068,7 @@ TEST(TetherBackend, RollingBufferedTimeEstimateIncludesRetainedTail)
     TetherMotionBackend::Config cfg;
     cfg.bufferTimeHighSec = 2.9;
     cfg.blendTolerance = 0.;
-    cfg.limits.axis = MotionPlanner::AxisLimits<4>(300., 3000.);
+    cfg.limits.axis = MotionPlanner::AxisLimits<TetherMotionBackendAxes::kCeiling>(300., 3000.);
     cfg.limits.path = MotionPlanner::PathLimits<double>{300., 3000.};
     TetherMotionBackend backend(cfg);
     backend.setPrintTimeAnchor(100.);

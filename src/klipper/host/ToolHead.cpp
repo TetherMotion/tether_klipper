@@ -57,6 +57,16 @@ motion::TetherMotionBackend::Limits makeExecutorLimits(
     Limits lim;
     lim.axis.maxVelocity = {maxVel, maxVel, maxZVel, eVel};
     lim.axis.maxAcceleration = {maxAccel, maxAccel, maxZAccel, eAccel};
+    // Ceiling-instantiated executor (#71): axis slots beyond the machine's
+    // XYZE space never carry motion, but compile-time-wide machinery can
+    // still read their limits. Zero limits there are a poison pill
+    // (divisions clamp to nothing); fill them with the spatial values so
+    // they are inert even if touched. Runtime-compressed constraint
+    // evaluation never iterates them either way.
+    for (std::size_t a = 4; a < lim.axis.maxVelocity.size(); ++a) {
+        lim.axis.maxVelocity[a] = maxVel;
+        lim.axis.maxAcceleration[a] = maxAccel;
+    }
     const double pathScale = 4.;
     lim.path.maxPathVelocity =
         pathScale * std::max({maxVel, eVel, 1.});
