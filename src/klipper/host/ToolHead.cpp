@@ -50,13 +50,27 @@ host::Task<void> sleepUntil(host::Reactor& reactor, double wakeTime)
 /// would throttle diagonal motion).
 motion::TetherMotionBackend::Limits makeExecutorLimits(
     double maxVel, double maxAccel, double maxZVel, double maxZAccel,
-    double eVel, double eAccel, double maxJerk = 0.,
+    const std::vector<std::pair<double, double>>& eLimits,
+    double maxJerk = 0.,
     double maxZJerk = 0., double maxSnap = 0.)
 {
     using Limits = motion::TetherMotionBackend::Limits;
     Limits lim;
-    lim.axis.maxVelocity = {maxVel, maxVel, maxZVel, eVel};
-    lim.axis.maxAcceleration = {maxAccel, maxAccel, maxZAccel, eAccel};
+    const double eVel0 = eLimits.empty() ? maxVel * 2. : eLimits[0].first;
+    const double eAccel0 =
+        eLimits.empty() ? maxAccel * 2. : eLimits[0].second;
+    lim.axis.maxVelocity = {maxVel, maxVel, maxZVel, eVel0};
+    lim.axis.maxAcceleration = {maxAccel, maxAccel, maxZAccel, eAccel0};
+    // Multi-extrusion (#71): every extruder slot carries its own
+    // extruder's max_extrude_only limits — they are hardware limits of
+    // that extruder's melt zone, not a property of logical E.
+    for (std::size_t e = 1; e < eLimits.size(); ++e) {
+        const std::size_t a = 3 + e;
+        if (a >= lim.axis.maxVelocity.size())
+            break;
+        lim.axis.maxVelocity[a] = eLimits[e].first;
+        lim.axis.maxAcceleration[a] = eLimits[e].second;
+    }
     // Ceiling-instantiated executor (#71): axis slots beyond the machine's
     // XYZE space never carry motion, but compile-time-wide machinery can
     // still read their limits. Zero limits there are a poison pill
@@ -64,14 +78,16 @@ motion::TetherMotionBackend::Limits makeExecutorLimits(
     // they are inert even if touched. Runtime-compressed constraint
     // evaluation never iterates them either way.
     for (std::size_t a = 4; a < lim.axis.maxVelocity.size(); ++a) {
-        lim.axis.maxVelocity[a] = maxVel;
-        lim.axis.maxAcceleration[a] = maxAccel;
+        if (lim.axis.maxVelocity[a] == 0.)
+            lim.axis.maxVelocity[a] = maxVel;
+        if (lim.axis.maxAcceleration[a] == 0.)
+            lim.axis.maxAcceleration[a] = maxAccel;
     }
     const double pathScale = 4.;
     lim.path.maxPathVelocity =
-        pathScale * std::max({maxVel, eVel, 1.});
+        pathScale * std::max({maxVel, eVel0, 1.});
     lim.path.maxPathAcceleration =
-        pathScale * std::max({maxAccel, eAccel, 1.});
+        pathScale * std::max({maxAccel, eAccel0, 1.});
     if (maxJerk > 0.) {
         // max_jerk is a spatial resultant limit, exactly like
         // max_accel. For straight moves the path-tangential jerk IS the
@@ -127,6 +143,18 @@ std::pair<double, double> extruderLimits(ExtraAxisHandler* ea,
     if (pe)
         return {pe->maxExtrudeOnlyVelocity(), pe->maxExtrudeOnlyAccel()};
     return {maxVel * 2., maxAccel * 2.};
+}
+
+/// Per-extruder-slot E limits indexed by extra-axis index (#71).
+std::vector<std::pair<double, double>> allExtruderLimits(
+    const std::vector<ExtraAxisHandler*>& extraAxes,
+    double maxVel, double maxAccel)
+{
+    std::vector<std::pair<double, double>> out;
+    out.reserve(extraAxes.size());
+    for (auto* ea : extraAxes)
+        out.push_back(extruderLimits(ea, maxVel, maxAccel));
+    return out;
 }
 
 } // namespace
@@ -252,13 +280,13 @@ void ToolHead::initMotionBackend(
 
     // TetherKernel: E limits are provisional until setExtruder binds the
     // real PrinterExtruder (limits are refreshed there).
-    const auto [eVel, eAccel] =
-        extruderLimits(extraAxes_.empty() ? nullptr : extraAxes_[0],
-                       maxVelocity_, maxAccel_);
     motion::TetherMotionBackend::Config bcfg;
     bcfg.limits =
         makeExecutorLimits(maxVelocity_, maxAccel_, maxZVelocity_,
-                           maxZAccel_, eVel, eAccel, maxJerk_,
+                           maxZAccel_,
+                           allExtruderLimits(extraAxes_, maxVelocity_,
+                                             maxAccel_),
+                           maxJerk_,
                            maxZJerk_, maxSnap_);
     bcfg.bufferTimeHighSec = kBufferTimeHigh;
     if (auto modeVal =
@@ -300,17 +328,26 @@ void ToolHead::initMotionBackend(
         std::make_unique<motion::TetherMotionBackend>(bcfg);
     backend->bindKinematicSteppers(kin_->getSteppers());
     backend->setPaProvider([this]() {
-        motion::TetherMotionBackend::PaParams pa;
-        auto* pe = dynamic_cast<PrinterExtruder*>(getExtruder());
-        if (pe && pe->extruderStepper()) {
+        // Per-extruder configs indexed by extra-axis slot (#71
+        // multi-extrusion): each extruder's compensation couples to its
+        // own axis independently, so synchronized extrusion constrains
+        // and compensates every extruder by its own live configuration.
+        std::vector<motion::TetherMotionBackend::PaParams> out;
+        out.reserve(extraAxes_.size());
+        for (auto* ea : extraAxes_) {
+            motion::TetherMotionBackend::PaParams pa;
+            auto* pe = dynamic_cast<PrinterExtruder*>(ea);
+            if (pe && pe->extruderStepper()) {
 #if TETHER_ENABLE_PRESSURE_ADVANCE
-            pa = pe->extruderStepper()->pressureAdvanceConfig();
+                pa = pe->extruderStepper()->pressureAdvanceConfig();
 #else
-            pa.advance = pe->extruderStepper()->pressureAdvance();
-            pa.smoothTime = pe->extruderStepper()->smoothTime();
+                pa.advance = pe->extruderStepper()->pressureAdvance();
+                pa.smoothTime = pe->extruderStepper()->smoothTime();
 #endif
+            }
+            out.push_back(pa);
         }
-        return pa;
+        return out;
     });
     backend->setPrintTimeAnchor(printTime_);
     backend_ = std::move(backend);
@@ -355,16 +392,16 @@ std::tuple<double, double, double, double> ToolHead::setMaxVelocities(
     if (pathBlendToleranceAuto_)
         pathBlendTolerance_ = 0.;
     if (backend_) {
-        const auto [eVel, eAccel] = extruderLimits(
-            extraAxes_.empty() ? nullptr : extraAxes_[0], maxVelocity_,
-            maxAccel_);
         auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
             backend_.get());
         if (tb) {
             tb->setBaseLimits(
                 makeExecutorLimits(maxVelocity_, maxAccel_,
-                                   maxZVelocity_, maxZAccel_, eVel,
-                                   eAccel, maxJerk_, maxZJerk_,
+                                   maxZVelocity_, maxZAccel_,
+                                   allExtruderLimits(extraAxes_,
+                                                     maxVelocity_,
+                                                     maxAccel_),
+                                   maxJerk_, maxZJerk_,
                                    maxSnap_));
             tb->setCornerVelocityConfig(pathCornerMode_,
                                         junctionDeviation_,
@@ -637,8 +674,16 @@ void ToolHead::moveArc(const Coord& newPos, const Coord& center,
         cur[alphaAxis] = center[alphaAxis] + ca;
         cur[betaAxis] = center[betaAxis] + cb;
         cur[helicalAxis] = startPos[helicalAxis] + frac * linearTravel;
-        if (cur.size() > 3 && newPos.size() > 3)
-            cur[3] = startPos[3] + frac * (newPos[3] - startPos[3]);
+        // Distribute extrusion across the chord segments for EVERY
+        // occupied extra slot, not just axis 3 — synchronized
+        // multi-extrusion (#71) deposits into slots 4+, and leaving
+        // them at startPos would dump their entire extrusion onto the
+        // final segment's tiny chord, falsely tripping the
+        // max_extrude_cross_section check.
+        const size_t extraCount =
+            std::min(cur.size(), newPos.size());
+        for (size_t ax = 3; ax < extraCount; ++ax)
+            cur[ax] = startPos[ax] + frac * (newPos[ax] - startPos[ax]);
         if (i == validationSegments)
             cur = newPos;
 
@@ -985,14 +1030,41 @@ void ToolHead::buildExtraAxesStatus()
 
 void ToolHead::setExtruder(ExtraAxisHandler* extruder, double extrudePos)
 {
-    // XXX - upstream notes this should use add_extra_axis. Update the
-    // active-extruder bookkeeping BEFORE backend activation: the PA
-    // provider reads getExtruder() dynamically, so coupling refresh
-    // during activation must already observe the new extruder.
-    if (!extraAxes_.empty())
-        extraAxes_[0] = extruder;
-    else
-        extraAxes_.push_back(extruder);
+    // Multi-extrusion stable-slot model (#71): extruders occupy
+    // permanent registration-order slots; activation merely selects
+    // which slot receives commanded E motion. No position rebasing
+    // anywhere — each slot tracks its extruder's filament position
+    // continuously and independently.
+    // Slot assignment is by DECLARED extruder number, never by
+    // registration order (#71): extruder <n> owns extra-axis index <n>
+    // regardless of construction sequence, so fixtures and configs
+    // converge on the same layout.
+    size_t index = SIZE_MAX;
+    for (size_t i = 0; i < extraAxes_.size(); ++i)
+        if (extraAxes_[i] == extruder) {
+            index = i;
+            break;
+        }
+    if (index == SIZE_MAX) {
+        auto* peReg = dynamic_cast<PrinterExtruder*>(extruder);
+        const size_t declared =
+            peReg ? static_cast<size_t>(std::max(0, peReg->extruderIndex()))
+                  : 0;
+        while (extraAxes_.size() <= declared)
+            extraAxes_.push_back(dummyExtruder_.get());
+        // The upstream DummyExtruder placeholder at index 0 is simply
+        // overwritten by the first real extruder.
+        extraAxes_[declared] = extruder;
+        index = declared;
+        commandedPos_.resize(3 + extraAxes_.size(), 0.);
+        // First registration initializes the slot's machine coordinate
+        // to the extruder's current filament position — upstream's
+        // extrude_pos meaning. Continuous slot tracking is authoritative
+        // thereafter, so activation never writes this again.
+        commandedPos_[3 + index] = extrudePos;
+    }
+    activeExtruderIndex_ = index;
+
     if (backend_) {
         auto* pe = dynamic_cast<PrinterExtruder*>(extruder);
         if (!pe || !pe->extruderStepper() || !pe->extruderStepper()->stepper())
@@ -1002,31 +1074,71 @@ void ToolHead::setExtruder(ExtraAxisHandler* extruder, double extrudePos)
         auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
             backend_.get());
         if (tb) {
+            tb->bindExtruderStepper(pe->extruderStepper()->stepper(),
+                                    index, extrudePos);
             tb->activateExtruderStepper(pe->extruderStepper()->stepper(),
                                         extrudePos);
-            const auto [eVel, eAccel] = extruderLimits(
-                extruder, maxVelocity_, maxAccel_);
             tb->setBaseLimits(
                 makeExecutorLimits(maxVelocity_, maxAccel_,
-                                   maxZVelocity_, maxZAccel_, eVel,
-                                   eAccel, maxJerk_, maxZJerk_,
+                                   maxZVelocity_, maxZAccel_,
+                                   allExtruderLimits(extraAxes_,
+                                                     maxVelocity_,
+                                                     maxAccel_),
+                                   maxJerk_, maxZJerk_,
                                    maxSnap_));
         }
     }
-    if (commandedPos_.size() > 3)
-        commandedPos_[3] = extrudePos;
     buildExtraAxesStatus();
 }
 
 void ToolHead::addExtraAxis(ExtraAxisHandler* ea, double axisPos)
 {
-    if (backend_)
+    // Multi-extrusion (#71): the tether backend supports arbitrary
+    // extruder extra axes — each owns a permanent axis slot. Only
+    // genuinely unknown non-extruder axes remain unsupported.
+    const bool isExtruder = dynamic_cast<PrinterExtruder*>(ea) != nullptr;
+    if (backend_ && !isExtruder)
         throw ConfigError(
-            "motion_executor=tether supports only the primary extruder "
-            "axis (index 3)");
+            "motion_executor=tether supports only extruder extra axes");
     flushLookahead();
-    extraAxes_.push_back(ea);
-    commandedPos_.push_back(axisPos);
+    // Declared-number slot assignment (#71), identical to setExtruder.
+    size_t index = SIZE_MAX;
+    for (size_t i = 0; i < extraAxes_.size(); ++i)
+        if (extraAxes_[i] == ea) {
+            index = i;
+            break;
+        }
+    if (index == SIZE_MAX) {
+        auto* peReg = dynamic_cast<PrinterExtruder*>(ea);
+        const size_t declared =
+            peReg ? static_cast<size_t>(std::max(0, peReg->extruderIndex()))
+                  : extraAxes_.size();
+        while (extraAxes_.size() <= declared)
+            extraAxes_.push_back(dummyExtruder_.get());
+        extraAxes_[declared] = ea;
+        index = declared;
+        while (commandedPos_.size() < 3 + extraAxes_.size())
+            commandedPos_.push_back(0.);
+        if (3 + index < commandedPos_.size())
+            commandedPos_[3 + index] = axisPos;
+    }
+    if (backend_ && isExtruder) {
+        auto* pe = static_cast<PrinterExtruder*>(ea);
+        auto* tb = dynamic_cast<motion::TetherMotionBackend*>(
+            backend_.get());
+        if (tb && pe->extruderStepper() && pe->extruderStepper()->stepper()) {
+            tb->bindExtruderStepper(pe->extruderStepper()->stepper(),
+                                    index, axisPos);
+            tb->setBaseLimits(
+                makeExecutorLimits(maxVelocity_, maxAccel_,
+                                   maxZVelocity_, maxZAccel_,
+                                   allExtruderLimits(extraAxes_,
+                                                     maxVelocity_,
+                                                     maxAccel_),
+                                   maxJerk_, maxZJerk_,
+                                   maxSnap_));
+        }
+    }
     buildExtraAxesStatus();
     EventArgs evargs;
     printer_->sendEvent("toolhead:update_extra_axes", evargs);

@@ -136,6 +136,9 @@ public:
 
     // -- ExtraAxisHandler ---------------------------------------------------
     std::string getName() const override { return name_; }
+    /// Upstream extruder_num — the stable extra-axis slot index
+    /// (#71 multi-extrusion: extruder <n> owns axis slot 3+<n>).
+    int extruderIndex() const { return extruderNum_; }
     void processMove(double printTime, motion::Move& move,
                      size_t axisIndex) override;
     void checkMove(motion::Move& move, size_t axisIndex) override;
@@ -177,6 +180,7 @@ private:
 
     Printer* printer_;
     std::string name_;
+    int extruderNum_ = 0;
     double lastPosition_ = 0.;
     PrinterHeaters* pheaters_ = nullptr;
     Heater* heater_ = nullptr;

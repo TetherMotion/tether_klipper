@@ -226,7 +226,19 @@ public:
     /// Upstream get_extruder.
     ExtraAxisHandler* getExtruder() const
     {
-        return extraAxes_.empty() ? nullptr : extraAxes_[0];
+        return activeExtruderIndex_ < extraAxes_.size()
+                   ? extraAxes_[activeExtruderIndex_]
+                   : nullptr;
+    }
+    /// Extra-axis index of the active extruder — the receiver of
+    /// commanded E motion. Multi-extrusion (#71): extruders occupy
+    /// stable registration-order slots; activation selects the deposit
+    /// target without disturbing any slot's position.
+    size_t activeExtruderIndex() const { return activeExtruderIndex_; }
+    /// Position-vector axis index receiving E motion (3 + active index).
+    size_t activeExtruderAxisIndex() const
+    {
+        return 3 + activeExtruderIndex_;
     }
     /// Upstream add_extra_axis(ea, axis_pos).
     void addExtraAxis(ExtraAxisHandler* ea, double axisPos);
@@ -320,6 +332,11 @@ private:
     bool checkPauseActive_ = false;
     /// Non-owning upstream extra_axes (index 0 is the extruder slot).
     std::vector<ExtraAxisHandler*> extraAxes_;
+    /// Multi-extrusion (#71): index into extraAxes_ of the active
+    /// extruder. Slot assignment is stable per registration — switching
+    /// never reorders the vector, so every extruder's position slot is
+    /// permanent.
+    size_t activeExtruderIndex_ = 0;
     /// Owns the slot-0 DummyExtruder until set_extruder replaces it.
     std::unique_ptr<DummyExtruder> dummyExtruder_;
     /// Upstream extra_axes_status: extra-axis name -> commanded index.

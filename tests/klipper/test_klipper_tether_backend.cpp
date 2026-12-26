@@ -1932,6 +1932,532 @@ EXPECT_GT(planMoveAndCountSegments("G1 X20 E2 F600"), 0u)
     EXPECT_FALSE(f.printer->isShutdown());
 }
 
+
+// ---------------------------------------------------------------------------
+// Synchronized multi-extrusion (#71)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Build an [extruderN] config section with collision-free pin assignment.
+std::string extruderNSection(int n, const std::string& extra = {})
+{
+    const int pinBase = 20 + n * 3;
+    return std::format("[extruder{}]\n"
+                       "heater_pin = mcu:PC{}\n"
+                       "sensor_type = test_sensor\n"
+                       "min_temp = 0\n"
+                       "max_temp = 300\n"
+                       "control = watermark\n"
+                       "min_extrude_temp = 0\n"
+                       "nozzle_diameter = 0.4\n"
+                       "filament_diameter = 1.75\n"
+                       "step_pin = mcu:PC{}\n"
+                       "dir_pin = mcu:PC{}\n"
+                       "rotation_distance = 1.538\n"
+                       "microsteps = 32\n"
+                       "full_steps_per_rotation = 200\n",
+                       n, pinBase, pinBase + 1, pinBase + 2) +
+           extra;
+}
+
+/// Multi-extruder fixture context: loads gcode_move, collects the
+/// extruder objects and their steppers in slot order.
+struct MultiExtruderCtx {
+    std::vector<PrinterExtruder*> extruders;
+    std::vector<host::MCUStepper*> steppers;
+    GcodeDispatch* dispatch = nullptr;
+    motion::MotionQueuing* mq = nullptr;
+    motion::TetherMotionBackend* backend = nullptr;
+
+    PrinterExtruder* ext(size_t i) const { return extruders.at(i); }
+    host::MCUStepper* stepper(size_t i) const { return steppers.at(i); }
+};
+
+/// Set up a machine with 1 primary (from paExtruderSection, in config)
+/// plus count-1 secondary extruders (extruder1..extruderN-1).
+MultiExtruderCtx setupMultiExtruder(TbFixture& f, ToolHead& th, int count)
+{
+    MultiExtruderCtx ctx;
+    PrinterExtruder* ext0 = addTestExtruder(f);
+    EXPECT_NE(ext0, nullptr);
+    ctx.extruders.push_back(ext0);
+    for (int i = 1; i < count; ++i) {
+        auto obj = f.printer->lookupObject(std::format("extruder{}", i),
+                                           nullptr);
+        auto* pe = dynamic_cast<PrinterExtruder*>(obj.get());
+        EXPECT_NE(pe, nullptr) << "extruder" << i << " missing";
+        ctx.extruders.push_back(pe);
+    }
+    for (auto* pe : ctx.extruders) {
+        if (!pe)
+            continue;
+        EXPECT_NE(pe->extruderStepper(), nullptr);
+        pe->extruderStepper()->handleConnect();
+        ctx.steppers.push_back(pe->extruderStepper()->stepper());
+        EXPECT_NE(ctx.steppers.back(), nullptr);
+    }
+    ConfigWrapper rootCfg = f.section("printer");
+    f.printer->loadObject(rootCfg, "gcode_move");
+    f.homeAllAxes(th);
+    ctx.mq = testMotionQueuing(f);
+    EXPECT_NE(ctx.mq, nullptr);
+    ctx.mq->stats(f.reactor.monotonic());
+    ctx.dispatch = dynamic_cast<GcodeDispatch*>(
+        f.printer->lookupObject("gcode", nullptr).get());
+    EXPECT_NE(ctx.dispatch, nullptr);
+    ctx.backend = dynamic_cast<motion::TetherMotionBackend*>(
+        th.motionBackend());
+    EXPECT_NE(ctx.backend, nullptr);
+    f.printer->sendEvent("klippy:ready");
+    return ctx;
+}
+
+void settleMulti(TbFixture& f, ToolHead& th, MultiExtruderCtx& ctx)
+{
+    th.flushStepGeneration();
+    ctx.mq->flushAllStepsSync();
+    f.pumpSteps();
+}
+
+} // namespace
+
+TEST(TetherBackend, SynchronizedExtrusionMovesBothExtrudersInLockstep)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+    const double tol0 = 2. * ctx.stepper(0)->getStepDist();
+    const double tol1 = 2. * ctx.stepper(1)->getStepDist();
+
+    // Unmixed baseline: only the active extruder moves.
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"M83"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E4 F300"}, false));
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 4., tol0);
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 0., tol1);
+
+    // Equal mix: both extruders advance the full commanded distance —
+    // synchronized multi-extrusion (weights are multipliers).
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=1,1"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E4 F300"}, false));
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 8., tol0)
+        << "extruder0 did not receive its mixed share";
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 4., tol1)
+        << "extruder1 did not extrude in lockstep";
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, WeightedMixDistributesFilamentExactly)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+    const double tol0 = 2. * ctx.stepper(0)->getStepDist();
+    const double tol1 = 2. * ctx.stepper(1)->getStepDist();
+
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"M83"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=0.75,0.25"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E8 F300"}, false));
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 6., tol0);
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 2., tol1);
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, ThreeExtruderMixSynchronizesAllSlots)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1) +
+                extruderNSection(2));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 3);
+
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"M83"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=0.5,0.3,0.2"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E10 F300"}, false));
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 5.,
+                2. * ctx.stepper(0)->getStepDist());
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 3.,
+                2. * ctx.stepper(1)->getStepDist());
+    EXPECT_NEAR(ctx.stepper(2)->getCommandedPosition(), 2.,
+                2. * ctx.stepper(2)->getStepDist());
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, MixResetRestoresUpstreamBehavior)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+    const double tol0 = 2. * ctx.stepper(0)->getStepDist();
+    const double tol1 = 2. * ctx.stepper(1)->getStepDist();
+
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"M83"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=1,1"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E2 F300"}, false));
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 2., tol1);
+
+    // Reset: subsequent extrusion is active-only again.
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E2 F300"}, false));
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 4., tol0);
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 2., tol1)
+        << "extruder1 moved after mix reset";
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, MixedExtrusionDuringPrintMoveKeepsSpatialFeed)
+{
+    // Extrusion synchronized with XYZ motion: the spatial move time must
+    // not stretch just because two extruders accompany it. Measure the
+    // duration of the SAME 50 mm print move unmixed vs mixed. Fresh
+    // fixtures per measurement: reusing one scheduling state conflates
+    // the duration with the NeedPrime re-anchor offset (documented test
+    // fixture trap).
+    const auto measure = [](bool mixed) {
+        TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                    paExtruderSection() + extruderNSection(1));
+        auto th = f.makeToolHead();
+        auto ctx = setupMultiExtruder(f, *th, 2);
+        ctx.dispatch->processCommands({"M83"}, false);
+        if (mixed)
+            ctx.dispatch->processCommands(
+                {"SET_EXTRUDER_MIX WEIGHTS=1,1"}, false);
+        // Warm-up move clears the priming state so the measurement
+        // isolates pure move duration.
+        ctx.dispatch->processCommands({"G1 X1 F3000"}, false);
+        th->flushStepGeneration();
+        ctx.mq->flushAllStepsSync();
+        f.pumpSteps();
+        const double t0 = th->printTime();
+        ctx.dispatch->processCommands({"G1 X51 E2 F3000"}, false);
+        th->flushStepGeneration();
+        const double dur = th->printTime() - t0;
+        ctx.mq->flushAllStepsSync();
+        f.pumpSteps();
+        return dur;
+    };
+    const double unmixed = measure(false);
+    const double mixed = measure(true);
+    ASSERT_GT(unmixed, 0.);
+    ASSERT_GT(mixed, 0.);
+    EXPECT_NEAR(mixed, unmixed, unmixed * 0.05)
+        << "synchronized extrusion slowed the spatial move";
+}
+
+TEST(TetherBackend, PerSlotPressureAdvanceAppliesToEachExtruder)
+{
+    // extruder0 PA-free, extruder1 carries PA. Mixed extrusion must
+    // build a PA chain for extruder1's slot while extruder0's stays
+    // empty — compensation is per-slot, not per-machine.
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() +
+                extruderNSection(1, "pressure_advance = 0.05\n"
+                                    "pressure_advance_smooth_time = 0.02\n"));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"M83"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=0.5,0.5"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 X20 E4 F600"}, false));
+    th->flushStepGeneration();
+    // At least one PA chain segment exists (extruder1's slot); the
+    // PA-free extruder contributes none — total equals extruder1's.
+    const size_t segs = ctx.backend->pendingPaSegments();
+    ctx.mq->flushAllStepsSync();
+    f.pumpSteps();
+    EXPECT_GT(segs, 0u) << "mixed extrusion built no PA profile for the "
+                           "PA-carrying extruder's slot";
+
+    // Positions still land exactly per mix weights — PA offsets cancel
+    // rest-to-rest.
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 2.,
+                4. * ctx.stepper(0)->getStepDist());
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 2.,
+                4. * ctx.stepper(1)->getStepDist());
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, MixIsIndependentOfExtruderActivation)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+    const double tol0 = 2. * ctx.stepper(0)->getStepDist();
+    const double tol1 = 2. * ctx.stepper(1)->getStepDist();
+
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"M83"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=1,1"}, false));
+    // Switching the active extruder must not disturb the mix: slots are
+    // independent, activation only retargets unmixed deposits.
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"ACTIVATE_EXTRUDER EXTRUDER=extruder1"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E4 F300"}, false));
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 4., tol0);
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 4., tol1);
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, SlotPositionsContinuousAcrossMixedAndSinglePhases)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+    const double tol0 = 2. * ctx.stepper(0)->getStepDist();
+    const double tol1 = 2. * ctx.stepper(1)->getStepDist();
+
+    // Phase 1: single extrusion on extruder0.
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"M83"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E5 F300"}, false));
+    settleMulti(f, *th, ctx);
+    // Phase 2: mixed.
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=1,1"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E2 F300"}, false));
+    settleMulti(f, *th, ctx);
+    // Phase 3: back to single (mix reset), then switch extruders.
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"ACTIVATE_EXTRUDER EXTRUDER=extruder1"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G92 E0"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E1 F300"}, false));
+    settleMulti(f, *th, ctx);
+
+    // Totals are exact cumulative sums per slot — continuity proof.
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 7., tol0)
+        << "extruder0 position not continuous across phases";
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 3., tol1)
+        << "extruder1 position not continuous across phases";
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, G92ResetsActiveExtruderSlotCoordinate)
+{
+    // Absolute extrusion (M82) with extruder1 active: G92 E0 must reset
+    // the ACTIVE slot's user coordinate. If it incorrectly wrote slot
+    // 3's base offset, the subsequent absolute E2 deposit would compute
+    // its delta against the stale offset and RETRACT 3mm instead of
+    // extruding 2mm.
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+    const double tol1 = 2. * ctx.stepper(1)->getStepDist();
+
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"M82"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"ACTIVATE_EXTRUDER EXTRUDER=extruder1"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G92 E0"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E5 F300"}, false));
+    settleMulti(f, *th, ctx);
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G92 E0"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E2 F300"}, false));
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 7., tol1)
+        << "G92 E0 did not reset the active slot's user coordinate";
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, PerExtruderVelocityLimitEnforcedDuringMixing)
+{
+    // extruder1 has a tight max_extrude_only_velocity. Mixed extrusion
+    // must slow the extrusion phase below what the unlimited extruder
+    // could do — per-slot limits are independent hardware constraints.
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection("max_extrude_only_velocity = 50\n"
+                                  "max_extrude_only_accel = 500\n") +
+                extruderNSection(1, "max_extrude_only_velocity = 5\n"
+                                    "max_extrude_only_accel = 500\n"));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+
+    // Unmixed extrusion on the fast extruder.
+    const auto measureMove = [&](const char* cmd) {
+        const double t0 = th->printTime();
+        ctx.dispatch->processCommands({cmd}, false);
+        th->flushStepGeneration();
+        const double dur = th->printTime() - t0;
+        ctx.mq->flushAllStepsSync();
+        f.pumpSteps();
+        return dur;
+    };
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"M83"}, false));
+    const double fastDur = measureMove("G1 E10 F3000");
+
+    // Mixed: the slow extruder joins — duration must stretch.
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=1,1"}, false));
+    const double mixedDur = measureMove("G1 E10 F3000");
+
+    ASSERT_GT(fastDur, 0.);
+    EXPECT_GT(mixedDur, fastDur * 1.5)
+        << std::format("slow extruder's limit not enforced in mixing "
+                       "(fast={:.3f}s mixed={:.3f}s)", fastDur, mixedDur);
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, SixExtruderMixScalesWithinCeiling)
+{
+    // Arbitrary-count proof: six synchronized extruders (axis slots
+    // 3..8 of the ceiling-12 executor) distribute exactly.
+    std::string cfg = cartesianConfig("motion_executor = tether\n") +
+                      paExtruderSection();
+    for (int i = 1; i < 6; ++i)
+        cfg += extruderNSection(i);
+    TbFixture f(cfg);
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 6);
+
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"M83"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=1,1,1,1,1,1"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E3 F300"}, false));
+    settleMulti(f, *th, ctx);
+    for (int i = 0; i < 6; ++i) {
+        EXPECT_NEAR(ctx.stepper(i)->getCommandedPosition(), 3.,
+                    2. * ctx.stepper(i)->getStepDist())
+            << "extruder" << i << " desynchronized";
+    }
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, MixedExtrudeOnlyMoveUsesSlowestExtruderTiming)
+{
+    // Extrude-only moves (no XYZ): upstream uses the extrusion distance
+    // for timing. With mixed weights the largest per-slot distance
+    // dominates — verify the move completes and positions are exact.
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"M83"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=1,0.1"}, false));
+    ASSERT_NO_THROW(ctx.dispatch->processCommands({"G1 E10 F600"}, false));
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 10.,
+                2. * ctx.stepper(0)->getStepDist());
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 1.,
+                2. * ctx.stepper(1)->getStepDist());
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+
+TEST(TetherBackend, MixedExtrusionOnArcSynchronizesAllSlotsWithSweep)
+{
+    // Extruding arc with a 1:1 mix: every extruding slot must advance
+    // proportionally to the circular sweep — the angle-sync correction
+    // is ceiling-wide (#71). Verify exact cumulative positions after a
+    // mixed arc, which would deviate if a slot followed the raw plan
+    // interpolation instead of the arc angle.
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+    ConfigWrapper rootCfg = f.section("printer");
+    f.printer->loadObject(rootCfg, "gcode_arcs");
+    const double tol0 = 2. * ctx.stepper(0)->getStepDist();
+    const double tol1 = 2. * ctx.stepper(1)->getStepDist();
+
+    // Large-radius arc: per-slot extrusion ratios stay within the
+    // max_extrude_cross_section kinematic check.
+    ctx.dispatch->processCommands({"M83"}, false);
+    ctx.dispatch->processCommands({"G1 X10 Y10 F600"}, false);
+    ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=1,1"}, false);
+    ctx.dispatch->processCommands(
+        {"G3 X15 Y15 I0 J5 E1 F600"}, false);
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 1., tol0)
+        << "extruder0 not angle-synchronized on the arc";
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 1., tol1)
+        << "extruder1 not angle-synchronized on the arc";
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, MixedRetractionWithdrawsAllSlotsProportionally)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+    const double tol0 = 2. * ctx.stepper(0)->getStepDist();
+    const double tol1 = 2. * ctx.stepper(1)->getStepDist();
+
+    ctx.dispatch->processCommands({"M83"}, false);
+    ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=1,0.5"}, false);
+    // Forward then retract: slots move proportionally in both
+    // directions, net positions reflect the difference exactly.
+    ctx.dispatch->processCommands({"G1 E4 F300"}, false);
+    ctx.dispatch->processCommands({"G1 E-1 F300"}, false);
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 3., tol0);
+    EXPECT_NEAR(ctx.stepper(1)->getCommandedPosition(), 1.5, tol1);
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, MixWiderThanRegisteredExtrudersIgnoresTrailingSlots)
+{
+    // WEIGHTS entries beyond the machine's extruders are harmless: the
+    // slots don't exist, so no motion deposits there (positions vector
+    // is widened but the backend audits unbound-slot motion only when
+    // positions actually change — zero-weight slots never do).
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+    const double tol0 = 2. * ctx.stepper(0)->getStepDist();
+
+    ctx.dispatch->processCommands({"M83"}, false);
+    ctx.dispatch->processCommands(
+        {"SET_EXTRUDER_MIX WEIGHTS=1,0,0,0"}, false);
+    ctx.dispatch->processCommands({"G1 E3 F300"}, false);
+    settleMulti(f, *th, ctx);
+    EXPECT_NEAR(ctx.stepper(0)->getCommandedPosition(), 3., tol0);
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
+TEST(TetherBackend, InvalidMixWeightsRejected)
+{
+    TbFixture f(cartesianConfig("motion_executor = tether\n") +
+                paExtruderSection() + extruderNSection(1));
+    auto th = f.makeToolHead();
+    auto ctx = setupMultiExtruder(f, *th, 2);
+
+    EXPECT_THROW(ctx.dispatch->processCommands(
+                     {"SET_EXTRUDER_MIX WEIGHTS=0,0"}, false),
+                 CommandError);
+    EXPECT_THROW(ctx.dispatch->processCommands(
+                     {"SET_EXTRUDER_MIX WEIGHTS=abc"}, false),
+                 CommandError);
+    EXPECT_THROW(ctx.dispatch->processCommands(
+                     {"SET_EXTRUDER_MIX WEIGHTS=1,-0.5"}, false),
+                 CommandError);
+    EXPECT_FALSE(f.printer->isShutdown());
+}
+
 TEST(TetherBackendTransformedGeometry, LineCompilesToExactPiecewiseQuadratic)
 {
     BedMeshGeometryFixture fx;

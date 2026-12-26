@@ -127,7 +127,11 @@ public:
 #endif
 
     /// Provider polled at window-plan time (live M900/config values).
-    using PaProvider = std::function<PaParams()>;
+    /// Multi-extrusion (#71): returns one config per registered extruder
+    /// slot, indexed by extruder index; shorter vectors leave trailing
+    /// extruders pressure-advance-inactive. The single-extruder host
+    /// adapts by wrapping its one active config in a vector.
+    using PaProvider = std::function<std::vector<PaParams>()>;
 
     struct Config {
         /// Base kinematic limits (XYZ from toolhead config, E from
@@ -176,6 +180,11 @@ public:
 #endif
         double eStart = 0.;    ///< exact nominal E at startPrintTime
         double eEnd = 0.;      ///< exact nominal E at endPrintTime
+        /// Extruder axis slot this segment tracks (3 + extruder index).
+        /// Multi-extrusion (#71): every extruder slot owns an
+        /// independent PA chain; positions/velocities are read from the
+        /// segment's own axis, never a shared E slot.
+        size_t axisIndex = 3;
         std::vector<float> qE; ///< qualified E velocity samples (mm/s)
         std::shared_ptr<Plan> plan; ///< exact raw in-window plan
         std::shared_ptr<TetherBackendSyncedPlan> positions; ///< arc-synced nominal positions
@@ -217,6 +226,29 @@ public:
      */
     void activateExtruderStepper(host::MCUStepper* stepper,
                                  double extrudePos);
+
+    /**
+     * @brief Bind an extruder stepper to its permanent axis slot.
+     *
+     * Multi-extrusion (#71): extruder @p extruderIndex owns axis slot
+     * 3+extruderIndex for the machine's lifetime. Positions are
+     * continuous machine coordinates per slot — independent across
+     * extruders — so binding never rebases anything and requires no
+     * drained state: slots that did not exist in earlier windows read
+     * as constant there and emit no steps. The axis space widens
+     * transparently for subsequently planned windows.
+     *
+     * @param extrudePos  the extruder's current filament position in
+     *                    machine coordinates — the slot's initial value.
+     */
+    void bindExtruderStepper(host::MCUStepper* stepper,
+                             size_t extruderIndex, double extrudePos);
+
+    /**@return Runtime axis-space dimension (4 + extra extruder slots). */
+    size_t machineDim() const { return machineDim_; }
+
+    /**@return Number of registered extruder slots. */
+    size_t numExtruderSlots() const { return extruderSlots_.size(); }
 
     /// Install the live PA provider (called by ToolHead).
     void setPaProvider(PaProvider provider) { paProvider_ = std::move(provider); }
@@ -317,10 +349,6 @@ private:
 
     friend class PlanSink;
 
-    PaParams lastPa_{};
-#if TETHER_ENABLE_PRESSURE_ADVANCE
-    MotionPlanner::FeedforwardLawPtr lastPaLaw_;
-#endif
     PaProvider paProvider_;
     Config cfg_;
     Limits limits_{};          ///< limits_ = base + PA coupling (live)
@@ -332,12 +360,34 @@ private:
         executor_;
 
     std::vector<std::unique_ptr<AxisBinding>> bindings_;
-    size_t extruderBinding_ = SIZE_MAX; ///< bindings_ index of E axis
+    size_t extruderBinding_ = SIZE_MAX; ///< bindings_ index of the active
+                                        ///< extruder (PA coupling target)
+    /// Multi-extrusion (#71): extruder index -> bindings_ index. Each
+    /// extruder owns axis slot 3+index permanently; positions are
+    /// independent continuous machine coordinates per slot, so no
+    /// rebase ever happens on extruder switches. The vector is indexed
+    /// by registration order and entries are SIZE_MAX until bound.
+    std::vector<size_t> extruderSlots_;
+    /// Runtime axis-space dimension: 4 (XYZE) plus any extruder slots
+    /// beyond the first. Grows monotonically as extruders bind.
+    size_t machineDim_ = TetherMotionBackendAxes::kMachineDimXYZE;
 
     double timeOffset_ = 0.;   ///< plannedPrintTime = timeOffset_ + executor_.timeSec()
     double pendingEstSec_ = 0.;///< buffered-motion estimate for lazy flush
 
-    std::deque<PaSegment> paSegments_; ///< cross-window PA profile
+    /// Multi-extrusion (#71): independent cross-window PA chain per
+    /// extruder slot, indexed by extruder index (axis slot - 3). Each
+    /// chain only grows on windows where its extruder axis is active.
+    std::vector<std::deque<PaSegment>> paChains_;
+    /// Per-extruder PA configuration snapshot (indexed by extruder
+    /// index), refreshed from the provider. Extruders without PA carry
+    /// an inactive default config.
+    std::vector<PaParams> paConfigs_;
+#if TETHER_ENABLE_PRESSURE_ADVANCE
+    /// Per-extruder nonlinear feedforward law snapshots, parallel to
+    /// paConfigs_.
+    std::vector<MotionPlanner::FeedforwardLawPtr> paLaws_;
+#endif
 
     /// Cartesian input-shaper pulses in internal convolution form
     /// (reversed, normalized, centroid-shifted — same transformation as
@@ -362,8 +412,15 @@ private:
     std::vector<double> pendingMoveEstSec_;
 
     void refreshPaCoupling(bool force = false);
+    /// Ingest a host absolute-position vector into the executor's
+    /// ceiling-wide position representation. Copies slots the host
+    /// knows about and verifies no motion hides in slots the backend
+    /// has no bound extruder for — silent coordinate loss would be
+    /// motion corruption, so that case throws.
+    Vec4 ingestTargetPosition(const std::vector<double>& endPos);
     void flushRolling();
-    void addBinding(host::MCUStepper* stepper, bool isExtruder);
+    void addBinding(host::MCUStepper* stepper, bool isExtruder,
+                    size_t axisIndex = 3);
 };
 
 } // namespace tether::klipper::motion

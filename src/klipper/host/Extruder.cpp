@@ -629,6 +629,7 @@ PrinterExtruder::PrinterExtruder(ConfigWrapper& config, int extruderNum)
 {
     printer_ = config.getPrinter();
     name_ = config.getName();
+    extruderNum_ = extruderNum;
     lastPosition_ = 0.;
 
     // Setup hotend heater
@@ -694,6 +695,12 @@ PrinterExtruder::PrinterExtruder(ConfigWrapper& config, int extruderNum)
         gcode->registerAsyncCommand(
             "M109",
             [this](GcodeCommand& gcmd) { return cmdM109(gcmd); });
+    } else {
+        // Multi-extrusion (#71): secondary extruders register their
+        // permanent extra-axis slot at load. Positions are independent
+        // continuous machine coordinates per slot, so registration is
+        // order-aligned with extruder numbering and never rebases.
+        toolhead->addExtraAxis(this, 0.);
     }
     gcode->registerMuxCommand(
         "ACTIVATE_EXTRUDER", "EXTRUDER", name_,

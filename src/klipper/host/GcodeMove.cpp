@@ -90,6 +90,7 @@ GCodeMove::GCodeMove(Printer* printer, ConfigWrapper* config)
         {"SET_GCODE_OFFSET", &GCodeMove::cmdSetGcodeOffset},
         {"SAVE_GCODE_STATE", &GCodeMove::cmdSaveGcodeState},
         {"RESTORE_GCODE_STATE", &GCodeMove::cmdRestoreGcodeState},
+        {"SET_EXTRUDER_MIX", &GCodeMove::cmdSetExtruderMix},
     };
     for (const auto& c : cmds)
         gcode.registerCommand(c.name,
@@ -206,7 +207,11 @@ void GCodeMove::updateExtraAxes()
     axisMap_.push_back({'X', 0});
     axisMap_.push_back({'Y', 1});
     axisMap_.push_back({'Z', 2});
-    axisMap_.push_back({'E', 3});
+    // Multi-extrusion (#71): E deposits into the ACTIVE extruder's
+    // slot (3 + active index). Slots are permanent per extruder, so
+    // switching only retargets the letter — no position state moves.
+    axisMap_.push_back(
+        {'E', static_cast<int>(toolhead.activeExtruderAxisIndex())});
     const auto extraAxes = toolhead.getExtraAxes();
     for (size_t index = 0; index < extraAxes.size(); ++index) {
         ExtraAxisHandler* ea = extraAxes[index];
@@ -235,8 +240,19 @@ void GCodeMove::handleActivateExtruder()
 {
     resetLastPosition();
     extrudeFactor_ = 1.;
-    if (lastPosition_.size() > 3)
-        basePosition_[3] = lastPosition_[3];
+    // Upstream adopt-position semantics in the slot model (#71): the
+    // user-space E coordinate of the newly active extruder starts at
+    // that extruder's own continuous filament position — i.e. the G92
+    // offset layer for its slot is zeroed. Other slots' offsets are
+    // untouched: positions never migrate between slots.
+    ToolHead& toolhead = lookupToolHead(*printer_);
+    const size_t axis = toolhead.activeExtruderAxisIndex();
+    if (lastPosition_.size() > axis) {
+        if (basePosition_.size() <= axis)
+            basePosition_.resize(axis + 1, 0.);
+        basePosition_[axis] = lastPosition_[axis];
+    }
+    updateExtraAxes();
 }
 
 void GCodeMove::handleHomeRailsEnd(const EventArgs& args)
@@ -285,6 +301,34 @@ void GCodeMove::consumeMoveParams(GcodeCommand& gcmd)
                 v *= extrudeFactor_;
                 if (!allowAbsoluteExtrude_)
                     absoluteCoord = false;
+            }
+            if (axis == 'E' && !mixWeights_.empty()) {
+                // Synchronized multi-extrusion (#71): the commanded E
+                // motion is a filament DELTA distributed across extruder
+                // slots by mix weight. Compute the delta the active
+                // slot would have taken unmixed, then scale per weight —
+                // absolute and relative modes coincide in delta space.
+                double delta;
+                if (!absoluteCoord) {
+                    delta = v;
+                } else {
+                    if (pos >= static_cast<int>(basePosition_.size()))
+                        basePosition_.resize(pos + 1, 0.);
+                    const double cur =
+                        pos < static_cast<int>(lastPosition_.size())
+                            ? lastPosition_[pos]
+                            : 0.;
+                    delta = v + basePosition_[pos] - cur;
+                }
+                for (size_t ei = 0; ei < mixWeights_.size(); ++ei) {
+                    if (mixWeights_[ei] == 0.)
+                        continue;
+                    const size_t slot = 3 + ei;
+                    if (slot >= lastPosition_.size())
+                        lastPosition_.resize(slot + 1, 0.);
+                    lastPosition_[slot] += delta * mixWeights_[ei];
+                }
+                continue;
             }
             if (!absoluteCoord) {
                 // value relative to position of last move
@@ -385,6 +429,52 @@ void GCodeMove::cmdG20(GcodeCommand& /*gcmd*/)
 
 void GCodeMove::cmdG21(GcodeCommand& /*gcmd*/) {}
 
+void GCodeMove::cmdSetExtruderMix(GcodeCommand& gcmd)
+{
+    // SET_EXTRUDER_MIX WEIGHTS=w0,w1,... — synchronized multi-extrusion
+    // (#71). No WEIGHTS argument resets to the upstream-exact default:
+    // all E motion to the active extruder.
+    const std::string* raw = gcmd.params().find("WEIGHTS");
+    if (!raw || raw->empty()) {
+        mixWeights_.clear();
+        gcmd.responder()->respondInfo("Extruder mix reset to active-only");
+        return;
+    }
+    std::vector<double> weights;
+    size_t pos = 0;
+    while (pos <= raw->size()) {
+        const size_t comma = raw->find(',', pos);
+        const std::string tok = raw->substr(
+            pos, comma == std::string::npos ? comma : comma - pos);
+        if (tok.empty())
+            throw CommandError(std::format(
+                "Empty weight in SET_EXTRUDER_MIX WEIGHTS='{}'", *raw));
+        double w = 0.;
+        const char* first = tok.data();
+        const char* last = first + tok.size();
+        auto [ptr, ec] = std::from_chars(first, last, w);
+        if (ec != std::errc() || ptr != last)
+            throw CommandError(std::format(
+                "Invalid weight '{}' in SET_EXTRUDER_MIX", tok));
+        if (w < 0.)
+            throw CommandError("Negative extruder mix weights are not "
+                               "meaningful — use retraction in the move");
+        weights.push_back(w);
+        if (comma == std::string::npos)
+            break;
+        pos = comma + 1;
+    }
+    bool anyNonzero = false;
+    for (double w : weights)
+        anyNonzero = anyNonzero || w != 0.;
+    if (!anyNonzero)
+        throw CommandError("Extruder mix with all-zero weights would "
+                           "swallow all extrusion");
+    mixWeights_ = std::move(weights);
+    gcmd.responder()->respondInfo(std::format(
+        "Extruder mix set across {} slot(s)", mixWeights_.size()));
+}
+
 void GCodeMove::cmdM82(GcodeCommand& /*gcmd*/)
 {
     allowAbsoluteExtrude_ = true;
@@ -410,9 +500,18 @@ void GCodeMove::cmdG92(GcodeCommand& gcmd)
             continue;
         any = true;
         double offset = *offsets[i];
-        if (i == 3)
+        size_t target = static_cast<size_t>(i);
+        if (i == 3) {
             offset *= extrudeFactor_;
-        basePosition_[i] = lastPosition_[i] - offset;
+            // Multi-extrusion (#71): the user-space E coordinate belongs
+            // to the ACTIVE extruder's slot, not statically slot 3.
+            target = lookupToolHead(*printer_).activeExtruderAxisIndex();
+        }
+        if (basePosition_.size() <= target)
+            basePosition_.resize(target + 1, 0.);
+        if (lastPosition_.size() <= target)
+            resetLastPosition();
+        basePosition_[target] = lastPosition_[target] - offset;
     }
     if (!any) {
         // base_position[:4] = last_position[:4]
@@ -424,9 +523,13 @@ void GCodeMove::cmdG92(GcodeCommand& gcmd)
 void GCodeMove::cmdM114(GcodeCommand& gcmd)
 {
     Coord p = getGcodePosition();
+    // E reports the ACTIVE extruder slot's user coordinate (#71).
+    const size_t eAxis =
+        lookupToolHead(*printer_).activeExtruderAxisIndex();
+    const double ePos = p.size() > eAxis ? p[eAxis] : 0.;
     gcmd.responder()->respondRaw(std::format(
         "X:{} Y:{} Z:{} E:{}", fmtFixed(p[0], 3), fmtFixed(p[1], 3),
-        fmtFixed(p[2], 3), fmtFixed(p[3], 3)));
+        fmtFixed(p[2], 3), fmtFixed(ePos, 3)));
 }
 
 void GCodeMove::cmdM220(GcodeCommand& gcmd)
@@ -490,6 +593,7 @@ void GCodeMove::cmdSaveGcodeState(GcodeCommand& gcmd)
     state.speed = speed_;
     state.speedFactor = speedFactor_;
     state.extrudeFactor = extrudeFactor_;
+    state.mixWeights = mixWeights_;
 }
 
 void GCodeMove::cmdRestoreGcodeState(GcodeCommand& gcmd)
@@ -503,6 +607,7 @@ void GCodeMove::cmdRestoreGcodeState(GcodeCommand& gcmd)
     // Restore state
     absoluteCoord_ = state.absoluteCoord;
     allowAbsoluteExtrude_ = state.allowAbsoluteExtrude;
+    mixWeights_ = state.mixWeights;
     for (int i = 0; i < 4 && i < static_cast<int>(state.basePosition.size());
          ++i)
         basePosition_[i] = state.basePosition[i];
@@ -600,11 +705,19 @@ Coord GCodeMove::getGcodePosition() const
     Coord p(n, 0.);
     for (size_t i = 0; i < n; ++i)
         p[i] = lastPosition_[i] - basePosition_[i];
-    if (p.size() > 3)
-        p[3] /= extrudeFactor_;
-    // Pad to XYZE like upstream's fixed four-element lists (upstream
-    // would IndexError below four entries; pad defensively instead).
-    p.resize(4, 0.);
+    // Multi-extrusion (#71): the E user coordinate lives in the ACTIVE
+    // extruder's slot — undo the extrude factor there, not statically
+    // at index 3.
+    const size_t eAxis =
+        lookupToolHead(*printer_).activeExtruderAxisIndex();
+    if (p.size() > eAxis)
+        p[eAxis] /= extrudeFactor_;
+    // Pad to at least XYZE like upstream's fixed four-element lists
+    // (upstream would IndexError below four entries; pad defensively
+    // instead). Never truncate — slots 4+ carry the other extruders'
+    // user coordinates.
+    if (p.size() < 4)
+        p.resize(4, 0.);
     return p;
 }
 

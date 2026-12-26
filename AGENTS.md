@@ -168,6 +168,57 @@ New test files are automatically picked up by CMake on re-configure.
 - `tether_klipper` links Tether components as PUBLIC deps, so consumers get
   the whole motion stack transitively — intended for this module.
 
+## Synchronized multi-extrusion (#71)
+
+The `motion_executor = tether` backend implements synchronized
+multi-extrusion for an arbitrary number of extruders through a
+**slot-per-extruder axis model**:
+
+- Extruder `<n>` permanently owns axis slot `3+<n>` (extruder = 3,
+  extruder1 = 4, ...) in the ceiling-12 executor — up to 9 extruders.
+- Positions are continuous machine coordinates **per slot** — independent
+  across extruders. There is no shared logical E and no rebase anywhere:
+  ACTIVATE_EXTRUDER only retargets which slot receives unmixed E deposits
+  (host-level routing in `gcode_move`), so switching needs no drained
+  state and never disturbs filament positions.
+- `machineDim` grows dynamically (`MotionExecutor::setMachineDim`) as
+  extruders register; cost scales with the machine's real axis count, not
+  the ceiling.
+- Extruders register as stable extra axes at config load
+  (`ToolHead::addExtraAxis`, index = declared extruder number — never
+  registration order, so fixture/config construction sequences converge).
+- Per-extruder hardware limits: each slot carries its own extruder's
+  `max_extrude_only_velocity/accel` (`allExtruderLimits` in ToolHead).
+- Per-slot pressure advance: independent cross-window PA chain per
+  extruder (`paChains_[slot]`), per-slot planner feedforward coupling —
+  synchronized extrusion constrains and compensates every extruder by its
+  own live config.
+
+### Mixing interface
+
+`SET_EXTRUDER_MIX WEIGHTS=w0,w1,...` (extension, no upstream equivalent):
+commanded E deltas distribute across extruder slots scaled by weight.
+Weights are multipliers, NOT normalized fractions (unlike Marlin M163,
+which normalizes internally) — `WEIGHTS=1,1` extrudes the full commanded
+distance on both extruders (total = E x sum(weights)); use
+`WEIGHTS=0.5,0.5` for a conserving 50/50 mix. Bare `SET_EXTRUDER_MIX` resets to
+upstream-exact active-only behavior. Mix state is saved/restored with
+`SAVE_GCODE_STATE`/`RESTORE_GCODE_STATE`.
+
+### Implementation notes / traps
+
+- The angle-sync correction for extruding arcs must iterate the full
+  ceiling width — slots beyond index 3 participate in synchronization
+  (`TetherBackendSyncedPlan::positionAt`/`velocityAt`).
+- Test fixture trap: absolute extrusion coordinates make repeated
+  identical E values zero-delta moves — mixing tests must use M83
+  (relative) or monotonically increasing absolute coordinates.
+- Test fixture trap: `ASSERT_NO_THROW` inside a value-returning lambda
+  silently deduces void and the lambda never compiles — the stale binary
+  then masquerades as implementation bugs.
+- `removeExtraAxis` reorders slots and is incompatible with the stable
+  model; extruders are never removed in practice.
+
 ## Pressure advance and feedforward-coupled velocity planning
 
 Pressure advance (PA) offsets the extruder position by `PA·v_e`, so the

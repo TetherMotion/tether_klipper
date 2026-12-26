@@ -40,11 +40,15 @@ struct StepGeom {
     double cartProj[3] = {0., 0., 0.};
     bool useProj = false;
     bool isExtruder = false;
+    /// Extruder axis slot in the plan position vector (3 + extruder
+    /// index). Meaningless for kinematic bindings.
+    size_t axisIndex = 3;
 };
 
-/// Map a 4-D plan/control-point position to this stepper's coordinate
-/// (mm). E reads axis 3 directly, cartProj bindings take the linear
-/// projection, everything else defers to the stepper kinematics callback.
+/// Map a plan/control-point position to this stepper's coordinate
+/// (mm). Extruders read their own axis slot (3 + extruder index, #71
+/// multi-extrusion), cartProj bindings take the linear XYZ projection,
+/// everything else defers to the stepper kinematics callback.
 double projectStepperPos(const StepGeom& g, double x, double y, double z,
                          double e)
 {
@@ -54,6 +58,16 @@ double projectStepperPos(const StepGeom& g, double x, double y, double z,
         return g.cartProj[0] * x + g.cartProj[1] * y +
                g.cartProj[2] * z;
     return itersolveCalcPositionFromCoord(*g.sk, x, y, z);
+}
+
+/// Extruder position projection: the binding's own axis slot. Callers
+/// pass the ceiling-wide position vector; slots beyond a window's
+/// compressed curve dimension read as zero, which is correct — such
+/// windows predate the slot and carry no motion for it.
+double extruderSlotPos(const StepGeom& g,
+                       const TetherMotionBackend::Vec4& pos)
+{
+    return pos[g.axisIndex];
 }
 
 /// Context for planPosFn.
@@ -69,6 +83,8 @@ double planPosFn(const void* ctx, double t)
 {
     const auto* c = static_cast<const PlanPosCtx*>(ctx);
     const auto pos = c->positions->positionAt(t);
+    if (c->geom->isExtruder)
+        return extruderSlotPos(*c->geom, pos);
     return projectStepperPos(*c->geom, pos[0], pos[1], pos[2], pos[3]);
 }
 
@@ -294,7 +310,7 @@ double paNominalEAt(const PaSegments& segs, double t)
         if (t <= seg.endPrintTime) {
             const double local =
                 std::clamp(t - seg.startPrintTime, 0., seg.duration);
-            return seg.positions->positionAt(local)[3];
+            return seg.positions->positionAt(local)[seg.axisIndex];
         }
         prev = &seg;
     }
@@ -380,7 +396,12 @@ ArcTravelMm estimateArcTravelMm(
     ArcTravelMm out;
     out.spatial = std::hypot(std::abs(seg.segmentLength),
                              std::sqrt(spatialExtraSq));
-    out.full = std::hypot(out.spatial, std::abs(end[3] - start[3]));
+    double extraSq = 0.;
+    for (size_t a = 3; a < end.size(); ++a) {
+        const double d = end[a] - start[a];
+        extraSq += d * d;
+    }
+    out.full = std::hypot(out.spatial, std::sqrt(extraSq));
     return out;
 }
 
@@ -513,7 +534,12 @@ TetherBackendSyncedPlan::Vec4 TetherBackendSyncedPlan::positionAt(
     }
     const double frac =
         std::clamp(delta / arc->sweep, 0., 1.);
-    for (size_t k = 0; k < 4; ++k) {
+    // Ceiling-wide correction (#71): extruder slots beyond index 3
+    // participate in angle synchronization exactly like the primary —
+    // synchronized multi-extrusion on arcs stays proportional to the
+    // circular sweep for every extruding slot. Never-moving slots have
+    // start == end and interpolate to themselves.
+    for (size_t k = 0; k < pos.size(); ++k) {
         if (k == arc->axis1 || k == arc->axis2)
             continue;
         pos[k] = arc->start[k] +
@@ -548,7 +574,7 @@ TetherBackendSyncedPlan::Vec4 TetherBackendSyncedPlan::velocityAt(
     // functions of θ, so their velocities are Δaxis/sweep · θdot.
     const double thetaDot =
         (x * velocity[arc->axis2] - y * velocity[arc->axis1]) / r2;
-    for (size_t k = 0; k < 4; ++k) {
+    for (size_t k = 0; k < velocity.size(); ++k) {
         if (k == arc->axis1 || k == arc->axis2)
             continue;
         velocity[k] =
@@ -623,33 +649,11 @@ public:
     int32_t generateSteps(StepperKinematics& sk, StepCompress& sc,
                           double genStepsTime) override
     {
-        // Inactive extruders (runtime switching): consume the window
-        // timeline without emitting steps. Their physical filament does
-        // not move while inactive, so nothing is lost; the cursor advance
-        // is required or window expiry would be blocked forever and
-        // reactivation would replay history.
-        if (geom_.isExtruder && owner_ &&
-            owner_->extruderBinding_ != srcId_) {
-            sk.lastFlushTime = genStepsTime;
-            if (!queue_)
-                return 0;
-            size_t idx = queue_->cursor(srcId_);
-            for (;;) {
-                const PlanWindow* w = queue_->at(idx);
-                if (!w)
-                    break;
-                if (w->endPrintTime <= genStepsTime) {
-                    sk.lastMoveTime = w->endPrintTime;
-                    ++idx;
-                } else {
-                    sk.lastMoveTime = genStepsTime;
-                    break;
-                }
-            }
-            queue_->setCursor(srcId_, idx);
-            queue_->expire();
-            return 0;
-        }
+        // Multi-extrusion slot model (#71): inactive extruders need no
+        // special casing — their axis slots hold constant positions in
+        // every window, so the normal generation path emits zero steps
+        // for them while advancing the window cursor exactly like any
+        // other inactive axis (e.g. a stationary Z).
         if (useGlobalPa())
             return generatePaSteps(sk, sc, genStepsTime);
         if (useShaping())
@@ -730,16 +734,39 @@ public:
     }
 
 private:
+    /// This binding's extruder index within the slot table (axis slot
+    /// - 3). Only meaningful for extruder bindings.
+    size_t extruderIndex() const { return geom_.axisIndex - 3; }
+
+    /// This binding's cross-window PA chain, or nullptr when the slot
+    /// never carried PA-active motion.
+    const std::deque<TetherMotionBackend::PaSegment>* paChain() const
+    {
+        const size_t e = extruderIndex();
+        if (e >= owner_->paChains_.size() || owner_->paChains_[e].empty())
+            return nullptr;
+        return &owner_->paChains_[e];
+    }
+
+    /// This binding's live PA configuration snapshot.
+    TetherMotionBackend::PaParams paConfig() const
+    {
+        const size_t e = extruderIndex();
+        return e < owner_->paConfigs_.size() ? owner_->paConfigs_[e]
+                                             : TetherMotionBackend::PaParams{};
+    }
+
     bool useGlobalPa() const
     {
+        if (!geom_.isExtruder || !owner_)
+            return false;
 #if TETHER_ENABLE_PRESSURE_ADVANCE
-        return geom_.isExtruder && owner_ &&
-               backendPaActive(owner_->lastPa_, owner_->lastPaLaw_) &&
-               !owner_->paSegments_.empty();
+        const size_t e = extruderIndex();
+        const auto law = e < owner_->paLaws_.size() ? owner_->paLaws_[e]
+                                                    : nullptr;
+        return backendPaActive(paConfig(), law) && paChain() != nullptr;
 #else
-        return geom_.isExtruder && owner_ &&
-               owner_->lastPa_.active() &&
-               !owner_->paSegments_.empty();
+        return paConfig().active() && paChain() != nullptr;
 #endif
     }
 
@@ -901,17 +928,19 @@ private:
                             double genStepsTime)
     {
         const double lastFlushTime = sk.lastFlushTime;
+        const auto pa = paConfig();
+        const auto* chain = paChain();
         const bool deconv =
-            owner_->lastPa_.model ==
+            pa.model ==
                 ExtrusionCompensationModel::LTIDeconv &&
-            !owner_->lastPa_.deconvTaps.empty();
+            !pa.deconvTaps.empty();
 
-        const double hst = owner_->lastPa_.smoothTime * 0.5;
-        const double reach = backendPaReach(owner_->lastPa_);
+        const double hst = pa.smoothTime * 0.5;
+        const double reach = backendPaReach(pa);
         const double dtK =
             std::clamp(hst / 32., 5e-5, 1e-3);
         const double coverEnd =
-            owner_->paSegments_.back().endPrintTime;
+            chain->back().endPrintTime;
         const double activeEnd = coverEnd + reach;
         double end = std::min(genStepsTime, activeEnd);
         if (deconv && !owner_->executor_->drained())
@@ -931,8 +960,8 @@ private:
             // the PA kernels end == genStepsTime whenever motion is
             // active, so both cases reduce to the same assignment.
             sk.lastFlushTime = end;
-            PaGlobalPosCtx ctx{&owner_->paSegments_, hst, dtK,
-                               deconv ? &owner_->lastPa_.deconvTaps
+            PaGlobalPosCtx ctx{chain, hst, dtK,
+                               deconv ? &pa.deconvTaps
                                       : nullptr};
             if (std::getenv("HOMING_DEBUG")) {
                 std::fprintf(stderr,
@@ -959,11 +988,12 @@ private:
         // Once the generation frontier is beyond a segment's smoothing
         // tail, neither future convolution nor nominal-position lookups
         // can reach that segment again.
-        while (!owner_->paSegments_.empty()) {
-            const auto& front = owner_->paSegments_.front();
+        auto& mutableChain = owner_->paChains_[extruderIndex()];
+        while (!mutableChain.empty()) {
+            const auto& front = mutableChain.front();
             if (front.endPrintTime + reach > sk.lastFlushTime)
                 break;
-            owner_->paSegments_.pop_front();
+            mutableChain.pop_front();
         }
         return 0;
     }
@@ -984,6 +1014,9 @@ struct TetherMotionBackend::AxisBinding {
     StepperKinematics* sk = nullptr;
     std::unique_ptr<AxisStepSource> source;
     bool isExtruder = false;
+    /// Extruder axis slot (3 + extruder index); unused for kinematic
+    /// bindings.
+    size_t axisIndex = 3;
     double cartProj[3] = {0., 0., 0.};
 };
 
@@ -1034,12 +1067,7 @@ public:
         w.positions = std::make_shared<TetherBackendSyncedPlan>(
             w.plan, std::move(windowMeta));
         computeAxisActiveHull(w);
-        const bool extrActive =
-            owner_.extruderBinding_ != SIZE_MAX &&
-            owner_.extruderBinding_ < w.axisActive.size() &&
-            w.axisActive[owner_.extruderBinding_];
-        if (paCouples() && extrActive)
-            w.paMode = appendPaSegment(w);
+        w.paMode = appendPaSegments(w);
         const bool paMode = w.paMode;
         const double dur = w.duration;
         fireMoveCallbacks(w, moveCount);
@@ -1058,17 +1086,6 @@ public:
     }
 
 private:
-    /// True when pressure advance is active and an extruder is bound.
-    bool paCouples() const
-    {
-#if TETHER_ENABLE_PRESSURE_ADVANCE
-        return backendPaActive(owner_.lastPa_, owner_.lastPaLaw_) &&
-               owner_.extruderBinding_ != SIZE_MAX;
-#else
-        return false;
-#endif
-    }
-
     /// Invoke move-end timing callbacks with their exact print-time
     /// boundaries. Executor windows in callback-bearing flushes are kept
     /// ExactPath, so piece index is the input-move index. If that
@@ -1126,14 +1143,10 @@ private:
         const bool anyPieces = !path.pieces().empty();
         for (size_t b = 0; b < owner_.bindings_.size(); ++b) {
             auto& binding = *owner_.bindings_[b];
-            // Inactive extruders share the logical E geometry but must
-            // never generate motion: only the active extruder binding is
-            // credited with E-axis activity. Extruder switches happen
-            // drained, so no window ever straddles the active set.
-            if (binding.isExtruder && b != owner_.extruderBinding_) {
-                w.axisActive[b] = 0;
-                continue;
-            }
+            // Slot model (#71): no active/inactive distinction at this
+            // layer — every extruder's hull reflects its own slot's
+            // geometry, so synchronized multi-extrusion lights up all
+            // extruding slots and genuinely stationary ones stay dark.
             StepGeom g;
             g.sk = binding.sk;
             std::memcpy(g.cartProj, binding.cartProj,
@@ -1141,6 +1154,7 @@ private:
             g.useProj = g.cartProj[0] != 0. || g.cartProj[1] != 0. ||
                         g.cartProj[2] != 0.;
             g.isExtruder = binding.isExtruder;
+            g.axisIndex = binding.axisIndex;
             if (!g.isExtruder && !g.useProj) {
                 w.axisActive[b] = anyPieces ? 1 : 0;
                 continue;
@@ -1149,8 +1163,11 @@ private:
             double hi = -lo;
             for (const auto& piece : path.pieces()) {
                 for (const auto& cp : piece.controlPoints()) {
+                    // Extruders read their own axis slot (#71): a slot
+                    // absent from the curve (narrower compressed
+                    // dimension) means no motion for this extruder.
                     const double e =
-                        cp.dim() > 3 ? cp[3] : 0.;
+                        cp.dim() > g.axisIndex ? cp[g.axisIndex] : 0.;
                     const double p = projectStepperPos(
                         g, cp[0], cp[1], cp[2], e);
                     lo = std::min(lo, p);
@@ -1170,19 +1187,44 @@ private:
     // later gaps resume from its endpoint. The convolution input qE is
     // zero for those non-qualified intervals.
 
-    /// Append the window to the cross-window PA profile. Returns true
-    /// when the window is represented (positive duration).
-    bool appendPaSegment(PlanWindow& w)
+    /// Append the window to every active extruder's cross-window PA
+    /// chain. Multi-extrusion (#71): each extruder slot owns an
+    /// independent chain keyed by its own axis velocity, so synchronized
+    /// extrusion applies correct per-extruder compensation. Returns true
+    /// when any chain grew (positive-duration representation).
+    bool appendPaSegments(PlanWindow& w)
     {
-        const auto pa = owner_.lastPa_;
-        const double dur = w.duration;
+        bool any = false;
+        for (size_t e = 0; e < owner_.extruderSlots_.size(); ++e) {
+            const size_t b = owner_.extruderSlots_[e];
+            if (b == SIZE_MAX || b >= w.axisActive.size() ||
+                !w.axisActive[b])
+                continue;
+            if (appendPaSegment(w, e))
+                any = true;
+        }
+        return any;
+    }
+
+    /// Append the window to extruder @p extruderIndex's PA chain.
+    bool appendPaSegment(PlanWindow& w, size_t extruderIndex)
+    {
+        const size_t axis = 3 + extruderIndex;
+        const PaParams pa =
+            extruderIndex < owner_.paConfigs_.size()
+                ? owner_.paConfigs_[extruderIndex]
+                : PaParams{};
 #if TETHER_ENABLE_PRESSURE_ADVANCE
-        if (!backendPaActive(pa, owner_.lastPaLaw_) || dur <= 0. || !w.plan)
+        const auto law = extruderIndex < owner_.paLaws_.size()
+                             ? owner_.paLaws_[extruderIndex]
+                             : nullptr;
+        if (!backendPaActive(pa, law) || w.duration <= 0. || !w.plan)
             return false;
 #else
-        if (!pa.active() || dur <= 0. || !w.plan)
+        if (!pa.active() || w.duration <= 0. || !w.plan)
             return false;
 #endif
+        const double dur = w.duration;
         const double hst = pa.smoothTime * 0.5;
         // Velocity sampling only discretizes the small PA correction;
         // nominal positions remain exact through the shared plan. About
@@ -1195,6 +1237,9 @@ private:
             nV = 2;
         const double dtSeg = dur / static_cast<double>(nV - 1);
 
+        if (owner_.paChains_.size() <= extruderIndex)
+            owner_.paChains_.resize(extruderIndex + 1);
+
         TetherMotionBackend::PaSegment seg;
         seg.startPrintTime = w.startPrintTime;
         seg.endPrintTime = w.endPrintTime;
@@ -1202,30 +1247,32 @@ private:
         seg.dt = dtSeg;
 #if TETHER_ENABLE_PRESSURE_ADVANCE
         seg.pa = pa;
-        seg.law = owner_.lastPaLaw_;
+        seg.law = law;
 #else
         seg.advance = pa.advance;
 #endif
+        seg.axisIndex = axis;
         seg.plan = w.plan;
         seg.positions = w.positions;
-        seg.eStart = w.positions->positionAt(0.)[3];
-        seg.eEnd = w.positions->positionAt(dur)[3];
+        seg.eStart = w.positions->positionAt(0.)[axis];
+        seg.eEnd = w.positions->positionAt(dur)[axis];
         seg.qE.resize(nV);
         for (size_t i = 0; i < nV; ++i) {
             const double t = std::min(i * dtSeg, dur);
             const Vec4 velocity = w.positions->velocityAt(t);
-            const double vE = velocity[3];
+            const double vE = velocity[axis];
             const double xyMoving =
                 std::max(std::abs(velocity[0]), std::abs(velocity[1]));
             // Upstream qualifies whole extrusion moves by positive E and
             // X/Y displacement. The plan does not retain per-move flags,
             // so qualification is instantaneous here; crucially it is
             // applied before convolution, making the correction continuous
-            // even at rest-to-rest window boundaries.
+            // even at rest-to-rest window boundaries. Per extruder: the
+            // slot's own velocity qualifies its chain (#71).
             seg.qE[i] = static_cast<float>(
                 vE > 0. && xyMoving > 1e-9 ? vE : 0.);
         }
-        owner_.paSegments_.push_back(std::move(seg));
+        owner_.paChains_[extruderIndex].push_back(std::move(seg));
         return true;
     }
 
@@ -1322,61 +1369,101 @@ void TetherMotionBackend::activateExtruderStepper(
     if (!stepper)
         return; // no extruder stepper — E moves will be rejected
 
-    // Switching is a rest-state operation: upstream flushes step
-    // generation before ACTIVATE_EXTRUDER, and toolchange macros only
-    // ever activate while idle. Finalize any buffered lookahead
-    // transparently (motion is unchanged — only window boundaries move),
-    // then verify nothing remains in flight: rebasing the E coordinate
-    // with ungenerated windows outstanding would corrupt their absolute
-    // positions, so fail loudly rather than drop motion.
-    flush();
-    if (windows_->size() != 0 || !executor_->drained())
-        throw host::ConfigError(
-            "motion_executor=tether: extruder activation requires "
-            "completed step generation (flushStepGeneration first)");
-
-    // Find or create the binding for this stepper. Late bindings must not
-    // replay history: their cursor starts past every window committed so
-    // far and their clock starts at the current print time. Since the
-    // machine is drained here, no motion exists in that span for anyone.
+    // Slot model (#71): activation is host-level routing of E-motion
+    // deposits. The backend only ensures the stepper is bound to its
+    // permanent slot — positions are independent continuous machine
+    // coordinates per slot, so nothing rebases, no rest-state contract
+    // applies, and switching is safe at any time. Already-bound steppers
+    // reactivate for free: their slot never stopped tracking position.
     size_t idx = SIZE_MAX;
     for (size_t b = 0; b < bindings_.size(); ++b)
-        if (bindings_[b]->isExtruder && bindings_[b]->stepper == stepper)
+        if (bindings_[b]->isExtruder && bindings_[b]->stepper == stepper) {
             idx = b;
+            break;
+        }
     if (idx == SIZE_MAX) {
-        addBinding(stepper, true);
-        idx = bindings_.size() - 1;
-        auto& binding = *bindings_[idx];
-        const size_t srcId = idx; // binding order == source order
-        windows_->setCursor(srcId, windows_->size());
-        const double now = plannedPrintTime();
-        binding.sk->lastFlushTime = now;
-        binding.sk->lastMoveTime = now;
+        // New extruder: assign the first free slot index. In the
+        // transitional host the primary extruder activates first and
+        // takes index 0 (axis 3), exactly the historical layout.
+        size_t e = 0;
+        while (e < extruderSlots_.size() &&
+               extruderSlots_[e] != SIZE_MAX)
+            ++e;
+        bindExtruderStepper(stepper, e, extrudePos);
+        idx = extruderSlots_[e];
+    } else {
+        // Existing binding: refresh coupling below; the slot position
+        // is already correct (independent machine coordinates).
+        // extrudePos is intentionally unused — upstream's rebase does
+        // not exist in the slot model.
+        (void)extrudePos;
     }
 
-    if (extruderBinding_ != idx) {
-        // Upstream set_extruder semantics: the logical E coordinate
-        // adopts the newly active extruder's own filament position.
-        // Machine E coordinates are continuous per extruder (G92 is a
-        // user-space offset in the gcode layer), so this is a pure
-        // at-rest rebase. The stepper's commandedPos invariant makes it
-        // exact: a stepper's commanded mm always equals its physical
-        // filament position, which never changed while inactive.
-        auto pos = executor_->position();
-        pos[3] = extrudePos;
-        executor_->setPosition(pos);
-        // Position-carrying artifacts of the previous extruder's logical
-        // chain are meaningless after the rebase. Everything is drained,
-        // so this drops no motion.
-        windows_->clear();
-        paSegments_.clear();
-        extruderBinding_ = idx;
-    }
+    extruderBinding_ = idx;
 
-    // Coupling follows the ACTIVE extruder's configuration — the PA
+    // Coupling follows the active extruder's configuration — the PA
     // provider reads getExtruder() dynamically. Force a refresh: an
     // unchanged snapshot must not leave the planner coupled to the
     // previous extruder's model merely because the values coincide.
+    refreshPaCoupling(true);
+}
+
+void TetherMotionBackend::bindExtruderStepper(
+    host::MCUStepper* stepper, size_t extruderIndex, double extrudePos)
+{
+    if (!stepper)
+        throw host::ConfigError(
+            "motion_executor=tether: cannot bind a null extruder stepper");
+
+    // Rebinding an already-bound stepper is a no-op: slots are
+    // permanent and positions never rebase.
+    for (size_t b = 0; b < bindings_.size(); ++b) {
+        if (bindings_[b]->isExtruder && bindings_[b]->stepper == stepper) {
+            if (extruderIndex >= extruderSlots_.size())
+                extruderSlots_.resize(extruderIndex + 1, SIZE_MAX);
+            extruderSlots_[extruderIndex] = b;
+            return;
+        }
+    }
+
+    const size_t axis = 3 + extruderIndex;
+    if (axis >= TetherMotionBackendAxes::kCeiling)
+        throw host::ConfigError(std::format(
+            "motion_executor=tether: extruder slot {} exceeds the axis "
+            "ceiling ({})", extruderIndex,
+            TetherMotionBackendAxes::kCeiling - 3));
+
+    addBinding(stepper, true, axis);
+    const size_t idx = bindings_.size() - 1;
+    if (extruderSlots_.size() <= extruderIndex)
+        extruderSlots_.resize(extruderIndex + 1, SIZE_MAX);
+    extruderSlots_[extruderIndex] = idx;
+
+    // Late bindings must not replay history: their cursor starts past
+    // every window committed so far and their clock starts at the
+    // current print time.
+    const size_t srcId = idx; // binding order == source order
+    windows_->setCursor(srcId, windows_->size());
+    const double now = plannedPrintTime();
+    auto& binding = *bindings_[idx];
+    binding.sk->lastFlushTime = now;
+    binding.sk->lastMoveTime = now;
+
+    // Widen the axis space for subsequently planned windows. Positions
+    // are ceiling-wide internally, so nothing disturbs in-flight plans;
+    // the new slot simply did not exist in earlier windows.
+    if (axis + 1 > machineDim_) {
+        machineDim_ = axis + 1;
+        executor_->setMachineDim(machineDim_);
+    }
+
+    // Initialize the slot's machine coordinate. The slot never existed
+    // before, so setting its position cannot invalidate any committed
+    // motion — this is not a rebase of shared coordinates.
+    auto pos = executor_->position();
+    pos[axis] = extrudePos;
+    executor_->setPosition(pos);
+
     refreshPaCoupling(true);
 }
 
@@ -1388,7 +1475,8 @@ void TetherMotionBackend::setBaseLimits(const Limits& limits)
     executor_->setKinematicLimits(limits_);
 }
 
-void TetherMotionBackend::addBinding(host::MCUStepper* stepper, bool isExtruder)
+void TetherMotionBackend::addBinding(host::MCUStepper* stepper, bool isExtruder,
+                                     size_t axisIndex)
 {
     if (!stepper || !stepper->syncemitter() ||
         !stepper->getStepperKinematics())
@@ -1399,6 +1487,7 @@ void TetherMotionBackend::addBinding(host::MCUStepper* stepper, bool isExtruder)
     binding->se = stepper->syncemitter();
     binding->sk = stepper->getStepperKinematics();
     binding->isExtruder = isExtruder;
+    binding->axisIndex = axisIndex;
     // Carry the shaper generation margins onto late-bound steppers —
     // config-time shaping usually precedes MCU-connect binding.
     if (!isExtruder && inputShapingActive()) {
@@ -1417,6 +1506,7 @@ void TetherMotionBackend::addBinding(host::MCUStepper* stepper, bool isExtruder)
     geom.useProj = geom.cartProj[0] != 0. || geom.cartProj[1] != 0. ||
                    geom.cartProj[2] != 0.;
     geom.isExtruder = isExtruder;
+    geom.axisIndex = axisIndex;
     binding->source = std::make_unique<AxisStepSource>(
         this, windows_.get(), srcId, geom);
     binding->se->setStepSource(binding->source.get());
@@ -1431,60 +1521,82 @@ void TetherMotionBackend::addBinding(host::MCUStepper* stepper, bool isExtruder)
 void TetherMotionBackend::refreshPaCoupling(bool force)
 {
 #if TETHER_ENABLE_PRESSURE_ADVANCE
-    PaParams pa = paProvider_ ? paProvider_() : PaParams{};
-    ensurePressureAdvanceLut(pa);
-    if (!force && samePressureAdvanceConfig(pa, lastPa_))
+    const std::vector<PaParams> configs =
+        paProvider_ ? paProvider_() : std::vector<PaParams>{};
+    bool changed = force || configs.size() != paConfigs_.size();
+    if (!changed)
+        for (size_t i = 0; i < configs.size(); ++i)
+            if (!samePressureAdvanceConfig(configs[i], paConfigs_[i])) {
+                changed = true;
+                break;
+            }
+    if (!changed)
         return;
-    lastPa_ = pa;
 
+    paConfigs_ = configs;
+    paLaws_.assign(configs.size(), nullptr);
     auto& ff = limits_.axis.velocityFeedforward;
     auto& gate = limits_.axis.feedforwardRequiresOtherAxes;
     auto& laws = limits_.axis.feedforwardLaws;
-    ff[3] = 0.;
-    gate[3] = false;
-    laws[3].reset();
-    lastPaLaw_.reset();
-
+    for (size_t a = 3; a < ff.size(); ++a) {
+        ff[a] = 0.;
+        gate[a] = false;
+        laws[a].reset();
+    }
+    // Per-extruder coupling: each extruder slot carries its own
+    // feedforward coefficient/law, so synchronized multi-extrusion
+    // constrains every extruder's physical demand independently (#71).
     // Mirror MotionDispatcher::setPressureAdvanceConfig: the linear
     // model uses the scalar coefficient path, while nonlinear models
     // couple through their exact immutable law objects. Cross-WLF also
     // reuses that law application-side: it is the continuous physical
     // pressure curve through (0,0), unlike a raw positive-flow LUT whose
     // low-end clamping would introduce a position jump at flow onset.
-    MotionPlanner::FeedforwardLawPtr nonlinearLaw;
-    if (pa.model != ExtrusionCompensationModel::Linear &&
-        pa.model != ExtrusionCompensationModel::LTIDeconv)
-        nonlinearLaw = buildFeedforwardLaw(pa);
-    lastPaLaw_ = nonlinearLaw;
+    for (size_t e = 0; e < configs.size(); ++e) {
+        const PaParams& pa = configs[e];
+        ensurePressureAdvanceLut(const_cast<PaParams&>(pa));
+        MotionPlanner::FeedforwardLawPtr nonlinearLaw;
+        if (pa.model != ExtrusionCompensationModel::Linear &&
+            pa.model != ExtrusionCompensationModel::LTIDeconv)
+            nonlinearLaw = buildFeedforwardLaw(pa);
+        paLaws_[e] = nonlinearLaw;
 
-    // LTI deconvolution is deliberately not planner-coupled in this
-    // slice: its demand amplification is a time-domain pre-actuation,
-    // not a velocity-dependent position offset, so neither the scalar
-    // coefficient nor the feedforward-law algebra models it. The
-    // application-side convolution itself is exact; conservative
-    // planner-side demand bounding is future work.
-    if (pa.model != ExtrusionCompensationModel::LTIDeconv &&
-        backendPaActive(pa, nonlinearLaw) &&
-        extruderBinding_ != SIZE_MAX) {
-        gate[3] = true;
-        if (pa.model == ExtrusionCompensationModel::Linear) {
-            ff[3] = pa.pressureAdvance;
-        } else {
-            laws[3] = nonlinearLaw;
-        }
+        // LTI deconvolution is deliberately not planner-coupled: its
+        // demand amplification is a time-domain pre-actuation, not a
+        // velocity-dependent position offset, so neither the scalar
+        // coefficient nor the feedforward-law algebra models it.
+        if (pa.model == ExtrusionCompensationModel::LTIDeconv)
+            continue;
+        if (!backendPaActive(pa, nonlinearLaw))
+            continue;
+        if (e >= extruderSlots_.size() || extruderSlots_[e] == SIZE_MAX)
+            continue;
+        const size_t axis = 3 + e;
+        if (axis >= ff.size())
+            break;
+        gate[axis] = true;
+        if (pa.model == ExtrusionCompensationModel::Linear)
+            ff[axis] = pa.pressureAdvance;
+        else
+            laws[axis] = nonlinearLaw;
     }
     executor_->setKinematicLimits(limits_);
 
-    // Surface the convolution reach on the extruder's scan-window
-    // margins. The PA kernels carry theirs through the trapq smooth
-    // time even with a zero coefficient, but deconvolution has no
-    // smooth time — without this the generation machinery would not
-    // wake early enough for the kernel's pre-active reach.
-    if (extruderBinding_ != SIZE_MAX) {
-        const double reach = backendPaActive(pa, nonlinearLaw)
-                                 ? backendPaReach(pa)
-                                 : 0.;
-        auto* sk = bindings_[extruderBinding_]->sk;
+    // Surface the convolution reach on every extruder's scan-window
+    // margins with its own kernel's reach. The PA kernels carry theirs
+    // through the trapq smooth time even with a zero coefficient, but
+    // deconvolution has no smooth time — without this the generation
+    // machinery would not wake early enough for the kernel's pre-active
+    // reach.
+    for (size_t e = 0; e < extruderSlots_.size(); ++e) {
+        if (extruderSlots_[e] == SIZE_MAX)
+            continue;
+        const PaParams pa = e < paConfigs_.size() ? paConfigs_[e]
+                                                  : PaParams{};
+        const auto law = e < paLaws_.size() ? paLaws_[e] : nullptr;
+        const double reach =
+            backendPaActive(pa, law) ? backendPaReach(pa) : 0.;
+        auto* sk = bindings_[extruderSlots_[e]]->sk;
         if (sk && reach > 0.) {
             sk->genStepsPreActive =
                 std::max(sk->genStepsPreActive, reach);
@@ -1497,16 +1609,42 @@ void TetherMotionBackend::refreshPaCoupling(bool force)
 #endif
 }
 
+TetherMotionBackend::Vec4 TetherMotionBackend::ingestTargetPosition(
+    const std::vector<double>& endPos)
+{
+    Vec4 target = executor_->position();
+    const Vec4 cur = executor_->position();
+    const size_t n = std::min(endPos.size(), machineDim_);
+    for (size_t i = 0; i < n; ++i)
+        target[i] = endPos[i];
+    // Loud-failure audit: motion in a slot the backend has no bound
+    // extruder for can never produce steps. Dropping it silently would
+    // corrupt the print, so reject instead (#71 multi-extrusion).
+    for (size_t i = n; i < endPos.size(); ++i) {
+        if (std::abs(endPos[i] - cur[i]) > 1e-9)
+            throw host::CommandError(std::format(
+                "motion_executor=tether: move targets axis slot {} "
+                "beyond the bound axis space ({}) — extruder not "
+                "registered?", i, machineDim_));
+    }
+    for (size_t e = 0; e < extruderSlots_.size(); ++e) {
+        if (extruderSlots_[e] == SIZE_MAX &&
+            std::abs(target[3 + e] - cur[3 + e]) > 1e-9)
+            throw host::CommandError(std::format(
+                "motion_executor=tether: extrusion move on unbound "
+                "extruder slot {}", e));
+    }
+    return target;
+}
+
 void TetherMotionBackend::move(const std::vector<double>& endPos,
                                double feedMmPerMin)
 {
     refreshPaCoupling();
-    Vec4 target = executor_->position();
-    for (size_t i = 0; i < 4; ++i)
-        if (i < endPos.size())
-            target[i] = endPos[i];
-    if (extruderBinding_ == SIZE_MAX &&
-        std::abs(target[3] - executor_->position()[3]) > 1e-9)
+    const Vec4 cur = executor_->position();
+    const Vec4 target = ingestTargetPosition(endPos);
+    if (extruderSlots_.empty() &&
+        std::abs(target[3] - cur[3]) > 1e-9)
         throw host::CommandError(
             "motion_executor=tether: E-axis move without a bound "
             "extruder stepper");
@@ -1514,8 +1652,8 @@ void TetherMotionBackend::move(const std::vector<double>& endPos,
     // lookahead addMove -> processLookahead(lazy) analogue).
     double spatialLenSq = 0.;
     double fullLenSq = 0.;
-    for (size_t i = 0; i < 4; ++i) {
-        const double d = target[i] - executor_->position()[i];
+    for (size_t i = 0; i < machineDim_; ++i) {
+        const double d = target[i] - cur[i];
         fullLenSq += d * d;
         if (i < 3)
             spatialLenSq += d * d;
@@ -1530,7 +1668,7 @@ void TetherMotionBackend::move(const std::vector<double>& endPos,
         60.;
     pendingEstSec_ += fullMm / std::max(feedMmS, 1e-6);
     double maxDelta = 0.;
-    for (size_t i = 0; i < 4; ++i)
+    for (size_t i = 0; i < machineDim_; ++i)
         maxDelta = std::max(maxDelta,
                             std::abs(target[i] - executor_->position()[i]));
     const bool queuesMove = maxDelta > 1e-12;
@@ -1552,15 +1690,13 @@ void TetherMotionBackend::moveArc(const std::vector<double>& endPos,
                                   double feedMmPerMin)
 {
     refreshPaCoupling();
-    Vec4 target = executor_->position();
+    Vec4 target = ingestTargetPosition(endPos);
     Vec4 center = executor_->position();
-    for (size_t i = 0; i < 4; ++i) {
-        if (i < endPos.size())
-            target[i] = endPos[i];
+    for (size_t i = 0; i < machineDim_; ++i) {
         if (i < centerPos.size())
             center[i] = centerPos[i];
     }
-    if (extruderBinding_ == SIZE_MAX &&
+    if (extruderSlots_.empty() &&
         std::abs(target[3] - executor_->position()[3]) > 1e-9)
         throw host::CommandError(
             "motion_executor=tether: E-axis move without a bound "
@@ -1603,19 +1739,20 @@ void TetherMotionBackend::moveNurbs(
     poles.reserve(curve.controlPoints.size());
     for (const auto& cp : curve.controlPoints) {
         Vec4 v;
-        for (size_t i = 0; i < 4; ++i)
+        for (size_t i = 0; i < cp.size() && i < machineDim_; ++i)
             v[i] = cp[i];
         poles.push_back(v);
     }
     const Vec4 target = poles.back();
-    if (extruderBinding_ == SIZE_MAX &&
+    if (extruderSlots_.empty() &&
         std::abs(target[3] - executor_->position()[3]) > 1e-9)
         throw host::CommandError(
             "motion_executor=tether: E-axis move without a bound "
             "extruder stepper");
 
     const double spatialMm = transformedNurbsLength(curve, 3);
-    const double fullMm = transformedNurbsLength(curve, 4);
+    const double fullMm =
+        transformedNurbsLength(curve, machineDim_);
     const double plannerFeedMmPerMin = plannerFeedForSpatialSemantics(
         feedMmPerMin, spatialMm, fullMm);
     const double feedMmS =
@@ -1757,7 +1894,7 @@ void TetherMotionBackend::setPosition(const std::vector<double>& newPos)
         std::fprintf(stderr, "[tether] setPos execT=%.3f win=%zu\n",
                      executor_->timeSec(), windows_->size());
     windows_->clear();
-    paSegments_.clear();
+    paChains_.clear();
     pendingEstSec_ = 0.;
 }
 
@@ -1813,7 +1950,7 @@ void TetherMotionBackend::wipePendingMotion()
                          rewindTo, executor_->timeSec(), windows_->size());
     }
     windows_->clear();
-    paSegments_.clear();
+    paChains_.clear();
     pendingEstSec_ = 0.;
 }
 
@@ -1927,7 +2064,7 @@ void TetherMotionBackend::reset()
 {
     executor_->cancel();
     windows_->clear();
-    paSegments_.clear();
+    paChains_.clear();
     pendingMoveMeta_.clear();
     pendingMoveCallbacks_.clear();
     pendingMoveEstSec_.clear();
@@ -1943,7 +2080,10 @@ size_t TetherMotionBackend::pendingWindows() const
 
 size_t TetherMotionBackend::pendingPaSegments() const
 {
-    return paSegments_.size();
+    size_t total = 0;
+    for (const auto& chain : paChains_)
+        total += chain.size();
+    return total;
 }
 
 } // namespace tether::klipper::motion

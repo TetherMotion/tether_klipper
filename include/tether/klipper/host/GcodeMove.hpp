@@ -115,6 +115,8 @@ private:
         bool allowAbsoluteExtrude = true;
         Coord basePosition, lastPosition, homingPosition;
         double speed = 25., speedFactor = 1. / 60., extrudeFactor = 1.;
+        /// Extruder mix weights (#71) — empty means upstream active-only.
+        std::vector<double> mixWeights;
     };
 
     void handleReady();
@@ -138,6 +140,7 @@ private:
     void cmdM114(GcodeCommand& gcmd);
     void cmdM220(GcodeCommand& gcmd);
     void cmdM221(GcodeCommand& gcmd);
+    void cmdSetExtruderMix(GcodeCommand& gcmd);
     void cmdSetGcodeOffset(GcodeCommand& gcmd);
     void cmdSaveGcodeState(GcodeCommand& gcmd);
     void cmdRestoreGcodeState(GcodeCommand& gcmd);
@@ -160,6 +163,13 @@ private:
     double speed_ = 25.;
     double speedFactor_ = 1. / 60.;
     double extrudeFactor_ = 1.;
+    /// Synchronized multi-extrusion (#71): per-extruder mix weights
+    /// indexed by extruder number. Empty = upstream-exact default (all
+    /// E motion to the active extruder). Non-empty: commanded E deltas
+    /// distribute across slots scaled by weight — total extrusion is
+    /// E x sum(weights); weights are multipliers, not normalized
+    /// fractions (Marlin M163 semantics).
+    std::vector<double> mixWeights_;
     /// CNC rapid-motion configuration (ticket #72); both default off.
     bool g0Rapid_ = false;
     double rapidVelocity_ = 1e9;  // mm/s; sentinel large = machine max
